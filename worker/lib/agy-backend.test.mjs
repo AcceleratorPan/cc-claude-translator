@@ -1,0 +1,182 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import {
+  assertCompliantAgyArgs,
+  assertCompliantAgyModel,
+  assertNoAgentFlag,
+  buildTranslatorAgyArgs,
+} from './acp-client.mjs'
+import { AgyBackend } from './agy-backend.mjs'
+
+const FAKE_AGY = fileURLToPath(new URL('../../test/fixtures/fake-agy.mjs', import.meta.url))
+
+function makeTempLog() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-tr-test-'))
+  return { dir, logFile: path.join(dir, 'events.jsonl') }
+}
+
+function readLogs(logFile) {
+  if (!fs.existsSync(logFile)) return []
+  return fs
+    .readFileSync(logFile, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map(l => JSON.parse(l))
+}
+
+test('compliance guards enforce documented 1x ACP flags and standalone Gemini models only', () => {
+  const args = buildTranslatorAgyArgs()
+  assert.deepEqual(args, ['acp', '--stdio', '--sandbox'])
+  assert.throws(() => assertNoAgentFlag(['acp', '--agent', 'custom']), /1x standard tier/)
+  assert.throws(() => assertNoAgentFlag(['acp', '--agent=custom']), /1x standard tier/)
+  assert.throws(() => assertNoAgentFlag(['acp', '-agent', 'custom']), /1x standard tier/)
+
+  // Reject non-compliant flags (client spoofing, internal endpoint override, skip-permissions, undocumented override)
+  assert.throws(() => assertCompliantAgyArgs(['acp', '--override_user_agent_name=Zed']), /spoofing/)
+  assert.throws(() => assertCompliantAgyArgs(['acp', '--cloud_code_endpoint=https://example.com']), /endpoint/)
+  assert.throws(() => assertCompliantAgyArgs(['acp', '--dangerously-skip-permissions']), /auto-approve/)
+  assert.throws(() => assertCompliantAgyArgs(['acp', '--include-default-customizations=false']), /unmodified/)
+
+  // Enforce Gemini-only, single-model 1x tier
+  assert.equal(assertCompliantAgyModel('gemini-4-hydrogen-medium'), 'gemini-4-hydrogen-medium')
+  assert.equal(assertCompliantAgyModel('gemini-4-carbon-low'), 'gemini-4-carbon-low')
+  assert.throws(() => assertCompliantAgyModel('claude-opus-5-5-high'), /non-Gemini/)
+  assert.throws(() => assertCompliantAgyModel('gpt-5'), /non-Gemini/)
+  assert.throws(() => assertCompliantAgyModel('gemini-pro-orchestrator'), /orchestrator/)
+  assert.throws(() => new AgyBackend({ agyPath: FAKE_AGY, agyModel: 'claude-sonnet-5-5-medium' }), /non-Gemini/)
+})
+
+test('AgyBackend runs in isolated empty sandbox, sets gemini-4-hydrogen-medium, denies all permissions, and streams Chinese', async () => {
+  const { dir, logFile } = makeTempLog()
+  const prevScenario = process.env.FAKE_AGY_SCENARIO
+  process.env.FAKE_AGY_SCENARIO = JSON.stringify({ logFile, attemptPermissionOnTurn: 1 })
+  const backend = new AgyBackend({ agyPath: FAKE_AGY, agyModel: 'gemini-4-hydrogen-medium', agyEffort: 'inherit' })
+  try {
+    const res = await backend.translateInput({ text: '帮我修复登录超时', kind: 'prompt', englishPolicy: 'polish' })
+    assert.equal(res.action, 'translated')
+    assert.equal(res.english, 'Investigate and fix the login timeout issue cleanly.')
+    assert.equal(res.model, 'gemini-4-hydrogen-medium')
+
+    const streamed = []
+    const out = await backend.translateOutput({ englishText: 'Found login timeout in auth.ts.' }, chunk => streamed.push(chunk))
+    assert.equal(out.zh, '已定位到登录超时问题，正在修复 `auth.ts`。')
+    assert.equal(streamed.join('').includes('<zh_translation>'), false)
+
+    // Verify resetContext opens a fresh ACP session without respawning process.
+    await backend.resetContext({ reason: 'rewind', entries: [{ role: 'user', text: 'Earlier prompt' }] })
+    await backend.translateInput({ text: '继续', kind: 'prompt', englishPolicy: 'polish' })
+
+    const logs = readLogs(logFile)
+    const spawnLog = logs.find(l => l.type === 'spawn')
+    assert.ok(spawnLog)
+    assert.equal(spawnLog.argv.includes('--agent'), false)
+    assert.deepEqual(spawnLog.argv, ['acp', '--stdio', '--sandbox'])
+    assert.notEqual(spawnLog.cwd, process.cwd())
+
+    // Verify honest client identification (never spoofing Zed/JetBrains/Xcode)
+    const initRpc = logs.find(l => l.type === 'rpc' && l.method === 'initialize')
+    assert.equal(initRpc.params.clientInfo.name, 'cc-gemini-translator')
+
+    // Verify permission request was unconditionally rejected.
+    const perm = logs.find(l => l.type === 'permission_result')
+    assert.deepEqual(perm.result, { outcome: { outcome: 'selected', optionId: 'reject_once' } })
+
+    // Verify session/set_model selected gemini-4-hydrogen-medium and NO thought_level override clobbered it.
+    const setModel = logs.find(l => l.type === 'rpc' && l.method === 'session/set_model')
+    assert.equal(setModel.params.modelId, 'gemini-4-hydrogen-medium')
+    const setThought = logs.find(l => l.type === 'rpc' && l.method === 'session/set_config_option' && l.params.configId === 'thought_level')
+    assert.equal(setThought, undefined)
+
+    // Two session/new calls inside ONE agy process (initial + rewind reset).
+    assert.equal(logs.filter(l => l.type === 'spawn').length, 1)
+    assert.equal(logs.filter(l => l.type === 'rpc' && l.method === 'session/new').length, 2)
+  } finally {
+    await backend.close()
+    if (prevScenario === undefined) delete process.env.FAKE_AGY_SCENARIO
+    else process.env.FAKE_AGY_SCENARIO = prevScenario
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('AgyBackend directly replaces simple fullwidth symbols without retrying Gemini, and retries up to 2 times for remaining Han', async () => {
+  const prevScenario = process.env.FAKE_AGY_SCENARIO
+
+  // Case 0: Only simple fullwidth/CJK symbols -> fixed directly in 1 turn (0 retries!)
+  const run0 = makeTempLog()
+  process.env.FAKE_AGY_SCENARIO = JSON.stringify({ logFile: run0.logFile, leakSimpleSymbolsOnly: true })
+  const backend0 = new AgyBackend({ agyPath: FAKE_AGY })
+  try {
+    const clean = await backend0.translateInput({ text: '检查 auth.ts 第42行登录流程', kind: 'prompt' })
+    assert.equal(clean.english, 'Check `src/auth.ts`: line 42, and inspect the [Login] flow(v2)!')
+    assert.equal(clean.redlineRetries, 0)
+    assert.ok(clean.autoReplacedSymbols.length >= 6)
+    const prompts0 = readLogs(run0.logFile).filter(l => l.type === 'rpc' && l.method === 'session/prompt')
+    assert.equal(prompts0.length, 1)
+  } finally {
+    await backend0.close()
+    fs.rmSync(run0.dir, { recursive: true, force: true })
+  }
+
+  // Case 1: Mixed Han + fullwidth symbols -> symbols replaced first, remaining Han sent to Gemini (recovers on Retry 2)
+  const run1 = makeTempLog()
+  process.env.FAKE_AGY_SCENARIO = JSON.stringify({
+    logFile: run1.logFile,
+    leakCjkCount: 2,
+    finalReplyWithFullwidthComma: true,
+  })
+  const backend1 = new AgyBackend({ agyPath: FAKE_AGY })
+  try {
+    const fixed = await backend1.translateInput({ text: '修一下登录和设置的问题', kind: 'prompt' })
+    // Even the final Retry 2 reply's stray fullwidth comma is auto-replaced cleanly!
+    assert.equal(fixed.english, 'Investigate and fix the login timeout issue, cleanly.')
+    assert.equal(fixed.redlineRetries, 2)
+
+    const prompts = readLogs(run1.logFile)
+      .filter(l => l.type === 'rpc' && l.method === 'session/prompt')
+      .map(l => l.params.prompt.map(b => b.text).join('\n'))
+    assert.equal(prompts.length, 3)
+
+    // Retry 1 receives symbol-cleaned draft and ONLY complains about remaining Han (登录, 设置), NOT already-replaced ，/【/】!
+    assert.match(prompts[1], /\[TASK: INPUT_REFINE_REVISION \(Retry 1\/2\)\]/)
+    assert.match(prompts[1], /'登' \(U\+767B/)
+    assert.match(prompts[1], /'设' \(U\+8BBE/)
+    assert.doesNotMatch(prompts[1], /U\+FF0C/)
+    assert.match(prompts[1], /Fix the 登录 bug, please check \[设置\]\./)
+
+    // Retry 2 receives symbol-cleaned draft from Retry 1 and ONLY complains about remaining 设置
+    assert.match(prompts[2], /\[TASK: INPUT_REFINE_REVISION \(Retry 2\/2\)\]/)
+    assert.match(prompts[2], /'设' \(U\+8BBE/)
+    assert.doesNotMatch(prompts[2], /U\+FF0C/)
+    assert.match(prompts[2], /Fix the login bug for 设置, please\./)
+  } finally {
+    await backend1.close()
+    fs.rmSync(run1.dir, { recursive: true, force: true })
+  }
+
+  // Case 2: All 3 attempts (initial + 2 retries) still contain Han -> fail closed with RED_LINE_CJK_REMAINING.
+  const run2 = makeTempLog()
+  process.env.FAKE_AGY_SCENARIO = JSON.stringify({ logFile: run2.logFile, alwaysLeakCjk: true })
+  const backend2 = new AgyBackend({ agyPath: FAKE_AGY })
+  try {
+    await assert.rejects(
+      () => backend2.translateInput({ text: '修一下登录', kind: 'prompt' }),
+      err =>
+        err.errorCode === 'RED_LINE_CJK_REMAINING' &&
+        err.retriesAttempted === 2 &&
+        /经 2 次驳回修改后/.test(err.message) &&
+        /U\+8BBE/.test(err.message),
+    )
+    const prompts = readLogs(run2.logFile).filter(l => l.type === 'rpc' && l.method === 'session/prompt')
+    // Strictly 1 initial + 2 retries = 3 total attempts, never more.
+    assert.equal(prompts.length, 3)
+  } finally {
+    await backend2.close()
+    fs.rmSync(run2.dir, { recursive: true, force: true })
+    if (prevScenario === undefined) delete process.env.FAKE_AGY_SCENARIO
+    else process.env.FAKE_AGY_SCENARIO = prevScenario
+  }
+})

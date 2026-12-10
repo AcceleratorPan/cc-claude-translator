@@ -1,0 +1,178 @@
+import assert from 'node:assert/strict'
+import http from 'node:http'
+import test from 'node:test'
+import { GeminiApiBackend } from './gemini-api-backend.mjs'
+
+function startMockGeminiServer(handler) {
+  const requests = []
+  const server = http.createServer(async (req, res) => {
+    req.setEncoding('utf8')
+    let body = ''
+    for await (const chunk of req) body += chunk
+    const parsed = body ? JSON.parse(body) : {}
+    requests.push({ url: req.url, headers: req.headers, body: parsed })
+    await handler(req, res, parsed, requests.length)
+  })
+  return new Promise(resolve => {
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address()
+      resolve({
+        baseUrl: `http://127.0.0.1:${addr.port}`,
+        requests,
+        close: () => new Promise(r => server.close(r)),
+      })
+    })
+  })
+}
+
+test('GeminiApiBackend maintains prefix contents for caching, supports SSE streaming, and resets on rewind/compact', async () => {
+  const mock = await startMockGeminiServer(async (req, res, body) => {
+    if (req.url.includes('streamGenerateContent')) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: '第一部分，' }] } }] })}\n\n`)
+      res.write(
+        `data: ${JSON.stringify({
+          candidates: [{ content: { parts: [{ text: '第二部分。' }] } }],
+          usageMetadata: { promptTokenCount: 500, cachedContentTokenCount: 400, candidatesTokenCount: 15 },
+        })}\n\n`,
+      )
+      res.end()
+      return
+    }
+    const lastText = body.contents.at(-1).parts[0].text
+    const isRetry = lastText.includes('URGENT CORRECTION')
+    const jsonReply = isRetry
+      ? { action: 'translated', english: 'Fix the timeout in auth.ts.', notes: '已纠偏' }
+      : { action: 'translated', english: 'Check login timeout in auth.ts.', notes: '已精翻' }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(
+      JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify(jsonReply) }] } }],
+        usageMetadata: { promptTokenCount: 300, cachedContentTokenCount: 200, candidatesTokenCount: 20 },
+      }),
+    )
+  })
+
+  try {
+    const backend = new GeminiApiBackend({
+      geminiApiKey: 'test-key-123',
+      geminiModel: 'gemini-2.5-flash',
+      geminiBaseUrl: mock.baseUrl,
+    })
+
+    const r1 = await backend.translateInput({
+      text: '检查登录超时',
+      kind: 'prompt',
+      resetSeed: { reason: 'session-start', entries: [{ role: 'user', text: 'Previous English prompt' }] },
+    })
+    assert.equal(r1.english, 'Check login timeout in auth.ts.')
+    assert.equal(mock.requests[0].headers['x-goog-api-key'], 'test-key-123')
+    assert.equal(mock.requests[0].body.generationConfig.responseMimeType, 'application/json')
+
+    const deltas = []
+    const out = await backend.translateOutput(
+      {
+        englishText: 'Found root cause.',
+        syncDelta: { entries: [{ role: 'assistant', text: 'Found root cause.' }] },
+      },
+      chunk => deltas.push(chunk),
+    )
+    assert.equal(out.zh, '第一部分，第二部分。')
+    assert.deepEqual(deltas, ['第一部分，', '第二部分。'])
+    // Prefix grew by one context pair (now 4 prefix messages + 1 task message = 5).
+    assert.equal(mock.requests[1].body.contents.length, 5)
+    assert.deepEqual(mock.requests[1].body.contents.slice(0, 2), mock.requests[0].body.contents.slice(0, 2))
+
+    // Compact reset shrinks prefix back cleanly.
+    await backend.resetContext({ reason: 'compact', entries: [{ role: 'summary', text: 'Summary of auth work.' }] })
+    await backend.translateInput({ text: '继续', kind: 'prompt' })
+    assert.equal(mock.requests[2].body.contents.length, 3)
+    assert.match(mock.requests[2].body.contents[0].parts[0].text, /Compacted Session Summary/)
+  } finally {
+    await mock.close()
+  }
+})
+
+test('GeminiApiBackend replaces simple symbols directly, retries up to 2 times for remaining Han, and fails closed after 2 retries', async () => {
+  let mode = 'simple-symbols-only'
+  let callCount = 0
+  const mock = await startMockGeminiServer(async (_req, res) => {
+    callCount++
+    let jsonReply
+    if (mode === 'simple-symbols-only') {
+      jsonReply = { action: 'translated', english: 'Fix the login bug，please check【auth.ts】！', notes: '仅含全角标点' }
+    } else if (mode === 'recover-on-second-retry') {
+      if (callCount === 1) {
+        jsonReply = { action: 'translated', english: 'Fix the 登录 bug，please check【设置】.', notes: '初次含汉字与全角标点' }
+      } else if (callCount === 2) {
+        jsonReply = { action: 'translated', english: 'Fix the login bug for 设置，please.', notes: '重试1仍含汉字与全角逗号' }
+      } else {
+        jsonReply = { action: 'translated', english: 'Fix the login bug for settings，please.', notes: '重试2仅剩全角逗号可自动替换' }
+      }
+    } else {
+      jsonReply = { action: 'translated', english: 'Still broken，登录.', notes: '持续含汉字' }
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(
+      JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify(jsonReply) }] } }],
+        usageMetadata: { promptTokenCount: 200, cachedContentTokenCount: 150, candidatesTokenCount: 20 },
+      }),
+    )
+  })
+
+  try {
+    const backend = new GeminiApiBackend({
+      geminiApiKey: 'test-key-retry',
+      geminiModel: 'gemini-2.5-flash',
+      geminiBaseUrl: mock.baseUrl,
+    })
+
+    // Case 0: only simple fullwidth/CJK symbols -> resolved mechanically in 1 HTTP call (0 retries!)
+    const direct = await backend.translateInput({ text: '帮我修登录 bug', kind: 'prompt' })
+    assert.equal(direct.english, 'Fix the login bug, please check [auth.ts]!')
+    assert.equal(direct.redlineRetries, 0)
+    assert.equal(mock.requests.length, 1)
+
+    // Case 1: mixed symbols + Han -> symbols fixed before rejection, recovers on Retry 2 (3 calls)
+    mode = 'recover-on-second-retry'
+    callCount = 0
+    const startIdx = mock.requests.length
+    const ok = await backend.translateInput({ text: '帮我修登录和设置 bug', kind: 'prompt' })
+    assert.equal(ok.english, 'Fix the login bug for settings, please.')
+    assert.equal(ok.redlineRetries, 2)
+    assert.equal(mock.requests.length - startIdx, 3)
+
+    const retry1Text = mock.requests[startIdx + 1].body.contents.at(-1).parts[0].text
+    assert.match(retry1Text, /\[TASK: INPUT_REFINE_REVISION \(Retry 1\/2\)\]/)
+    assert.match(retry1Text, /'登' \(U\+767B/)
+    assert.match(retry1Text, /'设' \(U\+8BBE/)
+    assert.doesNotMatch(retry1Text, /U\+FF0C/)
+    assert.match(retry1Text, /Fix the 登录 bug, please check \[设置\]\./)
+    assert.equal(mock.requests[startIdx + 1].body.generationConfig.temperature, 0)
+
+    const retry2Text = mock.requests[startIdx + 2].body.contents.at(-1).parts[0].text
+    assert.match(retry2Text, /\[TASK: INPUT_REFINE_REVISION \(Retry 2\/2\)\]/)
+    assert.match(retry2Text, /'设' \(U\+8BBE/)
+    assert.doesNotMatch(retry2Text, /U\+FF0C/)
+    assert.match(retry2Text, /Fix the login bug for 设置, please\./)
+    // Conversation contents grew by model + user on each retry (1 -> 3 -> 5)
+    assert.equal(mock.requests[startIdx + 2].body.contents.length, 5)
+
+    // Case 2: fails 3 consecutive attempts -> throws RED_LINE_CJK_REMAINING after exactly 3 calls
+    mode = 'always-fail'
+    callCount = 0
+    const beforeLen = mock.requests.length
+    await assert.rejects(
+      () => backend.translateInput({ text: '再修一次登录', kind: 'prompt' }),
+      err =>
+        err.errorCode === 'RED_LINE_CJK_REMAINING' &&
+        err.retriesAttempted === 2 &&
+        /经 2 次驳回修改后/.test(err.message) &&
+        /U\+767B/.test(err.message),
+    )
+    assert.equal(mock.requests.length - beforeLen, 3)
+  } finally {
+    await mock.close()
+  }
+})

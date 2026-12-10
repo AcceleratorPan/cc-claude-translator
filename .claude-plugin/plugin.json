@@ -1,0 +1,75 @@
+{
+  "name": "cc-gemini-translator",
+  "version": "0.1.0",
+  "description": "Zero-leak bilingual prompt refiner and output translator for Claude Code powered by Gemini (agy ACP + Gemini API failover). Keeps Claude in a strict 100% English environment.",
+  "author": { "name": "AcceleratorPan" },
+  "license": "MIT",
+  "keywords": ["translator", "chinese", "english", "gemini", "agy", "acp", "prompt-refiner", "claude-code", "mod"],
+  "userConfig": {
+    "backend": {
+      "type": "string",
+      "title": "Translation backend",
+      "description": "agy (default): persistent sandboxed agy acp session using your agy quota (auto-fails over to gemini-api on quota exhaustion if an API key is configured). gemini-api: direct Gemini REST API.",
+      "options": ["agy", "gemini-api"],
+      "default": "agy"
+    },
+    "displayMode": {
+      "type": "string",
+      "title": "Display mode",
+      "description": "How Chinese translations appear on screen (never modifies Claude's English transcript). bilingual: Chinese + dimmed English preview; zh-only: Chinese in main stream; pane: English in main stream + Chinese side pane; off: original English.",
+      "options": ["bilingual", "zh-only", "pane", "off"],
+      "default": "bilingual"
+    },
+    "confirmMode": {
+      "type": "string",
+      "title": "Input send confirmation",
+      "description": "auto (default): translate/polish and send immediately on Enter. preview: open a preview pane to review or edit the refined English prompt before sending to Claude.",
+      "options": ["auto", "preview"],
+      "default": "auto"
+    },
+    "englishPolicy": {
+      "type": "string",
+      "title": "English input policy",
+      "description": "How already-English user prompts are handled. polish: refine rough/Chinglish prompts for Claude (leave crisp English unchanged); minimal: light grammar/clarity cleanup only; passthrough: send pure ASCII English untouched.",
+      "options": ["polish", "minimal", "passthrough"],
+      "default": "polish"
+    },
+    "agyModel": {
+      "type": "string",
+      "title": "AGY translation model",
+      "description": "Gemini model slug for agy acp (default: gemini-4-hydrogen-medium). Leave empty to inherit agy's default.",
+      "default": "gemini-4-hydrogen-medium"
+    },
+    "agyEffort": {
+      "type": "string",
+      "title": "AGY reasoning effort",
+      "description": "Thought level override for agy acp. inherit (default) keeps the effort encoded in agyModel (e.g. medium for gemini-4-hydrogen-medium).",
+      "options": ["inherit", "low", "medium", "high", "xhigh"],
+      "default": "inherit"
+    },
+    "agyPath": {
+      "type": "string",
+      "title": "agy executable",
+      "description": "Path to the agy CLI binary, or a command name on PATH.",
+      "default": "agy"
+    },
+    "geminiApiKey": {
+      "type": "string",
+      "title": "Gemini API key (optional failover / direct backend)",
+      "description": "Stored securely in the system keychain. Used when backend=gemini-api OR automatically when agy quota is exhausted. If unset, falls back to the GEMINI_API_KEY environment variable.",
+      "sensitive": true
+    },
+    "geminiModel": {
+      "type": "string",
+      "title": "Gemini API model",
+      "description": "Model ID for direct Gemini REST API calls (and automatic agy quota failover), e.g. gemini-2.5-flash or gemini-2.5-pro.",
+      "default": "gemini-2.5-flash"
+    },
+    "geminiBaseUrl": {
+      "type": "string",
+      "title": "Gemini API base URL",
+      "description": "Base URL for direct Gemini REST API requests.",
+      "default": "https://generativelanguage.googleapis.com"
+    }
+  }
+}
