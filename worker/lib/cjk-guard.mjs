@@ -358,3 +358,21 @@ export function normalizeEnglishAsciiTypography(text) {
     .replace(/\r\n/g, '\n')
     .trim()
 }
+
+/**
+ * Deterministic 64-bit hex hash (dual independent FNV-1a lanes) for correlating
+ * transcript text blocks across ui.render, turn.step, and persisted bilingual cache.
+ */
+export function hashText(text) {
+  const normalized = text.replace(/\r\n/g, '\n').trim()
+  let h1 = 0x811c9dc5
+  let h2 = 0x050c5d1f
+  for (let i = 0; i < normalized.length; i++) {
+    const code = normalized.charCodeAt(i)
+    h1 ^= code
+    h1 = Math.imul(h1, 0x01000193)
+    h2 ^= code ^ ((i + 1) & 0xff)
+    h2 = Math.imul(h2, 0x27d4eb2d)
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`
+}
