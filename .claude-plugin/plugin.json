@@ -16,8 +16,8 @@
     "displayMode": {
       "type": "string",
       "title": "Display mode",
-      "description": "How Chinese translations appear on screen (never modifies Claude's English transcript). bilingual: Chinese + dimmed English preview; zh-only: Chinese in main stream; pane: English in main stream + Chinese side pane; off: original English.",
-      "options": ["bilingual", "zh-only", "pane", "off"],
+      "description": "How Chinese translations appear on screen (never modifies Claude's English transcript). bilingual: Chinese + dimmed English preview; zh-only: Chinese in main stream.",
+      "options": ["bilingual", "zh-only"],
       "default": "bilingual"
     },
     "confirmMode": {

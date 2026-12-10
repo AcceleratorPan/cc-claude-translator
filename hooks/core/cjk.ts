@@ -123,8 +123,6 @@ const LOCAL_NON_PROMPT_COMMANDS = new Set([
   'tasks',
   'agents',
   'skills',
-  'codex',
-  'agy',
 ])
 
 export function isLocalNonPromptCommand(name: string): boolean {

@@ -1,41 +1,4 @@
 #!/bin/sh
 set -eu
-
 plugin_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
-settings=$(node - "$plugin_dir" <<'JS'
-const { homedir } = require('node:os')
-const { resolve } = require('node:path')
-const home = homedir()
-const protectedPaths = [
-  process.argv[2],
-  resolve(process.env.CLAUDE_CONFIG_DIR || resolve(home, '.claude')),
-  resolve(home, '.claude'),
-  resolve(home, '.claude.json'),
-  resolve(home, '.gemini/antigravity-cli'),
-  resolve(home, '.zsh_history'),
-  resolve(home, '.zsh_sessions'),
-  resolve(home, '.bash_history'),
-  resolve(home, '.bash_sessions'),
-  ...(process.env.HISTFILE ? [resolve(process.env.HISTFILE)] : []),
-]
-const paths = [...new Set(protectedPaths)]
-const escapePattern = path => path.replace(/[\\*?\[\]()]/g, '\\$&')
-
-process.stdout.write(JSON.stringify({
-  permissions: { deny: paths.flatMap(path => {
-    const pattern = '/' + escapePattern(path)
-    return [`Read(${pattern})`, `Read(${pattern}/**)`, `Edit(${pattern})`, `Edit(${pattern}/**)`]
-  }) },
-  sandbox: {
-    enabled: true,
-    failIfUnavailable: true,
-    allowUnsandboxedCommands: false,
-    allowAppleEvents: false,
-    filesystem: { disabled: false, denyRead: paths, denyWrite: paths },
-    network: { allowAllUnixSockets: false },
-    credentials: { envVars: [{ name: 'GEMINI_API_KEY', mode: 'deny' }] },
-  },
-}))
-JS
-)
-exec claude "$@" --settings "$settings" --plugin-dir "$plugin_dir"
+exec claude "$@" --plugin-dir "$plugin_dir"

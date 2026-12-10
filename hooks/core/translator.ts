@@ -10,21 +10,16 @@ import {
   createDaemonState,
   daemonCancel,
   daemonShutdown,
-  daemonStatus,
 } from './daemon-client'
 import {
   assertZeroChineseOrThrow,
   contextExcerpt,
   PREVIEW_PANE_ID,
-  refreshStatus,
   rememberOpening,
   runPreviewDialog,
-  setDisplayMode,
-  switchBackend,
   translateOutputBlock,
   translateStringsDeep,
   translateToStrictEnglish,
-  TRANSLATOR_PANE_ID,
   updateTranslationStatus,
   type TranslatorCtx,
 } from './engine'
@@ -33,7 +28,6 @@ import type {
   $,
   BackendName,
   ConfirmMode,
-  DaemonStatus,
   DisplayMode,
   EnglishPolicy,
   InputKind,
@@ -43,7 +37,6 @@ import {
   renderAskUserQuestion,
   renderAssistantMessage,
   renderPreviewPane,
-  renderTranslatorPane,
   renderUserMessage,
 } from './ui'
 
@@ -55,7 +48,7 @@ function setInputStatus($: $, ctx: TranslatorCtx, text?: string) {
 function parseOptions(raw: Record<string, unknown> = {}): TranslatorOptions {
   const backend: BackendName = raw.backend === 'gemini-api' ? 'gemini-api' : 'agy'
   const displayMode: DisplayMode =
-    raw.displayMode === 'zh-only' || raw.displayMode === 'pane' || raw.displayMode === 'off' ? raw.displayMode : 'bilingual'
+    raw.displayMode === 'zh-only' ? raw.displayMode : 'bilingual'
   const confirmMode: ConfirmMode = raw.confirmMode === 'preview' ? 'preview' : 'auto'
   const englishPolicy: EnglishPolicy =
     raw.englishPolicy === 'minimal' || raw.englishPolicy === 'passthrough' ? raw.englishPolicy : 'polish'
@@ -78,26 +71,6 @@ function parseOptions(raw: Record<string, unknown> = {}): TranslatorOptions {
         ? raw.geminiBaseUrl.trim()
         : 'https://generativelanguage.googleapis.com',
   }
-}
-
-function formatStatusText(
-  displayMode: DisplayMode,
-  confirmMode: ConfirmMode,
-  englishPolicy: EnglishPolicy,
-  status: DaemonStatus,
-): string {
-  const lines = [
-    'cc-gemini-translator status',
-    `  Display mode: ${displayMode} · Prompt confirmation: ${confirmMode} · English policy: ${englishPolicy}`,
-    `  Active backend: ${status.activeBackend} (configured default: ${status.configuredBackend})${status.failover ? ' · Automatically switched from AGY' : ''}`,
-    `  Gemini API key: ${status.geminiApiConfigured ? 'Configured' : 'Not configured'}`,
-    `  AGY: model=${status.agy.model} effort=${status.agy.effort ?? 'inherit'} ready=${status.agy.ready} turns=${status.agy.turns} cache=${status.agy.cacheHitPercent}% last=${status.agy.lastLatencyMs}ms`,
-    `  Gemini API: model=${status.geminiApi.model} ready=${status.geminiApi.ready} turns=${status.geminiApi.turns} cache=${status.geminiApi.cacheHitPercent}% last=${status.geminiApi.lastLatencyMs}ms`,
-  ]
-  if (status.failover) lines.push(`  Failover reason: ${status.failover.reason}`)
-  if (status.agy.lastError) lines.push(`  Last AGY error: ${status.agy.lastError}`)
-  if (status.geminiApi.lastError) lines.push(`  Last Gemini API error: ${status.geminiApi.lastError}`)
-  return lines.join('\n')
 }
 
 export const registerTranslator = (
@@ -126,34 +99,11 @@ export const registerTranslator = (
     await $.command.register({
       name: 'tr',
       aliases: ['translator'],
-      description: 'Change the translation view or backend, or open the translation pane',
-      argumentHint: '[bilingual|zh|pane|off|preview|auto|agy|api|status|reset]',
+      description: 'Translate Claude output to Chinese',
     })
     const id = await $.session.id().catch(() => '')
     if (id) await loadBilingualStore($, ctx.store, id)
     return next(e)
-  })
-
-  on('prompt.attachment', { type: 'sandbox_instructions' }, async ($, e, next) => {
-    const home = await $.env.get('HOME').catch(() => undefined)
-    const paths = [$.plugin.root, ...(home ? [`${home}/.gemini/antigravity-cli`] : [])]
-    const normalize = (path: string) => path.replace(/^\/private(?=\/(?:tmp|var)\/)/, '').replace(/\/$/, '')
-    const privatePaths = paths.map(normalize)
-    // This attachment describes the sandbox to the model. The launcher still enforces the full path list.
-    const text = e.text.replace(/^Filesystem: (.+)$/m, (line, json: string) => {
-      try {
-        return `Filesystem: ${JSON.stringify(JSON.parse(json), (_, value: unknown) =>
-          Array.isArray(value) ? value.filter(entry => {
-            if (typeof entry !== 'string') return true
-            const path = normalize(entry)
-            return !privatePaths.some(root => path === root || path.startsWith(`${root}/`))
-          }) : value,
-        )}`
-      } catch {
-        return line
-      }
-    })
-    return next({ ...e, text })
   })
 
   on('prompt.submit', async ($, e, next) => {
@@ -172,7 +122,7 @@ export const registerTranslator = (
     }
 
     const hasForbidden = containsForbiddenChinese(rawText)
-    if (!hasForbidden && (ctx.displayMode === 'off' || ctx.options.englishPolicy === 'passthrough')) {
+    if (!hasForbidden && ctx.options.englishPolicy === 'passthrough') {
       return next(e)
     }
 
@@ -272,48 +222,6 @@ export const registerTranslator = (
 
   on('command.run', async ($, e, next) => {
     if (e.command === 'tr' || e.command === 'translator') {
-      const arg = e.args.trim().toLowerCase()
-      if (!arg) {
-        const opened = await $.ui.open({ id: TRANSLATOR_PANE_ID, title: 'Translator', focus: true })
-        void refreshStatus($, ctx)
-        if (!opened.isPlaced) {
-          $.ui.toast(`The translation pane could not open (${opened.reason}). You can use /tr bilingual, /tr zh, or /tr status.`, { timeoutMs: 6_000 })
-        }
-        return {}
-      }
-      if (arg === 'bilingual' || arg === 'zh' || arg === 'zh-only' || arg === 'pane' || arg === 'off') {
-        const mode: DisplayMode = arg === 'zh' ? 'zh-only' : arg
-        setDisplayMode($, ctx, mode)
-        return {}
-      }
-      if (arg === 'preview' || arg === 'auto') {
-        ctx.confirmMode = arg
-        $.ui.toast(`Prompt confirmation set to ${arg}.`, { timeoutMs: 2_500 })
-        return {}
-      }
-      if (arg === 'agy' || arg === 'api' || arg === 'gemini-api') {
-        const target: BackendName = arg === 'agy' ? 'agy' : 'gemini-api'
-        await switchBackend($, ctx, target)
-        return {}
-      }
-      if (arg === 'reset' || arg === 'resync') {
-        ctx.store.opening = []
-        ctx.store.summary = undefined
-        ctx.store.dirty = true
-        void saveBilingualStore($, ctx.store)
-        $.ui.toast('The next translation will rebuild context from the current session.', { timeoutMs: 3_000 })
-        return {}
-      }
-      if (arg === 'status') {
-        try {
-          ctx.cachedStatus = await daemonStatus($, ctx.daemon)
-          $.ui.toast(formatStatusText(ctx.displayMode, ctx.confirmMode, ctx.options.englishPolicy, ctx.cachedStatus), { timeoutMs: 12_000 })
-        } catch (err) {
-          $.ui.toast(`Could not read the translation daemon status. ${err instanceof Error ? err.message : String(err)}`, { timeoutMs: 6_000 })
-        }
-        return {}
-      }
-      $.ui.toast('Usage: /tr [bilingual|zh|pane|off|preview|auto|agy|api|status|reset]', { timeoutMs: 6_000 })
       return {}
     }
 
@@ -452,18 +360,17 @@ export const registerTranslator = (
   on('turn.step', async function* ($, e, next) {
     if (e.agentId) return yield* next(e)
 
-    if (ctx.displayMode === 'off') return yield* next(e)
     const { store, liveBlockHashes } = ctx
     const textBuffers = new Map<number, string>()
 
     const finishBlock = (idx: number) => {
       const text = textBuffers.get(idx)
       textBuffers.delete(idx)
-      if (!text?.trim() || ctx.store !== store || ctx.displayMode === 'off') return
+      if (!text?.trim() || ctx.store !== store) return
       const hash = hashText(text)
       liveBlockHashes.add(hash)
       if (liveBlockHashes.size > 400) liveBlockHashes.delete(liveBlockHashes.values().next().value!)
-      if (ctx.knownFullscreen !== false || ctx.displayMode === 'pane') {
+      if (ctx.knownFullscreen !== false) {
         void translateOutputBlock($, ctx, text, { classicSync: false })
       }
     }
@@ -521,9 +428,6 @@ export const registerTranslator = (
   )
 
   on('ui.render', { component: 'Pane' }, ($, e, next) => {
-    if (e.requestId === TRANSLATOR_PANE_ID) {
-      return renderTranslatorPane($, ctx, e as RenderInput<'Pane'>) as never
-    }
     if (e.requestId === PREVIEW_PANE_ID) {
       return renderPreviewPane($, ctx, e as RenderInput<'Pane'>) as never
     }

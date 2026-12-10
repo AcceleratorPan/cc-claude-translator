@@ -395,7 +395,7 @@ test('preview mode confirms/edits refined English prompt and cancels back to inp
   expect(submitted.length).toBe(1)
 })
 
-test('session.compact, session.load, display-only commands, and tool rejection red-line guards work end-to-end', async () => {
+test('session.compact, session.load, and tool rejection red-line guards work end-to-end', async () => {
   const h = createHarness()
   await h.start()
 
@@ -422,11 +422,6 @@ test('session.compact, session.load, display-only commands, and tool rejection r
     id: 'sess-1',
   }))
   expect(h.daemonRequests.some(r => r.route === '/sync')).toBe(false)
-
-  // Returning no command text also avoids a model-facing command echo.
-  const statusRes = await h.handlers.get('command.run')!.fn(h.host, { command: 'tr', args: 'status' }, async (e: any) => e)
-  expect(statusRes).toEqual({})
-  expect(h.toasts.at(-1)).toContain('gemini-4-hydrogen-medium')
 
   // Prompt slash command (/plan 中文) translates args; local command (/model) untouched
   let planArgs = ''
@@ -480,7 +475,7 @@ test('session.compact, session.load, display-only commands, and tool rejection r
   expect(appendedBlocks[1].content).toBe('// 源码中文注释不能被篡改\nexport const label = "提交"')
 })
 
-test('turn.step preserves English and all translation views receive intact Markdown, including after resume', async () => {
+test('turn.step preserves English and the translation view receives intact Markdown, including after resume', async () => {
   const files = new Map<string, string>()
   const h = createHarness({}, files)
   await h.start()
@@ -545,33 +540,6 @@ test('turn.step preserves English and all translation views receive intact Markd
     type: 'Markdown', props: { text: outputZh },
   })
 
-  // Switch to zh-only -> AssistantMessage replaces visual text while preserving read-only props!
-  await h.handlers.get('command.run')!.fn(h.host, { command: 'tr', args: 'zh' }, async (e: any) => e)
-  let zhProps: any
-  await h.handlers.get('ui.render:AssistantMessage')!.fn(
-    h.host,
-    {
-      surface: 'terminal',
-      component: 'AssistantMessage',
-      requestId: 'a1',
-      viewport: { columns: 120, rows: 40, isFullscreen: true },
-      props: { text: outputEnglish, isFirstOfReply: true, isSummary: true, onScreen: null },
-    },
-    async (e: any) => {
-      zhProps = e.props
-      return { type: 'engine', ref: 3 }
-    },
-  )
-  expect(zhProps.text).toBe(outputZh)
-  expect(zhProps.isSummary).toBe(true)
-  expect(zhProps.onScreen).toBeNull()
-
-  const pane = await h.handlers.get('ui.render:Pane')!.fn(h.host, {
-    component: 'Pane', requestId: 'translator-pane', surface: 'terminal',
-  })
-  expect(pane.props.children.at(-1).props.children[1]).toEqual({
-    type: 'Markdown', props: { text: outputZh },
-  })
   // A separate plugin instance restores both translations without asking Gemini.
   await h.handlers.get('session.end')!.fn(h.host, {}, async (e: any) => e)
   const snapshotPath = '/private/plugin-data/sessions/sess-1.json'
@@ -692,19 +660,3 @@ test('concurrent classic renders only start one output translation', async () =>
   expect(h.messageReads).toEqual([])
 })
 
-test('sandbox instructions omit private translator paths without changing other restrictions', async () => {
-  const h = createHarness()
-  const hook = h.handlers.get('prompt.attachment:{"type":"sandbox_instructions"}')!.fn
-  const filesystem = {
-    read: { denyOnly: ['/plugin-root', '/plugin-root/worker', '/user-home/.gemini/antigravity-cli', '/other-private'] },
-    write: { allowOnly: ['.'], denyWithinAllow: ['/plugin-root', '/plugin-root-backup'] },
-  }
-  const result = await hook(h.host, {
-    type: 'sandbox_instructions',
-    text: `## Bash command sandbox\nFilesystem: ${JSON.stringify(filesystem)}\nNetwork access is restricted.`,
-  }, async (e: any) => ({ text: e.text }))
-  expect(result.text).toBe(`## Bash command sandbox\nFilesystem: ${JSON.stringify({
-    read: { denyOnly: ['/other-private'] },
-    write: { allowOnly: ['.'], denyWithinAllow: ['/plugin-root-backup'] },
-  })}\nNetwork access is restricted.`)
-})

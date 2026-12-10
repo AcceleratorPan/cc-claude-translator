@@ -4,13 +4,11 @@ import {
   cancelPreview,
   confirmPreview,
   retranslatePreview,
-  setDisplayMode,
   startQuestionTranslation,
-  switchBackend,
   translateOutputBlock,
   type TranslatorCtx,
 } from './engine'
-import type { $, BackendName, DisplayMode } from './types'
+import type { $ } from './types'
 
 function clipLine(text: string, max = 90): string {
   const flat = text.replace(/\s+/g, ' ').trim()
@@ -25,7 +23,6 @@ export async function renderUserMessage(
 ) {
   if (typeof e.viewport?.isFullscreen === 'boolean') ctx.knownFullscreen = e.viewport.isFullscreen
   const mode = ctx.displayMode
-  if (mode === 'off' || mode === 'pane') return next(e)
 
   const record = ctx.store.getInputByText(e.props.text)
   if (!record) return next(e)
@@ -56,7 +53,6 @@ export async function renderAssistantMessage(
 ) {
   if (typeof e.viewport?.isFullscreen === 'boolean') ctx.knownFullscreen = e.viewport.isFullscreen
   const mode = ctx.displayMode
-  if (mode === 'off' || mode === 'pane') return next(e)
 
   const rawText = e.props.text
   if (!rawText || !rawText.trim()) return next(e)
@@ -146,8 +142,6 @@ export async function renderAskUserQuestion(
   e: RenderInput<'AskUserQuestion'>,
   next: (ev: RenderInput<'AskUserQuestion'>) => Promise<unknown>,
 ) {
-  if (ctx.displayMode === 'off') return next(e)
-
   const questions = e.props.questions as BuiltinToolInputs['AskUserQuestion']['questions']
   if (!Array.isArray(questions) || questions.length === 0) return next(e)
 
@@ -186,99 +180,6 @@ export async function renderAskUserQuestion(
     }
   })
   return next({ ...e, props: { ...e.props, questions: localized } })
-}
-
-export async function renderTranslatorPane($: $, ctx: TranslatorCtx, e: RenderInput<'Pane'>) {
-  const { Box, Text, Button, Markdown } = $.ui.resolve(e)
-  const mode = ctx.displayMode
-  const status = ctx.cachedStatus
-  const activeBackend = status?.activeBackend ?? ctx.activeBackend
-  const activeStats = activeBackend === 'gemini-api' ? status?.geminiApi : status?.agy
-
-  const modeBtn = (target: DisplayMode, label: string, hotkey: string) =>
-    Button({
-      key: `mode-${target}`,
-      label,
-      hotkey,
-      plain: true,
-      dimColor: mode !== target,
-      onPress: () => setDisplayMode($, ctx, target),
-    })
-
-  const backendBtn = (target: BackendName, label: string, hotkey: string) =>
-    Button({
-      key: `backend-${target}`,
-      label,
-      hotkey,
-      plain: true,
-      dimColor: activeBackend !== target,
-      onPress: () => switchBackend($, ctx, target),
-    })
-
-  const statusLine = activeStats
-    ? `Backend: ${activeBackend}${status?.failover ? ' (switched automatically)' : ''} · Model: ${activeStats.model} · Cache: ${activeStats.cacheHitPercent}%`
-    : `Backend: ${activeBackend} · Initializing…`
-
-  const recent = ctx.store.timeline.slice(-16)
-  const entryNodes = recent.flatMap(item => {
-    if (item.kind === 'user') {
-      const rec = ctx.store.inputs.get(item.hash)
-      if (!rec) return []
-      return [
-        Box({
-          flexDirection: 'column',
-          borderStyle: 'quote',
-          paddingLeft: 1,
-          marginTop: 1,
-          children: [
-            Text({ bold: true, children: [`你：${rec.rawInput}`] }),
-            Text({ dimColor: true, children: [`[EN · ${rec.action}] ${rec.refinedEnglish}`] }),
-          ],
-        }),
-      ]
-    }
-    const rec = ctx.store.outputs.get(item.hash)
-    if (!rec) return []
-    const body =
-      rec.status === 'done' || rec.status === 'streaming'
-        ? rec.zh
-        : rec.status === 'error'
-          ? `Translation failed (${rec.error || 'unknown error'})`
-          : 'Translating…'
-    return [
-      Box({
-        flexDirection: 'column',
-        marginTop: 1,
-        children: [
-          Text({ bold: true, color: 'cyan', children: ['Claude（中文译文）：'] }),
-          Markdown({ text: body }),
-        ],
-      }),
-    ]
-  })
-
-  return Box({
-    flexDirection: 'column',
-    children: [
-      Box({
-        flexDirection: 'row',
-        columnGap: 2,
-        children: [
-          modeBtn('bilingual', 'Bilingual', '1'),
-          modeBtn('zh-only', 'Chinese Only', '2'),
-          modeBtn('pane', 'Pane', '3'),
-          modeBtn('off', 'Off', '4'),
-          Text({ dimColor: true, children: ['|'] }),
-          backendBtn('agy', 'AGY', 'a'),
-          backendBtn('gemini-api', 'API', 'g'),
-        ],
-      }),
-      Text({ dimColor: true, children: [statusLine] }),
-      ...(entryNodes.length > 0
-        ? entryNodes
-        : [Text({ dimColor: true, children: ['Send a message in Chinese or English to see translations here.'] })]),
-    ],
-  })
 }
 
 export async function renderPreviewPane($: $, ctx: TranslatorCtx, e: RenderInput<'Pane'>) {

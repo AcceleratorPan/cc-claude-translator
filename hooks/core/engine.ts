@@ -6,9 +6,7 @@ import {
   normalizeEnglishAsciiTypography,
 } from './cjk'
 import {
-  daemonPushConfig,
   DaemonRequestError,
-  daemonStatus,
   daemonTranslateInput,
   daemonTranslateOutput,
   daemonTranslateOutputStream,
@@ -21,7 +19,6 @@ import type {
   BackendName,
   ConfirmMode,
   ContextEntry,
-  DaemonStatus,
   DisplayMode,
   FailoverInfo,
   InputKind,
@@ -29,7 +26,6 @@ import type {
   TranslatorOptions,
 } from './types'
 
-export const TRANSLATOR_PANE_ID = 'translator-pane'
 export const PREVIEW_PANE_ID = 'translator-preview'
 
 export type TranslatorCtx = {
@@ -39,7 +35,6 @@ export type TranslatorCtx = {
   liveBlockHashes: Set<string>
   displayMode: DisplayMode
   activeBackend: BackendName
-  cachedStatus?: DaemonStatus
   preview?: PreviewSession
   knownFullscreen?: boolean
   daemon: DaemonState
@@ -224,31 +219,6 @@ export function startQuestionTranslation($: $, ctx: TranslatorCtx, key: string, 
       if (ctx.store === store) $.ui.invalidate('ui.render')
     }
   })()
-}
-
-export function setDisplayMode($: $, ctx: TranslatorCtx, mode: DisplayMode) {
-  ctx.displayMode = mode
-  $.ui.invalidate('ui.render')
-  if (mode === 'pane') {
-    void $.ui.open({ id: TRANSLATOR_PANE_ID, title: 'Translator' }).catch(() => undefined)
-  }
-  $.ui.toast(`Translation display mode set to ${mode}.`, { timeoutMs: 2_500 })
-}
-
-export async function switchBackend($: $, ctx: TranslatorCtx, target: BackendName) {
-  ctx.activeBackend = target
-  try {
-    ctx.cachedStatus = await daemonPushConfig($, ctx.daemon, { backend: target })
-    $.ui.toast(`Translation backend switched to ${target}.`, { timeoutMs: 2_500 })
-  } catch (err) {
-    $.ui.toast(`Could not switch translation backends. ${err instanceof Error ? err.message : String(err)}`, { timeoutMs: 4_000 })
-  }
-  $.ui.invalidate('ui.render')
-}
-
-export async function refreshStatus($: $, ctx: TranslatorCtx) {
-  ctx.cachedStatus = await daemonStatus($, ctx.daemon).catch(() => ctx.cachedStatus)
-  $.ui.invalidate('ui.render')
 }
 
 export async function confirmPreview($: $, ctx: TranslatorCtx) {

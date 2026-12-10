@@ -3,7 +3,7 @@ import type { EngineInterface } from 'claude-code'
 export type $ = EngineInterface
 
 export type BackendName = 'agy' | 'gemini-api'
-export type DisplayMode = 'bilingual' | 'zh-only' | 'pane' | 'off'
+export type DisplayMode = 'bilingual' | 'zh-only'
 export type ConfirmMode = 'auto' | 'preview'
 export type EnglishPolicy = 'polish' | 'minimal' | 'passthrough'
 export type InputKind = 'prompt' | 'compact' | 'command' | 'answer' | 'rejection'
