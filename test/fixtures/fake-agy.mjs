@@ -19,7 +19,7 @@ function record(entry) {
   fs.appendFileSync(logFile, JSON.stringify(entry) + '\n')
 }
 
-record({ type: 'spawn', argv: process.argv.slice(2), cwd: process.cwd() })
+record({ type: 'spawn', pid: process.pid, argv: process.argv.slice(2), cwd: process.cwd() })
 
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + '\n')
@@ -28,6 +28,7 @@ function send(msg) {
 let sessionSeq = 0
 let promptCount = 0
 const sessions = new Set()
+const pendingPrompts = new Map()
 let activeModel = 'gemini-4-carbon-low'
 let activeEffort = 'low'
 let activeMode = 'default'
@@ -140,6 +141,7 @@ lines.on('line', async line => {
   }
 
   if (method === 'session/cancel') {
+    pendingPrompts.get(params.sessionId)?.()
     return
   }
 
@@ -168,6 +170,31 @@ lines.on('line', async line => {
         ],
       })
       record({ type: 'permission_result', result: permRes })
+    }
+
+    if (text.includes('[TASK: PRIME]') || text.includes('[TASK: OUTPUT_BATCH]')) {
+      if (text.includes('[TASK: OUTPUT_BATCH]') && scenario.batchDelay) {
+        const completed = await new Promise(resolve => {
+          const timer = setTimeout(() => resolve(true), scenario.batchDelay)
+          pendingPrompts.set(params.sessionId, () => {
+            clearTimeout(timer)
+            resolve(false)
+          })
+        })
+        pendingPrompts.delete(params.sessionId)
+        if (!completed) return send({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } })
+      }
+      const reply = text.includes('[TASK: PRIME]')
+        ? '<ok/>'
+        : [...text.matchAll(/<block id="([^"]+)">([\s\S]*?)<\/block>/g)]
+            .filter((_, index) => index !== scenario.omitBatchIndex)
+            .map(([, blockId]) => `<block id="${blockId}">中文块 ${blockId}</block>`).join('\n')
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply } } },
+      })
+      return send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
     }
 
     if (text.includes('[TASK: INPUT_REFINE]') || text.includes('[TASK: INPUT_REFINE_REVISION')) {

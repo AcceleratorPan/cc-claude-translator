@@ -7,6 +7,10 @@ function cancellation() {
   return Object.assign(new Error('Translation cancelled'), { httpStatus: 499, errorCode: 'CANCELLED' })
 }
 
+function staleConversation() {
+  return Object.assign(new Error('The conversation has changed'), { httpStatus: 409, errorCode: 'STALE_CONVERSATION' })
+}
+
 function preemption() {
   return Object.assign(new Error('Translation preempted by input'), { errorCode: 'PREEMPTED' })
 }
@@ -19,6 +23,7 @@ export class TranslatorCoordinator {
       agyModel: config.agyModel ?? 'gemini-4-hydrogen-medium',
       agyEffort: config.agyEffort ?? 'inherit',
       agyPath: config.agyPath || 'agy',
+      agyCwd: config.agyCwd,
       geminiApiKey: config.geminiApiKey || '',
       geminiModel: config.geminiModel || 'gemini-2.5-flash',
       geminiBaseUrl: config.geminiBaseUrl || 'https://generativelanguage.googleapis.com',
@@ -29,7 +34,10 @@ export class TranslatorCoordinator {
     this.activeBackendName = this.config.backend
     this.failoverInfo = null
     this.unreportedFailover = null
-    this.conversation = new ConversationContext()
+    this.conversation = null
+    this.closedIds = new Map()
+    this.latestGeneration = 0
+    this.pendingClose = false
     this.queue = []
     this.running = false
     this.activeRequest = null
@@ -41,8 +49,37 @@ export class TranslatorCoordinator {
     return this.activeBackendName === 'gemini-api' ? this.geminiBackend : this.agyBackend
   }
 
-  enqueue(task, { priority = false, signal } = {}) {
+  conversationFor({ conversationId, generation = 0 }) {
+    if (typeof conversationId !== 'string' || !conversationId) {
+      throw Object.assign(new Error('conversationId is required'), { httpStatus: 400, errorCode: 'CONVERSATION_REQUIRED' })
+    }
+    if (generation < this.latestGeneration || generation <= (this.closedIds.get(conversationId) ?? -1)) {
+      throw staleConversation()
+    }
+    if (this.conversation?.id === conversationId && this.conversation.generation === generation) return this.conversation
+    if (this.conversation) this.closeConversation(this.conversation.id, this.conversation.generation)
+    this.latestGeneration = generation
+    this.conversation = new ConversationContext(conversationId)
+    this.conversation.generation = generation
+    return this.conversation
+  }
+
+  closeConversation(id, generation = 0) {
+    const previous = this.closedIds.get(id) ?? -1
+    this.closedIds.delete(id)
+    this.closedIds.set(id, Math.max(previous, generation))
+    if (this.closedIds.size > 32) this.closedIds.delete(this.closedIds.keys().next().value)
+    if (this.conversation?.id !== id || this.conversation.generation !== generation) return
+    this.conversation.closed = true
+    this.conversation = null
+    this.cancel('all')
+    this.pendingClose = true
+    void this.drain()
+  }
+
+  enqueue(task, { priority = false, signal, conversation } = {}) {
     if (this.closed) return Promise.reject(new Error('translator daemon is shutting down'))
+    if (conversation?.closed) return Promise.reject(staleConversation())
     return new Promise((resolve, reject) => {
       const item = { task, resolve, reject, priority, signal, preemptions: 0 }
       const firstBackground = priority ? this.queue.findIndex(pending => !pending.priority) : -1
@@ -64,7 +101,13 @@ export class TranslatorCoordinator {
     if (this.running) return
     this.running = true
     try {
-      while (this.queue.length > 0 && !this.closed) {
+      while ((this.pendingClose || this.queue.length > 0) && !this.closed) {
+        if (this.pendingClose) {
+          this.pendingClose = false
+          this.geminiBackend.resetHistory()
+          await this.agyBackend.closeSession()
+          continue
+        }
         const item = this.queue.shift()
         if (item.signal?.aborted) {
           item.reject(cancellation())
@@ -170,9 +213,9 @@ export class TranslatorCoordinator {
 
   translateInput(req, signal) {
     return this.enqueue(current => this.executeWithFailover(
-      backend => backend.translateInput({ ...req, conversation: this.conversation, englishPolicy: req.englishPolicy || this.config.englishPolicy, signal: current }),
+      backend => backend.translateInput({ ...req, englishPolicy: req.englishPolicy || this.config.englishPolicy, signal: current }),
       current,
-    ), { priority: true, signal })
+    ), { priority: true, signal, conversation: req.conversation })
   }
 
   translateOutput(req, signal, onDelta) {
@@ -180,30 +223,62 @@ export class TranslatorCoordinator {
     return this.enqueue((current, restarted) => {
       if (restarted) reset()
       return this.executeWithFailover(
-        backend => backend.translateOutput({ ...req, conversation: this.conversation, signal: current }, onDelta),
+        backend => backend.translateOutput({ ...req, signal: current }, onDelta),
         current,
         reset,
       )
-    }, { signal })
+    }, { signal, conversation: req.conversation })
   }
 
   translateQuestions(req, signal) {
     return this.enqueue(current => this.executeWithFailover(
-      backend => backend.translateQuestions({ ...req, conversation: this.conversation, signal: current }),
+      backend => backend.translateQuestions({ ...req, signal: current }),
       current,
-    ), { priority: true, signal })
+    ), { priority: true, signal, conversation: req.conversation })
   }
 
-  switchBackend(backend) {
-    return this.enqueue(() => {
-      if (backend === 'agy' || backend === 'gemini-api') {
-        this.config.backend = backend
-        this.activeBackendName = backend
-        this.failoverInfo = null
-        this.unreportedFailover = null
+  prime(req, signal) {
+    return this.enqueue(current => this.executeWithFailover(
+      backend => backend.prime({ ...req, signal: current }),
+      current,
+    ), { signal, conversation: req.conversation })
+  }
+
+  async translateBatch({ blocks, ...req }, signal, onItem) {
+    const translateOne = async ({ id, englishText }) => {
+      const { zh } = await this.translateOutput({ ...req, englishText }, signal)
+      if (!zh.trim()) throw new Error(`Empty translation for block ${id}`)
+      onItem({ id, zh })
+    }
+    const translateGroup = async group => {
+      if (!group.length) return
+      const tagged = group.map(({ englishText }, index) => ({ id: String(index), englishText }))
+      const { items } = await this.enqueue(current => this.executeWithFailover(
+        backend => backend.translateBatch({ ...req, blocks: tagged, signal: current }),
+        current,
+      ), { signal, conversation: req.conversation })
+      for (const [index, block] of group.entries()) {
+        const zh = items.get(String(index))
+        if (zh) onItem({ id: block.id, zh })
+        else await translateOne(block)
       }
-      return { ok: true, status: this.getStatus() }
-    })
+    }
+    let group = []
+    let length = 0
+    for (const block of blocks) {
+      if (length + block.englishText.length > 12_000) {
+        await translateGroup(group)
+        group = []
+        length = 0
+      }
+      if (block.englishText.length > 12_000) {
+        await translateOne(block)
+      } else {
+        group.push(block)
+        length += block.englishText.length
+      }
+    }
+    await translateGroup(group)
   }
 
   cancel(scope = 'all') {

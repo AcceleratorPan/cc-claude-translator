@@ -121,8 +121,9 @@ test('daemon automatically fails over from agy to gemini-api with freshly seeded
 
   try {
     await daemon.ready
-    assert.equal((await httpUnix(socketPath, 'POST', '/config', { backend: 'gemini-api' }, 'Bearer wrong')).status, 401)
+    assert.equal((await httpUnix(socketPath, 'POST', '/prime', {}, 'Bearer wrong')).status, 401)
     const t1 = await httpUnix(socketPath, 'POST', '/translate-input', {
+      conversationId: 'claude-1',
       text: '帮我查登录超时',
       kind: 'prompt',
       context: [{ role: 'user', text: 'Old context from the first request.' }],
@@ -134,6 +135,7 @@ test('daemon automatically fails over from agy to gemini-api with freshly seeded
 
     // The API starts with a seed assembled from the conversation ring.
     const t2 = await httpUnix(socketPath, 'POST', '/translate-input', {
+      conversationId: 'claude-1',
       text: '继续改这个文件',
       kind: 'prompt',
       context: [{ role: 'user', text: 'Opening task about auth.ts.' }, { role: 'assistant', text: 'Analyzed auth.ts timeout.' }],
@@ -182,6 +184,7 @@ test('daemon returns 429 QUOTA_EXHAUSTED_NO_FALLBACK when agy hits quota and no 
   try {
     await daemon.ready
     const res = await httpUnix(socketPath, 'POST', '/translate-input', {
+      conversationId: 'claude-1',
       text: '帮我修复这个报错',
       kind: 'prompt',
     })
@@ -196,5 +199,119 @@ test('daemon returns 429 QUOTA_EXHAUSTED_NO_FALLBACK when agy hits quota and no 
   } finally {
     daemon.child.kill()
     fs.rmSync(sockDir, { recursive: true, force: true })
+  }
+})
+
+async function until(check, timeout = 2_000) {
+  const deadline = Date.now() + timeout
+  while (Date.now() < deadline) {
+    const result = check()
+    if (result) return result
+    await new Promise(resolve => setTimeout(resolve, 15))
+  }
+  assert.fail('Timed out waiting for daemon activity')
+}
+
+function readEvents(file) {
+  return fs.existsSync(file)
+    ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+    : []
+}
+
+const readBatch = response => response.text.trim().split('\n').map(line => JSON.parse(line))
+
+test('daemon primes, streams batch items, preempts on input, and switches conversations during output', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-tr-session-'))
+  const socketPath = path.join(dir, '.rt', 'one', 's')
+  const agyCwd = path.join(dir, 'w', 'one')
+  const logFile = path.join(dir, 'events.jsonl')
+  const old = { conversationId: 'claude-1', generation: 1 }
+  const fresh = { conversationId: 'claude-2', generation: 3 }
+  const daemon = spawnDaemon({ socketPath, config: { agyPath: FAKE_AGY, agyCwd } }, {
+    FAKE_AGY_SCENARIO: JSON.stringify({ logFile, batchDelay: 350, omitBatchIndex: 1 }),
+  })
+  const rpc = (route, body) => httpUnix(socketPath, 'POST', route, body)
+  const batch = () => rpc('/translate-output-batch', {
+    ...old,
+    blocks: [{ id: 'a', englishText: 'First' }, { id: 'b', englishText: 'Second' }],
+  })
+  const batchCount = () => readEvents(logFile).filter(event =>
+    event.method === 'session/prompt' && event.params.prompt[0].text.includes('[TASK: OUTPUT_BATCH]')).length
+
+  try {
+    await daemon.ready
+    assert.equal(fs.statSync(path.dirname(socketPath)).mode & 0o777, 0o700)
+    assert.equal(fs.statSync(socketPath).mode & 0o777, 0o600)
+    assert.equal((await rpc('/config', {})).status, 404)
+    assert.equal((await rpc('/prime', {})).status, 400)
+    assert.equal((await rpc('/prime', { ...old, context: [{ role: 'assistant', text: 'Reference only' }] })).status, 200)
+    assert.equal(fs.statSync(agyCwd).mode & 0o777, 0o700)
+
+    const first = batch()
+    await until(() => batchCount() === 1)
+    const input = await rpc('/translate-input', { ...old, text: '继续' })
+    assert.equal(input.status, 200)
+    assert.equal(JSON.parse(input.text).english, 'Investigate and fix the login timeout issue cleanly.')
+    assert.deepEqual(readBatch(await first).map(event => event.id ?? event.type), ['a', 'b', 'done'])
+    const prompts = readEvents(logFile).filter(event => event.method === 'session/prompt').map(event => event.params.prompt[0].text)
+    assert.deepEqual(prompts.slice(0, 4).map(prompt => /\[TASK: (\w+)\]/.exec(prompt)[1]), ['PRIME', 'OUTPUT_BATCH', 'INPUT_REFINE', 'OUTPUT_BATCH'])
+
+    const cancelled = batch()
+    await until(() => batchCount() === 3)
+    const started = Date.now()
+    await rpc('/conversation/close', old)
+    assert.equal((await rpc('/translate-input', { ...fresh, text: '你好' })).status, 200)
+    assert.ok(Date.now() - started < 1_000)
+    assert.equal(readBatch(await cancelled).at(-1).errorCode, 'CANCELLED')
+    assert.equal((await rpc('/translate-output-batch', { ...old, blocks: [] })).status, 409)
+    const lifecycle = readEvents(logFile).filter(event => ['session/new', 'session/close'].includes(event.method))
+    assert.deepEqual(lifecycle.map(event => event.method), ['session/new', 'session/close', 'session/new'])
+
+    const resumed = { ...old, generation: 5 }
+    assert.equal((await rpc('/translate-input', { ...resumed, text: '继续' })).status, 200)
+    assert.equal((await rpc('/prime', old)).status, 409)
+    await rpc('/conversation/close', old)
+    assert.equal((await rpc('/prime', resumed)).status, 200)
+
+    await rpc('/shutdown', {})
+    assert.equal(await daemon.exited, 0)
+    assert.equal(fs.existsSync(path.dirname(socketPath)), false)
+    assert.equal(fs.existsSync(agyCwd), false)
+  } finally {
+    daemon.child.kill()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('daemon stops its ACP process and removes private directories when the parent is killed', { timeout: 11_000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-tr-orphan-'))
+  const socketPath = path.join(dir, 'runtime', 's')
+  const agyCwd = path.join(dir, 'work')
+  const logFile = path.join(dir, 'events.jsonl')
+  const config = { token: TOKEN, socketPath, config: { agyPath: FAKE_AGY, agyCwd } }
+  const parent = spawn(process.execPath, ['-e', `
+    const { spawn } = require('node:child_process')
+    const child = spawn(process.execPath, [process.argv[1]], { stdio: ['pipe', 'pipe', 'ignore'] })
+    child.stdout.pipe(process.stdout)
+    child.stdin.end(process.argv[2])
+  `, DAEMON_PATH, JSON.stringify(config)], {
+    stdio: ['ignore', 'pipe', 'inherit'],
+    env: { ...process.env, FAKE_AGY_SCENARIO: JSON.stringify({ logFile }) },
+  })
+  let agyPid
+  try {
+    await until(() => fs.existsSync(socketPath))
+    const response = await httpUnix(socketPath, 'POST', '/prime', { conversationId: 'orphan' })
+    assert.equal(response.status, 200)
+    agyPid = readEvents(logFile).find(event => event.type === 'spawn').pid
+    parent.kill('SIGKILL')
+    await until(() => !fs.existsSync(path.dirname(socketPath)) && !fs.existsSync(agyCwd), 9_500)
+    assert.throws(() => process.kill(agyPid, 0), { code: 'ESRCH' })
+  } finally {
+    parent.kill()
+    if (agyPid) {
+      try { process.kill(agyPid, 'SIGTERM') } catch {}
+    }
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })

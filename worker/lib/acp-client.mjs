@@ -83,7 +83,7 @@ export class AcpClient {
 
     const killOnExit = () => {
       try {
-        this.child.kill('SIGKILL')
+        this.child.kill('SIGTERM')
       } catch {}
     }
     process.on('exit', killOnExit)

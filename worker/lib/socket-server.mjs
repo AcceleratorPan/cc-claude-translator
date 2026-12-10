@@ -5,6 +5,7 @@ import path from 'node:path'
 
 export function listenUnixSocket(socketPath, token, onRequest) {
   const dir = path.dirname(socketPath)
+  fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 })
   fs.mkdirSync(dir, { mode: 0o700 })
   const authorization = `Bearer ${token}`
 

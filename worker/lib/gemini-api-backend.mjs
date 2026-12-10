@@ -2,12 +2,15 @@ import { ConversationContext } from './conversation.mjs'
 import { classifyError } from './errors.mjs'
 import {
   buildInputRefinePrompt,
+  buildOutputBatchPrompt,
+  buildPrimePrompt,
   buildOutputTranslatePrompt,
   buildQuestionsTranslatePrompt,
   buildRedlineRejectionPrompt,
   INPUT_REFINE_SCHEMA,
   MAX_REDLINE_RETRIES,
   parseInputRefineResponse,
+  parseOutputBatchResponse,
   parseQuestionsTranslateResponse,
   QUESTIONS_TRANSLATE_SCHEMA,
   SESSION_PRIMER,
@@ -358,6 +361,23 @@ export class GeminiApiBackend {
       const { text, usage, latencyMs } = await send(prompt, { responseSchema: QUESTIONS_TRANSLATE_SCHEMA })
       const items = parseQuestionsTranslateResponse(text, { format: 'json' })
       return { items, usage, latencyMs, model: this.model }
+    })
+  }
+
+  async prime(req) {
+    return this.runTask(req, async send => {
+      const { text } = await send(buildPrimePrompt())
+      if (text.trim() !== '<ok/>') throw new Error('Translation context prime was not acknowledged')
+      return { ok: true }
+    })
+  }
+
+  async translateBatch(req) {
+    return this.runTask(req, async send => {
+      const { text } = await send(buildOutputBatchPrompt(req.blocks))
+      const items = parseOutputBatchResponse(text)
+      const translatedOutputs = req.blocks.filter(block => items.has(block.id)).map(block => block.englishText)
+      return { items, translatedOutputs }
     })
   }
 

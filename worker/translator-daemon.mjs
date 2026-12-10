@@ -2,10 +2,20 @@
 // Persistent per-Claude-Code-window Gemini translator daemon.
 // Reads one JSON init config object from stdin (so API keys never appear in argv),
 // binds a private 0600 Unix domain socket, emits `{ type: "ready", socket }` on stdout,
-// and serves translation, streaming, context sync, failover, and cancellation requests.
+// and serves translation, streaming, incremental context, failover, and cancellation requests.
 
 import { TranslatorCoordinator } from './lib/daemon-core.mjs'
 import { listenUnixSocket } from './lib/socket-server.mjs'
+
+process.title = 'node'
+
+function errorBody(err) {
+  return {
+    ok: false,
+    errorCode: err?.errorCode ?? 'TRANSLATION_FAILED',
+    message: err instanceof Error ? err.message : String(err),
+  }
+}
 
 function emit(event) {
   try {
@@ -21,6 +31,7 @@ async function readInitConfig() {
 }
 
 async function main() {
+  const ppid0 = process.ppid
   const init = await readInitConfig()
   const socketPath = init.socketPath
   if (!socketPath || typeof socketPath !== 'string' || typeof init.token !== 'string' || !init.token) {
@@ -60,7 +71,7 @@ async function main() {
     }
 
     if (url === '/cancel' && method === 'POST') {
-      coordinator.cancel()
+      coordinator.cancel(data?.scope === 'all' ? 'all' : 'output')
       return reply(200, { ok: true })
     }
 
@@ -72,72 +83,65 @@ async function main() {
       return
     }
 
-    if (url === '/config' && method === 'POST') {
-      const result = await coordinator.switchBackend(data?.backend)
-      return reply(200, result)
-    }
-
-    if (url === '/translate-input' && method === 'POST') {
-      try {
-        const result = await coordinator.translateInput(data ?? {}, signal)
-        return reply(200, { ok: true, ...result })
-      } catch (err) {
-        return reply(err?.httpStatus ?? 500, {
-          ok: false,
-          errorCode: err?.errorCode ?? 'TRANSLATION_FAILED',
-          message: err instanceof Error ? err.message : String(err),
-        })
+    if (url === '/conversation/close' && method === 'POST') {
+      if (typeof data?.conversationId !== 'string' || !data.conversationId) {
+        return reply(400, { ok: false, errorCode: 'CONVERSATION_REQUIRED', message: 'conversationId is required' })
       }
+      coordinator.closeConversation(data.conversationId, data.generation)
+      return reply(200, { ok: true })
     }
 
-    if (url === '/translate-questions' && method === 'POST') {
-      try {
-        const result = await coordinator.translateQuestions(data ?? {}, signal)
-        return reply(200, { ok: true, ...result })
-      } catch (err) {
-        return reply(err?.httpStatus ?? 500, {
-          ok: false,
-          errorCode: err?.errorCode ?? 'TRANSLATION_FAILED',
-          message: err instanceof Error ? err.message : String(err),
-        })
+    if (method !== 'POST' || !['/translate-input', '/translate-questions', '/translate-output', '/translate-output-batch', '/prime'].includes(url)) {
+      return reply(404, { ok: false, errorCode: 'NOT_FOUND', message: `unknown route ${method} ${url}` })
+    }
+
+    let req
+    try {
+      const conversation = coordinator.conversationFor(data ?? {})
+      req = { ...data, conversation }
+      if (url === '/translate-output-batch' && (!Array.isArray(req.blocks) ||
+          req.blocks.some(block => typeof block?.id !== 'string' || typeof block?.englishText !== 'string'))) {
+        return reply(400, { ok: false, errorCode: 'INVALID_BLOCKS', message: 'blocks must contain id and englishText' })
       }
+    } catch (err) {
+      return reply(err?.httpStatus ?? 500, errorBody(err))
     }
 
-    if (url === '/translate-output' && method === 'POST') {
-      if (data?.stream) {
-        stream.start(200)
-        try {
-          const result = await coordinator.translateOutput(data ?? {}, signal, delta => {
-            if (!stream.closed) stream.write(delta === null ? { type: 'reset' } : { type: 'delta', text: delta })
+    if (url === '/translate-output-batch' || (url === '/translate-output' && req.stream)) {
+      stream.start(200)
+      try {
+        if (url === '/translate-output-batch') {
+          await coordinator.translateBatch(req, signal, item => stream.write({ type: 'item', ...item }))
+          stream.end({ type: 'done' })
+        } else {
+          const result = await coordinator.translateOutput(req, signal, delta => {
+            stream.write(delta === null ? { type: 'reset' } : { type: 'delta', text: delta })
           })
           stream.end({ type: 'done', ok: true, ...result })
-        } catch (err) {
-          stream.end({
-            type: 'error',
-            ok: false,
-            errorCode: err?.errorCode ?? 'TRANSLATION_FAILED',
-            message: err instanceof Error ? err.message : String(err),
-          })
         }
-        return
-      }
-      try {
-        const result = await coordinator.translateOutput(data ?? {}, signal)
-        return reply(200, { ok: true, ...result })
       } catch (err) {
-        return reply(err?.httpStatus ?? 500, {
-          ok: false,
-          errorCode: err?.errorCode ?? 'TRANSLATION_FAILED',
-          message: err instanceof Error ? err.message : String(err),
-        })
+        stream.end({ type: 'error', ...errorBody(err) })
       }
+      return
     }
 
-    reply(404, { ok: false, errorCode: 'NOT_FOUND', message: `unknown route ${method} ${url}` })
+    try {
+      const result = url === '/translate-input' ? await coordinator.translateInput(req, signal)
+        : url === '/translate-questions' ? await coordinator.translateQuestions(req, signal)
+        : url === '/prime' ? await coordinator.prime(req, signal)
+        : await coordinator.translateOutput(req, signal)
+      return reply(200, { ok: true, ...result })
+    } catch (err) {
+      return reply(err?.httpStatus ?? 500, errorBody(err))
+    }
   })
 
   await server.ready
   emit({ type: 'ready', socket: socketPath, status: coordinator.getStatus() })
+  setInterval(() => {
+    if (process.ppid !== ppid0) return void shutdown(0)
+    try { process.kill(ppid0, 0) } catch { void shutdown(0) }
+  }, 5000).unref()
 
 }
 

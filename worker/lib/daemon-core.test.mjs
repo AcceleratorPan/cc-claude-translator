@@ -28,7 +28,8 @@ test('output cancellation preserves active and queued priority work', async () =
 test('input preempts a streaming output at most twice and the stream resets on retry', async () => {
   const runs = []
   const deltas = []
-  const third = Promise.withResolvers()
+  let finishThird
+  const third = new Promise(resolve => { finishThird = resolve })
   const coordinator = new TranslatorCoordinator({}, {
     agyBackend: {
       cancel() { runs.push('cancel') },
@@ -36,7 +37,7 @@ test('input preempts a streaming output at most twice and the stream resets on r
         runs.push('output')
         onDelta('partial')
         if (runs.filter(run => run === 'output').length === 3) {
-          await third.promise
+          await third
           return { zh: 'complete' }
         }
         return waitForAbort(signal)
@@ -53,7 +54,7 @@ test('input preempts a streaming output at most twice and the stream resets on r
   await coordinator.translateInput({ text: '第二次' })
   const queuedInput = coordinator.translateInput({ text: '第三次' })
   assert.deepEqual(runs, ['output', 'cancel', 'input', 'output', 'cancel', 'input', 'output'])
-  third.resolve()
+  finishThird()
   assert.equal((await output).zh, 'complete')
   assert.equal((await queuedInput).english, 'translated')
   assert.deepEqual(deltas, ['partial', null, 'partial', null, 'partial'])

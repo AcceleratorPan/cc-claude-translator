@@ -6,11 +6,14 @@ import { ConversationContext } from './conversation.mjs'
 import { classifyError } from './errors.mjs'
 import {
   buildInputRefinePrompt,
+  buildOutputBatchPrompt,
+  buildPrimePrompt,
   buildOutputTranslatePrompt,
   buildQuestionsTranslatePrompt,
   buildRedlineRejectionPrompt,
   MAX_REDLINE_RETRIES,
   parseInputRefineResponse,
+  parseOutputBatchResponse,
   parseOutputTranslateResponse,
   parseQuestionsTranslateResponse,
   StreamingTagExtractor,
@@ -57,6 +60,7 @@ export class AgyBackend {
     this.requestedEffort = config.agyEffort ?? 'inherit'
     this.effectiveModel = this.requestedModel || null
     this.effectiveEffort = this.requestedEffort === 'inherit' ? null : this.requestedEffort
+    this.agyCwd = config.agyCwd
     this.sandboxDir = null
     this.client = null
     this.sessionId = null
@@ -73,7 +77,13 @@ export class AgyBackend {
 
   ensureSandboxDir() {
     if (this.sandboxDir && fs.existsSync(this.sandboxDir)) return this.sandboxDir
-    this.sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-tr-agy-'))
+    if (this.agyCwd) {
+      fs.mkdirSync(path.dirname(this.agyCwd), { recursive: true, mode: 0o700 })
+      fs.mkdirSync(this.agyCwd, { mode: 0o700 })
+      this.sandboxDir = this.agyCwd
+    } else {
+      this.sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), '.'))
+    }
     fs.chmodSync(this.sandboxDir, 0o700)
     return this.sandboxDir
   }
@@ -274,6 +284,13 @@ export class AgyBackend {
       rawText += chunk
       onRawChunk?.(chunk)
     }
+    let cancelTimer
+    const abort = () => {
+      cancelTimer = setTimeout(() => {
+        if (this.client === client) void this.closeClientOnly()
+      }, 500).unref()
+    }
+    signal?.addEventListener('abort', abort, { once: true })
     try {
       const promptRes = await client.request('session/prompt', { sessionId, prompt: promptBlocks }, MAX_PROMPT_TIMEOUT_MS)
       client.cancelPendingServerRequests()
@@ -303,6 +320,8 @@ export class AgyBackend {
       if (client?.fatalError) this.sessionId = null
       throw Object.assign(new Error(classified.message), { classified, cause: err })
     } finally {
+      clearTimeout(cancelTimer)
+      signal?.removeEventListener('abort', abort)
       this.inFlight = false
       this.activeChunkHandler = null
     }
@@ -395,6 +414,21 @@ export class AgyBackend {
       latencyMs,
       model: this.effectiveModel || this.requestedModel || 'agy-default',
     }
+  }
+
+  async prime(req) {
+    const { rawText } = await this.runTask(buildPrimePrompt(), req)
+    if (rawText.trim() !== '<ok/>') throw new Error('Translation context prime was not acknowledged')
+    return { ok: true }
+  }
+
+  async translateBatch(req) {
+    const { rawText } = await this.runTask(buildOutputBatchPrompt(req.blocks), req)
+    const items = parseOutputBatchResponse(rawText)
+    for (const block of req.blocks) {
+      if (items.has(block.id)) this.conversation.deliveredText('assistant', block.englishText)
+    }
+    return { items }
   }
 
   cancel() {
