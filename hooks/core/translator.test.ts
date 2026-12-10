@@ -50,7 +50,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
 
   let sessionId = 'sess-1'
   const messageReads: (number | undefined)[] = []
-  let messages: { role: 'user' | 'assistant'; text: string; toolUses?: any[] }[] = []
+  let messages: { role: 'user' | 'assistant'; text: string; toolUses?: any[]; toolResults?: unknown[] }[] = []
   const toasts: string[] = []
   const statuses: (string | undefined)[] = []
   let invalidations = 0
@@ -252,10 +252,14 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
         }
         return { status: 200, ok: true, text: JSON.stringify({ ok: true }) }
       },
-      stream: (_url: string, init?: { body?: string }) => {
+      stream: (url: string, init?: { body?: string }) => {
+        const route = url.replace(/^http:\/\/translator/, '')
         const body = init?.body ? JSON.parse(init.body) : {}
-        daemonRequests.push({ method: 'POST', route: '/translate-output', body })
-        const lines = translateOutputImpl(body)
+        daemonRequests.push({ method: 'POST', route, body })
+        const lines = route === '/translate-output-batch'
+          ? [...body.blocks.map(({ id, englishText }: any) => JSON.stringify({ type: 'item', id, zh: `译文 ${englishText}` }) + '\n'),
+              JSON.stringify({ type: 'done' }) + '\n']
+          : translateOutputImpl(body)
         return (async function* () {
           for (const text of lines) yield { text }
         })()
@@ -301,7 +305,11 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
 test('prompt.submit translates Chinese to pure English, enforces strict red-line drop on quota/CJK leak, and honors !raw', async () => {
   const h = createHarness()
   await h.start()
-  expect(h.registeredCommands[0]?.name).toBe('tr')
+  expect(h.registeredCommands).toEqual([{
+    name: 'tr', description: 'Translate Claude output to Chinese', argumentHint: '[on|off|all|N]', immediate: true,
+  }])
+  await h.start()
+  expect(h.registeredCommands.length).toBe(1)
 
   const submitted: string[] = []
   const submit = (text: string, extra = {}) =>
@@ -715,4 +723,45 @@ test('clear closes the old daemon conversation and the next input uses a new gen
     conversationId: 'sess-1', generation: requests[0]!.body.generation,
   })
   expect(h.spawnConfigs.length).toBe(1)
+})
+
+test('/tr selects prompt rounds, skips completed output, and keeps every reply display-only', async () => {
+  const h = createHarness()
+  await h.start()
+  const command = (args: string) => h.handlers.get('command.run')!.fn(
+    h.host, { command: 'tr', args }, async () => { throw new Error('/tr ran a downstream command') },
+  )
+  const displayOnly = { isTextDisplayOnly: true }
+  h.setMessages([
+    { role: 'assistant', text: 'Preamble' },
+    { role: 'user', text: 'First prompt' },
+    { role: 'assistant', text: 'First block' },
+    { role: 'user', text: 'Second prompt' },
+    { role: 'assistant', text: 'Second block' },
+    { role: 'user', text: 'Third prompt' },
+    { role: 'assistant', text: 'Third block' },
+    { role: 'user', text: 'Fourth prompt' },
+    { role: 'assistant', text: 'Fourth block' },
+    { role: 'user', text: 'Tool result', toolResults: [{}] },
+    { role: 'assistant', text: 'Fifth block' },
+  ])
+  await h.handlers.get('ui.render:UserMessage')!.fn(h.host, {
+    surface: 'terminal', viewport: { isFullscreen: false }, props: { text: 'Fourth prompt' },
+  }, async (e: any) => e)
+  expect(await command('')).toEqual({ ...displayOnly, text: '译文 Fourth block\n\n---\n\n译文 Fifth block' })
+  expect(await command('3')).toEqual({ ...displayOnly, text: '译文 Second block\n\n---\n\n译文 Third block' })
+  expect(await command('all')).toEqual({ ...displayOnly, text: '译文 First block' })
+  expect(await command('all')).toEqual(displayOnly)
+  for (const arg of ['0', '1000', 'xyz', 'status', 'off', 'on', 'on', '', '3', 'all', 'off']) {
+    expect(await command(arg)).toEqual(displayOnly)
+  }
+  expect(h.daemonRequests.filter(req => req.route === '/translate-output-batch').map(req => req.body.blocks.length))
+    .toEqual([2, 2, 1])
+  expect(h.daemonRequests.find(req => req.route === '/cancel')?.body).toEqual({ scope: 'output' })
+  expect(h.toasts).toContain('Auto translation is on.')
+  expect(h.toasts).toContain('Usage: /tr [on|off|all|N]')
+  const onError = Object.assign(async () => undefined, { called: false, error: { message: 'Unavailable' } })
+  expect(h.handlers.get('command.run')!.catchFn!(h.host, { command: 'tr', args: 'all' }, onError)).toEqual(displayOnly)
+  expect(h.handlers.get('command.run')!.catchFn!(h.host, { command: 'agy', args: '继续' }, onError))
+    .toEqual({ ...displayOnly, text: '/agy blocked: Unavailable' })
 })

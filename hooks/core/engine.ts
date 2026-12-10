@@ -9,8 +9,10 @@ import {
   DaemonRequestError,
   daemonTranslateInput,
   daemonTranslateOutput,
+  daemonTranslateOutputBatch,
   daemonTranslateOutputStream,
   daemonTranslateQuestions,
+  type BatchBlock,
   type ConversationRequest,
   type DaemonState,
 } from './daemon-client'
@@ -66,6 +68,7 @@ export function forceStopOutputs(ctx: TranslatorCtx) {
     if (record.status === 'pending' || record.status === 'streaming') ctx.store.outputs.delete(hash)
   }
   ctx.inFlightOutputs.clear()
+  ctx.liveBlockHashes.clear()
 }
 
 export async function beginConversation(
@@ -255,6 +258,73 @@ export async function translateOutputBlock(
   inFlightOutputs.set(hash, job)
   if (inFlightOutputs.size === 1) updateTranslationStatus($, ctx)
   return job
+}
+
+export async function translateRounds($: $, ctx: TranslatorCtx, count: number | 'all'): Promise<string | undefined> {
+  const { store, outputEpoch: epoch, inFlightOutputs } = ctx
+  const current = () => ctx.store === store && ctx.outputEpoch === epoch
+  const rows = await $.session.messages()
+  if (!Array.isArray(rows) || !current()) return
+
+  const rounds: BatchBlock[][] = []
+  for (const row of rows) {
+    if (!row.text.trim()) continue
+    if (row.role === 'user' && !row.toolResults?.length) rounds.push([])
+    else if (row.role === 'assistant') rounds.at(-1)?.push({ id: hashText(row.text), englishText: row.text })
+  }
+
+  const selected = (count === 'all' ? rounds : rounds.slice(-count)).flat()
+  const pending = new Map<string, BatchBlock>()
+  for (const block of selected) {
+    if (store.outputs.get(block.id)?.status !== 'done' && !inFlightOutputs.has(block.id)) pending.set(block.id, block)
+  }
+  if (!pending.size) {
+    $.ui.toast('No untranslated output in the selected turns.', { timeoutMs: 3_000 })
+    return
+  }
+
+  const blocks = [...pending.values()]
+  for (const { id, englishText } of blocks) {
+    store.setOutput({ hash: id, english: englishText, zh: '', status: 'pending', ts: Date.now() })
+  }
+  const translated = new Map<string, string>()
+  const classic = ctx.knownFullscreen === false
+  const job = (async () => {
+    try {
+      const request = await conversationRequest($, ctx)
+      if (!current()) return
+      await daemonTranslateOutputBatch($, ctx.daemon, { ...request, blocks }, (id, zh) => {
+        const block = pending.get(id)
+        if (!current() || !block || !zh.trim()) return
+        pending.delete(id)
+        translated.set(id, zh)
+        store.setOutput({ hash: id, english: block.englishText, zh, status: 'done', ts: Date.now() })
+        void saveBilingualStore($, store)
+        $.ui.invalidate('ui.render')
+      })
+    } catch (err) {
+      if (current() && !(err instanceof DaemonRequestError && ['CANCELLED', 'STALE_CONVERSATION'].includes(err.errorCode))) {
+        $.ui.toast(`Output translation failed. ${err instanceof Error ? err.message : String(err)}`, { timeoutMs: 6_000 })
+      }
+    } finally {
+      if (current()) {
+        for (const { id } of blocks) inFlightOutputs.delete(id)
+        for (const id of pending.keys()) store.outputs.delete(id)
+        updateTranslationStatus($, ctx)
+        $.ui.invalidate('ui.render')
+      }
+    }
+  })()
+  for (const { id } of blocks) inFlightOutputs.set(id, job)
+  updateTranslationStatus($, ctx)
+  $.ui.invalidate('ui.render')
+
+  if (!classic) {
+    $.ui.toast(`Translating ${blocks.length} blocks…`, { timeoutMs: 3_000 })
+    return
+  }
+  await job
+  if (current()) return selected.flatMap(({ id }) => translated.get(id) ?? []).join('\n\n---\n\n')
 }
 
 export function startQuestionTranslation($: $, ctx: TranslatorCtx, key: string, questions: unknown[]) {

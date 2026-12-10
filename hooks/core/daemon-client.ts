@@ -75,9 +75,11 @@ function randomName(length: number) {
 }
 
 async function allocateSocketPath($: $) {
-  const [config, home, tmp] = await Promise.all(
-    ['CLAUDE_CONFIG_DIR', 'HOME', 'TMPDIR'].map(name => $.env.get(name).catch(() => undefined)),
-  )
+  const [config, home, tmp] = await Promise.all([
+    $.env.get('CLAUDE_CONFIG_DIR').catch(() => undefined),
+    $.env.get('HOME').catch(() => undefined),
+    $.env.get('TMPDIR').catch(() => undefined),
+  ])
   const tempDir = tmp || '/tmp'
   const candidate = `${config || `${home}/.claude`}/.rt/${randomName(8)}/s`
   const fallback = `${tempDir}/${randomName(12)}/s`
@@ -272,67 +274,82 @@ export function daemonTranslateOutput(
   return daemonRequestJson<TranslateOutputResponse>($, daemon, 'POST', '/translate-output', { ...params, stream: false }, timeoutMs)
 }
 
-export async function daemonTranslateOutputStream(
-  $: $,
-  daemon: DaemonState,
-  params: ConversationRequest & {
-    englishText: string
-    isSummary?: boolean
-  },
-  onDelta: (chunk: string | null) => void,
-): Promise<TranslateOutputResponse> {
+async function* daemonEvents(
+  $: $, daemon: DaemonState, route: string, body: unknown, timeoutMs: number,
+) {
+  const deadline = Date.now() + timeoutMs
   const { path: socketPath, authorization } = await daemonEnsureStarted($, daemon)
-  const feed = $.http.stream('http://translator/translate-output', {
+  const feed = $.http.stream(`http://translator${route}`, {
     method: 'POST',
     headers: { authorization, 'content-type': 'application/json' },
-    body: JSON.stringify({ ...params, stream: true }),
+    body: JSON.stringify(body),
     socketPath,
-    timeoutMs: 95_000,
+    timeoutMs: Math.max(1, deadline - Date.now()),
   })
+  const parse = (line: string) => {
+    let event: Record<string, unknown>
+    try {
+      event = JSON.parse(line)
+    } catch {
+      return
+    }
+    if (event.type === 'error' || event.ok === false) {
+      const code = String(event.errorCode || 'TRANSLATION_FAILED')
+      throw new DaemonRequestError(String(event.message || 'Output translation failed'), code === 'STALE_CONVERSATION' ? 409 : 500, code)
+    }
+    return event
+  }
 
   let buffer = ''
-  let finalRes: TranslateOutputResponse | undefined
   for await (const piece of feed) {
     buffer += piece.text
-    let nl: number
-    while ((nl = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, nl).trim()
-      buffer = buffer.slice(nl + 1)
-      if (!line) continue
-      let ev: Record<string, unknown>
-      try {
-        ev = JSON.parse(line)
-      } catch {
-        continue
-      }
-      if (ev.type === 'delta' && typeof ev.text === 'string') {
-        onDelta(ev.text)
-      } else if (ev.type === 'reset') {
-        onDelta(null)
-      } else if (ev.type === 'done') {
-        finalRes = ev as unknown as TranslateOutputResponse
-      } else if (ev.type === 'error') {
-        throw new DaemonRequestError(
-          String(ev.message || 'Output translation failed'),
-          500,
-          String(ev.errorCode || 'TRANSLATION_FAILED'),
-        )
-      }
+    const lines = buffer.split('\n')
+    buffer = lines.pop()!
+    for (const line of lines) {
+      const event = parse(line)
+      if (event) yield event
     }
   }
   if (buffer.trim()) {
-    try {
-      const ev = JSON.parse(buffer.trim()) as Record<string, unknown>
-      if (ev.type === 'done') finalRes = ev as unknown as TranslateOutputResponse
-      else if (ev.type === 'error') {
-        throw new DaemonRequestError(String(ev.message || 'Output translation failed'), 500, String(ev.errorCode || 'TRANSLATION_FAILED'))
-      }
-    } catch (err) {
-      if (err instanceof DaemonRequestError) throw err
-    }
+    const event = parse(buffer)
+    if (event) yield event
   }
-  if (!finalRes) throw new DaemonRequestError('Output translation stream ended without final result', 502, 'STREAM_INCOMPLETE')
-  return finalRes
+}
+
+export async function daemonTranslateOutputStream(
+  $: $,
+  daemon: DaemonState,
+  params: ConversationRequest & { englishText: string; isSummary?: boolean },
+  onDelta: (chunk: string | null) => void,
+): Promise<TranslateOutputResponse> {
+  let result: TranslateOutputResponse | undefined
+  for await (const event of daemonEvents($, daemon, '/translate-output', { ...params, stream: true }, 95_000)) {
+    if (event.type === 'delta' && typeof event.text === 'string') onDelta(event.text)
+    else if (event.type === 'reset') onDelta(null)
+    else if (event.type === 'done') result = event as unknown as TranslateOutputResponse
+  }
+  if (!result) throw new DaemonRequestError('Output translation stream ended without final result', 502, 'STREAM_INCOMPLETE')
+  return result
+}
+
+export type BatchBlock = { id: string; englishText: string }
+
+export async function daemonTranslateOutputBatch(
+  $: $,
+  daemon: DaemonState,
+  params: ConversationRequest & { blocks: BatchBlock[] },
+  onItem: (id: string, zh: string) => void,
+) {
+  let done = false
+  for await (const event of daemonEvents($, daemon, '/translate-output-batch', params, 180_000)) {
+    if (event.type === 'item' && typeof event.id === 'string' && typeof event.zh === 'string') onItem(event.id, event.zh)
+    else if (event.type === 'done') done = true
+  }
+  if (!done) throw new DaemonRequestError('Batch translation stream ended without final result', 502, 'STREAM_INCOMPLETE')
+}
+
+export function daemonPrime($: $, daemon: DaemonState, request: ConversationRequest) {
+  return daemonRequestJson<{ failover?: FailoverInfo | null }>($, daemon, 'POST', '/prime', request, 95_000)
 }
 
 export function daemonTranslateQuestions(
@@ -360,8 +377,9 @@ async function daemonControl(
   }).catch(() => undefined)
 }
 
-export function daemonCancel($: $, daemon: DaemonState, scope: 'output' | 'all' = 'output') {
-  return daemonControl($, daemon.socket, '/cancel', { scope }, 2_000)
+export async function daemonCancel($: $, daemon: DaemonState, scope: 'output' | 'all' = 'output') {
+  const socket = daemon.socket ?? await daemon.readyPromise?.catch(() => undefined)
+  await daemonControl($, socket, '/cancel', { scope }, 2_000)
 }
 
 export async function daemonCloseConversation(

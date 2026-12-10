@@ -78,7 +78,7 @@ export async function renderAssistantMessage(
     })
     if (isClassic) await waitForClassic($, job)
     record = ctx.store.outputs.get(hash)
-  } else if (record && (record.status === 'pending' || record.status === 'streaming') && isClassic) {
+  } else if (record && (record.status === 'pending' || record.status === 'streaming') && isClassic && (ctx.autoTranslate || ctx.liveBlockHashes.has(hash) || e.props.isSummary)) {
     await waitForClassic($, translateOutputBlock($, ctx, rawText, {
       isSummary: e.props.isSummary,
       classicSync: true,

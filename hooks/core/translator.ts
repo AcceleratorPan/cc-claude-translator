@@ -10,18 +10,22 @@ import {
   createDaemonState,
   daemonCancel,
   daemonCloseConversation,
+  daemonPrime,
   daemonShutdown,
 } from './daemon-client'
 import {
   assertZeroChineseOrThrow,
   beginConversation,
   contextExcerpt,
+  conversationRequest,
   forceStopOutputs,
+  notifyFailover,
   PREVIEW_PANE_ID,
   rememberOpening,
   runPreviewDialog,
   StaleError,
   translateOutputBlock,
+  translateRounds,
   translateStringsDeep,
   translateToStrictEnglish,
   updateTranslationStatus,
@@ -43,6 +47,8 @@ import {
   renderPreviewPane,
   renderUserMessage,
 } from './ui'
+
+let commandRegistered = false
 
 function setInputStatus($: $, ctx: TranslatorCtx, text?: string) {
   ctx.inputStatus = text
@@ -100,11 +106,15 @@ export const registerTranslator = (
   }
 
   on('session.start', async ($, e, next) => {
-    await $.command.register({
-      name: 'tr',
-      aliases: ['translator'],
-      description: 'Translate Claude output to Chinese',
-    })
+    if (!commandRegistered) {
+      commandRegistered = true
+      await $.command.register({
+        name: 'tr',
+        description: 'Translate Claude output to Chinese',
+        argumentHint: '[on|off|all|N]',
+        immediate: true,
+      }).catch(() => { commandRegistered = false })
+    }
     const id = await $.session.id().catch(() => '')
     if (id) await beginConversation($, ctx, id, { restore: true })
     return next(e)
@@ -226,8 +236,45 @@ export const registerTranslator = (
   })
 
   on('command.run', async ($, e, next) => {
-    if (e.command === 'tr' || e.command === 'translator') {
-      return {}
+    if (e.command === 'tr') {
+      const arg = e.args.trim().toLowerCase()
+      const displayOnly = { isTextDisplayOnly: true as const }
+      if (arg === 'on') {
+        if (ctx.autoTranslate) {
+          $.ui.toast('Auto translation is already on.', { timeoutMs: 3_000 })
+        } else {
+          forceStopOutputs(ctx)
+          ctx.autoTranslate = true
+          const epoch = ctx.outputEpoch
+          void conversationRequest($, ctx).then(async request => {
+            if (epoch !== ctx.outputEpoch) return
+            const result = await daemonPrime($, ctx.daemon, request)
+            if (epoch === ctx.outputEpoch) notifyFailover($, ctx, result.failover)
+          }).catch(() => undefined)
+          updateTranslationStatus($, ctx)
+          $.ui.invalidate('ui.render')
+          $.ui.toast('Auto translation on.', { timeoutMs: 3_000 })
+        }
+      } else if (arg === 'off') {
+        if (!ctx.autoTranslate) {
+          $.ui.toast('Auto translation is already off.', { timeoutMs: 3_000 })
+        } else {
+          forceStopOutputs(ctx)
+          void daemonCancel($, ctx.daemon, 'output')
+          updateTranslationStatus($, ctx)
+          $.ui.invalidate('ui.render')
+          $.ui.toast('Auto translation off.', { timeoutMs: 3_000 })
+        }
+      } else if (!arg || arg === 'all' || (/^\d{1,3}$/.test(arg) && Number(arg) >= 1)) {
+        if (ctx.autoTranslate) $.ui.toast('Auto translation is on.', { timeoutMs: 3_000 })
+        else {
+          const text = await translateRounds($, ctx, arg === 'all' ? arg : Number(arg || 1))
+          if (text) return { ...displayOnly, text }
+        }
+      } else {
+        $.ui.toast('Usage: /tr [on|off|all|N]', { timeoutMs: 6_000 })
+      }
+      return displayOnly
     }
 
     if (!isLocalNonPromptCommand(e.command) && e.args.trim() && containsForbiddenChinese(e.args)) {
@@ -239,8 +286,7 @@ export const registerTranslator = (
       } catch (err) {
         setInputStatus($, ctx)
         const msg = err instanceof Error ? err.message : String(err)
-        $.ui.toast(`/${e.command} blocked. ${msg}`, { timeoutMs: 7_000 })
-        return {}
+        return { text: `/${e.command} blocked: ${msg}`, isTextDisplayOnly: true }
       }
     }
 
@@ -248,10 +294,13 @@ export const registerTranslator = (
   }).catch(($, e, next) => {
     setInputStatus($, ctx)
     if (next.called) return next(e)
-    if (e.command === 'tr' || e.command === 'translator' ||
-        (!isLocalNonPromptCommand(e.command) && containsForbiddenChinese(e.args))) {
-      $.ui.toast(`/${e.command} could not run. ${next.error?.message || next.error?.kind || 'Unknown error.'}`, { timeoutMs: 7_000 })
-      return {}
+    const reason = next.error?.message || next.error?.kind || 'Unknown error.'
+    if (e.command === 'tr') {
+      $.ui.toast(`/tr could not run. ${reason}`, { timeoutMs: 7_000 })
+      return { isTextDisplayOnly: true }
+    }
+    if (!isLocalNonPromptCommand(e.command) && containsForbiddenChinese(e.args)) {
+      return { text: `/${e.command} blocked: ${reason}`, isTextDisplayOnly: true }
     }
     return next(e)
   })
