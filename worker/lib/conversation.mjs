@@ -8,7 +8,7 @@ function excerpt(text) {
 function contextBlock(kind, entries, omitted = 0) {
   const lines = entries.map(({ role, text }) => `[${role}]: ${text}`)
   if (omitted) lines.unshift(`[${omitted} earlier messages omitted]`)
-  return lines.length ? `<context kind="${kind}">\n${lines.join('\n\n')}\n</context>` : ''
+  return lines.length || kind === 'seed' ? `<context kind="${kind}">\n${lines.join('\n\n')}\n</context>` : ''
 }
 
 export class ConversationContext {

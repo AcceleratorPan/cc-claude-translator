@@ -100,7 +100,7 @@ function startMockGemini() {
   })
 }
 
-test('daemon automatically fails over from agy to gemini-api with the current prompt context on 429 quota exhaustion', async () => {
+test('daemon automatically fails over from agy to gemini-api with freshly seeded conversation context on 429 quota exhaustion', async () => {
   const mockGemini = await startMockGemini()
   const sockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-tr-d1-'))
   const socketPath = path.join(sockDir, 'private', 'ctl.sock')
@@ -122,7 +122,6 @@ test('daemon automatically fails over from agy to gemini-api with the current pr
   try {
     await daemon.ready
     assert.equal((await httpUnix(socketPath, 'POST', '/config', { backend: 'gemini-api' }, 'Bearer wrong')).status, 401)
-    // Turn 1 runs on AGY. Its context is not retained by the coordinator.
     const t1 = await httpUnix(socketPath, 'POST', '/translate-input', {
       text: '帮我查登录超时',
       kind: 'prompt',
@@ -133,7 +132,7 @@ test('daemon automatically fails over from agy to gemini-api with the current pr
     assert.equal(p1.backend, 'agy')
     assert.equal(p1.failover, null)
 
-    // The retry gets exactly the context of the request that hit the quota.
+    // The API starts with a seed assembled from the conversation ring.
     const t2 = await httpUnix(socketPath, 'POST', '/translate-input', {
       text: '继续改这个文件',
       kind: 'prompt',
@@ -148,7 +147,7 @@ test('daemon automatically fails over from agy to gemini-api with the current pr
 
     const geminiText = JSON.stringify(mockGemini.received[0].body.contents)
     assert.match(geminiText, /Opening task about auth\.ts/)
-    assert.doesNotMatch(geminiText, /Old context from the first request/)
+    assert.match(geminiText, /Old context from the first request/)
     assert.match(geminiText, /Analyzed auth\.ts timeout/)
 
     const st = await httpUnix(socketPath, 'GET', '/status')

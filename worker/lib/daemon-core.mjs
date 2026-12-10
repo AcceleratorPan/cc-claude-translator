@@ -1,4 +1,5 @@
 import { AgyBackend } from './agy-backend.mjs'
+import { ConversationContext } from './conversation.mjs'
 import { classifyError } from './errors.mjs'
 import { GeminiApiBackend } from './gemini-api-backend.mjs'
 
@@ -24,6 +25,7 @@ export class TranslatorCoordinator {
     this.activeBackendName = this.config.backend
     this.failoverInfo = null
     this.unreportedFailover = null
+    this.conversation = new ConversationContext()
     this.queue = []
     this.running = false
     this.activeRequest = null
@@ -151,14 +153,14 @@ export class TranslatorCoordinator {
 
   translateInput(req, signal) {
     return this.enqueue(current => this.executeWithFailover(
-      backend => backend.translateInput({ ...req, englishPolicy: req.englishPolicy || this.config.englishPolicy, signal: current }),
+      backend => backend.translateInput({ ...req, conversation: this.conversation, englishPolicy: req.englishPolicy || this.config.englishPolicy, signal: current }),
       current,
     ), { priority: true, signal })
   }
 
   translateOutput(req, signal, onDelta) {
     return this.enqueue(current => this.executeWithFailover(
-      backend => backend.translateOutput({ ...req, signal: current }, onDelta),
+      backend => backend.translateOutput({ ...req, conversation: this.conversation, signal: current }, onDelta),
       current,
       () => onDelta?.(null),
     ), { signal })
@@ -166,7 +168,7 @@ export class TranslatorCoordinator {
 
   translateQuestions(req, signal) {
     return this.enqueue(current => this.executeWithFailover(
-      backend => backend.translateQuestions({ ...req, signal: current }),
+      backend => backend.translateQuestions({ ...req, conversation: this.conversation, signal: current }),
       current,
     ), { priority: true, signal })
   }

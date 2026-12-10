@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import test from 'node:test'
+import { SESSION_PRIMER } from './prompts.mjs'
 import { GeminiApiBackend } from './gemini-api-backend.mjs'
 
 function startMockGeminiServer(handler) {
@@ -25,7 +26,7 @@ function startMockGeminiServer(handler) {
   })
 }
 
-test('GeminiApiBackend uses request-local input context and streams outputs without transcript history', async () => {
+test('GeminiApiBackend keeps a stable seed and restocks evicted context in its six-task window', async () => {
   const mock = await startMockGeminiServer(async (req, res) => {
     if (req.url.includes('streamGenerateContent')) {
       res.writeHead(200, { 'content-type': 'text/event-stream' })
@@ -74,14 +75,27 @@ test('GeminiApiBackend uses request-local input context and streams outputs with
     )
     assert.equal(out.zh, '第一部分，第二部分。')
     assert.deepEqual(deltas, ['第一部分，', '第二部分。'])
-    assert.match(mock.requests[0].body.contents[0].parts[0].text, /Previous English prompt/)
-    assert.equal(mock.requests[1].body.contents.length, 1)
-    assert.doesNotMatch(mock.requests[1].body.contents[0].parts[0].text, /Previous English prompt/)
+    const seed = mock.requests[0].body.contents[0]
+    assert.match(seed.parts[0].text, /Previous English prompt/)
+    assert.deepEqual(mock.requests[1].body.contents[0], seed)
+    assert.equal(mock.requests[1].body.contents.length, 4)
+    assert.equal(mock.requests[1].body.systemInstruction.parts[0].text, SESSION_PRIMER)
+
+    const brief = { role: 'assistant', text: 'First delta' }
+    await backend.translateInput({ text: '继续', context: [brief] })
+    assert.match(mock.requests.at(-1).body.contents.at(-1).parts[0].text, /kind="delta"[\s\S]*First delta/)
+    for (let i = 0; i < 6; i++) await backend.translateInput({ text: String(i), context: [brief] })
+    assert.doesNotMatch(mock.requests.at(-1).body.contents.at(-1).parts[0].text, /First delta/)
+    await backend.translateInput({ text: '继续', context: [brief] })
+    const afterEviction = mock.requests.at(-1).body.contents
+    assert.equal(afterEviction.length, 14)
+    assert.deepEqual(afterEviction[0], seed)
+    assert.match(afterEviction.at(-1).parts[0].text, /kind="delta"[\s\S]*First delta/)
 
     await backend.translateInput({ text: '继续', context: [{ role: 'summary', text: 'Summary of auth work.' }] })
-    assert.equal(mock.requests[2].body.contents.length, 1)
-    assert.match(mock.requests[2].body.contents[0].parts[0].text, /Summary of auth work/)
-    assert.doesNotMatch(mock.requests[2].body.contents[0].parts[0].text, /Previous English prompt/)
+    const afterCompaction = mock.requests.at(-1).body.contents
+    assert.equal(afterCompaction.length, 2)
+    assert.match(afterCompaction[0].parts[0].text, /kind="seed"[\s\S]*Summary of auth work/)
   } finally {
     await mock.close()
   }
@@ -170,8 +184,8 @@ test('GeminiApiBackend replaces simple symbols directly, retries up to 2 times f
     assert.match(retry2Text, /'设' \(U\+8BBE/)
     assert.doesNotMatch(retry2Text, /U\+FF0C/)
     assert.match(retry2Text, /Fix the login bug for 设置, please\./)
-    assert.equal(mock.requests[startIdx + 1].body.contents.length, 1)
-    assert.equal(mock.requests[startIdx + 2].body.contents.length, 1)
+    assert.equal(mock.requests[startIdx + 1].body.contents.length, 6)
+    assert.equal(mock.requests[startIdx + 2].body.contents.length, 8)
 
     // Case 2: fails 3 consecutive attempts -> throws RED_LINE_CJK_REMAINING after exactly 3 calls
     mode = 'always-fail'

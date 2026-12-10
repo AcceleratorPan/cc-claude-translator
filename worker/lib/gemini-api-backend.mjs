@@ -1,3 +1,4 @@
+import { ConversationContext } from './conversation.mjs'
 import { classifyError } from './errors.mjs'
 import {
   buildInputRefinePrompt,
@@ -9,12 +10,15 @@ import {
   parseInputRefineResponse,
   parseQuestionsTranslateResponse,
   QUESTIONS_TRANSLATE_SCHEMA,
-  TRANSLATOR_SYSTEM_PROMPT,
+  SESSION_PRIMER,
 } from './prompts.mjs'
 
 const DEFAULT_BASE_URL = 'https://generativelanguage.googleapis.com'
 const DEFAULT_MODEL = 'gemini-2.5-flash'
 const REQUEST_TIMEOUT_MS = 60_000
+const HISTORY_TASKS = 6
+
+const message = (role, text) => ({ role, parts: [{ text }] })
 
 function mapGeminiUsage(meta) {
   if (!meta || typeof meta !== 'object') return null
@@ -44,6 +48,15 @@ export class GeminiApiBackend {
     this.lastError = null
     this.usageTotals = { inputTokens: 0, cachedReadTokens: 0, outputTokens: 0 }
     this.activeAbort = null
+    this.conversation = new ConversationContext()
+    this.resetHistory()
+  }
+
+  resetHistory() {
+    this.conversation.resetWindow()
+    this.seed = null
+    this.seedIds = []
+    this.history = []
   }
 
   isConfigured() {
@@ -73,7 +86,7 @@ export class GeminiApiBackend {
     this.activeAbort = controller
 
     const body = {
-      systemInstruction: { parts: [{ text: TRANSLATOR_SYSTEM_PROMPT }] },
+      systemInstruction: { parts: [{ text: SESSION_PRIMER }] },
       contents,
       generationConfig: {
         temperature,
@@ -129,7 +142,7 @@ export class GeminiApiBackend {
     this.activeAbort = controller
 
     const body = {
-      systemInstruction: { parts: [{ text: TRANSLATOR_SYSTEM_PROMPT }] },
+      systemInstruction: { parts: [{ text: SESSION_PRIMER }] },
       contents,
       generationConfig: { temperature },
     }
@@ -236,17 +249,53 @@ export class GeminiApiBackend {
     }
   }
 
-  async translateInput({ text, kind = 'prompt', englishPolicy = 'polish', context, signal }) {
-    const task = buildInputRefinePrompt({ text, kind, englishPolicy, format: 'json' })
-    const taskPrompt = context?.length
-      ? `[RECENT CONVERSATION FOR REFERENCE]\n${context.map(({ role, text }) => `[${role}]: ${text}`).join('\n\n')}\n${task}`
-      : task
-    const initial = await this.callGenerate({
-      contents: [{ role: 'user', parts: [{ text: taskPrompt }] }],
-      responseSchema: INPUT_REFINE_SCHEMA,
-      signal,
-      temperature: 0.1,
+  async runTask({ conversation = this.conversation, context, summaryId, signal }, run) {
+    if (this.conversation !== conversation) {
+      this.conversation = conversation
+      this.resetHistory()
+    }
+    const entries = conversation.observe(context, summaryId)
+    if (conversation.rotate) this.resetHistory()
+    const { seed, delta, ids } = conversation.prepare(entries)
+    const seedMessage = this.seed ?? message('user', seed)
+    const prefix = [seedMessage, ...this.history.flatMap(item => item.contents)]
+    const contents = []
+    const result = await run(async (taskPrompt, options = {}, onDelta) => {
+      const text = contents.length || !delta ? taskPrompt : `${delta}\n\n${taskPrompt}`
+      const user = message('user', text)
+      const request = { ...options, signal, contents: [...prefix, ...contents, user] }
+      const response = onDelta
+        ? await this.callStreamGenerate(request, onDelta)
+        : await this.callGenerate(request)
+      signal?.throwIfAborted()
+      conversation.account(text, response.text, response.usage)
+      contents.push(user, message('model', response.text))
+      return response
     })
+    signal?.throwIfAborted()
+    if (!this.seed) {
+      this.seed = seedMessage
+      this.seedIds = ids
+    }
+    const taskIds = seed ? [] : ids
+    if (result.english) taskIds.push(conversation.deliveredText('user', result.english))
+    for (const text of result.translatedOutputs ?? []) {
+      taskIds.push(conversation.deliveredText('assistant', text))
+    }
+    this.history.push({ contents: [contents[0], contents.at(-1)], ids: taskIds })
+    if (this.history.length > HISTORY_TASKS) this.history.shift()
+    conversation.fed.clear()
+    conversation.delivered([...this.seedIds, ...this.history.flatMap(item => item.ids)])
+    return result
+  }
+
+  translateInput(req) {
+    return this.runTask(req, send => this.refineInput(req, send))
+  }
+
+  async refineInput({ text, kind = 'prompt', englishPolicy = 'polish' }, send) {
+    const taskPrompt = buildInputRefinePrompt({ text, kind, englishPolicy, format: 'json' })
+    const initial = await send(taskPrompt, { responseSchema: INPUT_REFINE_SCHEMA })
     let parsed = parseInputRefineResponse(initial.text, { originalText: text, format: 'json' })
     let { usage, latencyMs } = initial
     let redlineRetries = 0
@@ -263,12 +312,7 @@ export class GeminiApiBackend {
         kind,
         format: 'json',
       })
-      const retry = await this.callGenerate({
-        contents: [{ role: 'user', parts: [{ text: rejectionPrompt }] }],
-        responseSchema: INPUT_REFINE_SCHEMA,
-        signal,
-        temperature: 0.0,
-      })
+      const retry = await send(rejectionPrompt, { responseSchema: INPUT_REFINE_SCHEMA, temperature: 0 })
       latencyMs += retry.latencyMs
       if (retry.usage) usage = retry.usage
       parsed = parseInputRefineResponse(retry.text, { originalText: text, format: 'json' })
@@ -300,28 +344,21 @@ export class GeminiApiBackend {
     }
   }
 
-  async translateOutput({ englishText, isSummary = false, signal }, onDelta) {
-    const taskPrompt = buildOutputTranslatePrompt({ englishText, isSummary, format: 'plain' })
-    const contents = [{ role: 'user', parts: [{ text: taskPrompt }] }]
-    if (onDelta) {
-      const { text, usage, latencyMs } = await this.callStreamGenerate({ contents, temperature: 0.2, signal }, onDelta)
-      return { zh: text, usage, latencyMs, model: this.model }
-    }
-    const { text, usage, latencyMs } = await this.callGenerate({ contents, temperature: 0.2, signal })
+  async translateOutput(req, onDelta) {
+    const { text, usage, latencyMs } = await this.runTask(req, async send => ({
+      ...await send(buildOutputTranslatePrompt({ ...req, format: 'plain' }), { temperature: 0.2 }, onDelta),
+      translatedOutputs: [req.englishText],
+    }))
     return { zh: text, usage, latencyMs, model: this.model }
   }
 
-  async translateQuestions({ questions, signal }) {
-    const taskPrompt = buildQuestionsTranslatePrompt({ questions, format: 'json' })
-    const contents = [{ role: 'user', parts: [{ text: taskPrompt }] }]
-    const { text, usage, latencyMs } = await this.callGenerate({
-      contents,
-      responseSchema: QUESTIONS_TRANSLATE_SCHEMA,
-      signal,
-      temperature: 0.1,
+  async translateQuestions(req) {
+    return this.runTask(req, async send => {
+      const prompt = buildQuestionsTranslatePrompt({ ...req, format: 'json' })
+      const { text, usage, latencyMs } = await send(prompt, { responseSchema: QUESTIONS_TRANSLATE_SCHEMA })
+      const items = parseQuestionsTranslateResponse(text, { format: 'json' })
+      return { items, usage, latencyMs, model: this.model }
     })
-    const items = parseQuestionsTranslateResponse(text, { format: 'json' })
-    return { items, usage, latencyMs, model: this.model }
   }
 
   cancel() {
