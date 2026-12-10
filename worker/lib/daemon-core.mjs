@@ -7,6 +7,10 @@ function cancellation() {
   return Object.assign(new Error('Translation cancelled'), { httpStatus: 499, errorCode: 'CANCELLED' })
 }
 
+function preemption() {
+  return Object.assign(new Error('Translation preempted by input'), { errorCode: 'PREEMPTED' })
+}
+
 export class TranslatorCoordinator {
   constructor(config = {}, { agyBackend, geminiBackend, onEvent } = {}) {
     this.config = {
@@ -29,6 +33,7 @@ export class TranslatorCoordinator {
     this.queue = []
     this.running = false
     this.activeRequest = null
+    this.activeItem = null
     this.closed = false
   }
 
@@ -39,10 +44,18 @@ export class TranslatorCoordinator {
   enqueue(task, { priority = false, signal } = {}) {
     if (this.closed) return Promise.reject(new Error('translator daemon is shutting down'))
     return new Promise((resolve, reject) => {
-      const item = { task, resolve, reject, priority, signal }
+      const item = { task, resolve, reject, priority, signal, preemptions: 0 }
       const firstBackground = priority ? this.queue.findIndex(pending => !pending.priority) : -1
       if (firstBackground === -1) this.queue.push(item)
       else this.queue.splice(firstBackground, 0, item)
+      const active = this.activeItem
+      if (priority && active && !active.priority && !active.preempted && active.preemptions < 2) {
+        active.preempted = true
+        this.queue.splice(firstBackground === -1 ? this.queue.length : firstBackground + 1, 0, {
+          ...active, preempted: false, preemptions: active.preemptions + 1,
+        })
+        this.activeRequest(preemption())
+      }
       void this.drain()
     })
   }
@@ -58,20 +71,24 @@ export class TranslatorCoordinator {
           continue
         }
         const controller = new AbortController()
-        const abort = () => {
-          controller.abort(cancellation())
+        this.activeRequest = (reason = cancellation()) => {
+          if (controller.signal.aborted) return
+          controller.abort(reason)
           this.activeBackend.cancel()
         }
+        const abort = () => this.activeRequest()
         item.signal?.addEventListener('abort', abort, { once: true })
-        this.activeRequest = item.signal ? abort : null
+        this.activeItem = item
         try {
-          const result = await item.task(controller.signal)
+          const result = await item.task(controller.signal, item.preemptions > 0)
           controller.signal.throwIfAborted()
           item.resolve(result)
         } catch (err) {
-          item.reject(err)
+          const error = controller.signal.reason ?? err
+          if (error.errorCode !== 'PREEMPTED') item.reject(error)
         } finally {
           this.activeRequest = null
+          this.activeItem = null
           item.signal?.removeEventListener('abort', abort)
         }
       }
@@ -159,11 +176,15 @@ export class TranslatorCoordinator {
   }
 
   translateOutput(req, signal, onDelta) {
-    return this.enqueue(current => this.executeWithFailover(
-      backend => backend.translateOutput({ ...req, conversation: this.conversation, signal: current }, onDelta),
-      current,
-      () => onDelta?.(null),
-    ), { signal })
+    const reset = () => onDelta?.(null)
+    return this.enqueue((current, restarted) => {
+      if (restarted) reset()
+      return this.executeWithFailover(
+        backend => backend.translateOutput({ ...req, conversation: this.conversation, signal: current }, onDelta),
+        current,
+        reset,
+      )
+    }, { signal })
   }
 
   translateQuestions(req, signal) {
@@ -185,10 +206,10 @@ export class TranslatorCoordinator {
     })
   }
 
-  cancel() {
-    this.activeRequest?.()
+  cancel(scope = 'all') {
+    if (scope === 'all' || (this.activeItem && !this.activeItem.priority)) this.activeRequest?.()
     this.queue = this.queue.filter(item => {
-      if (!item.signal) return true
+      if (scope === 'output' && item.priority) return true
       item.reject(cancellation())
       return false
     })
