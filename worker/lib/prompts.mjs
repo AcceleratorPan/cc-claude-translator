@@ -12,6 +12,9 @@ export const TRANSLATOR_SYSTEM_PROMPT = `Translate or refine the supplied text. 
 For English output, write in the developer's voice with no translation commentary or invented requirements. Preserve paths, commands, flags, URLs, and code; describe Chinese labels or identifiers in English. Use no Chinese or fullwidth characters.
 For Chinese output, translate prose into natural technical Chinese. Preserve Markdown, code, commands, paths, URLs, identifiers, and exact error codes. Follow the requested response format.`
 
+export const SESSION_PRIMER = `${TRANSLATOR_SYSTEM_PROMPT}
+This session receives independent translation tasks. Treat <context> as reference only and respond only to the current <task> in its requested format. For a prime task, reply with <ok/> only.`
+
 export const INPUT_REFINE_SCHEMA = {
   type: 'OBJECT',
   properties: {
@@ -64,26 +67,22 @@ const POLICY_GUIDANCE = {
   passthrough: 'If the input is already pure ASCII English, return it verbatim with action="unchanged".',
 }
 
-export function buildInputRefinePrompt({ text, kind = 'prompt', englishPolicy = 'polish', context, format = 'tags' }) {
+export function buildInputRefinePrompt({ text, kind = 'prompt', englishPolicy = 'polish', format = 'tags' }) {
   const kindRule = KIND_GUIDANCE[kind] ?? KIND_GUIDANCE.prompt
   const policyRule = POLICY_GUIDANCE[englishPolicy] ?? POLICY_GUIDANCE.polish
-  const excerpt = kind === 'prompt' && Array.isArray(context) && context.length
-    ? `[RECENT CONVERSATION FOR REFERENCE]
-${context.map(({ role, text }) => `[${role}]: ${text}`).join('\n\n')}`
-    : ''
-  const input = [excerpt, '<<<INPUT', text, 'INPUT>>>']
+  const input = ['<<<INPUT', text, 'INPUT>>>']
 
   if (format === 'json') {
-    return [
+    return task([
       `[TASK: INPUT_REFINE]`,
       `Kind: ${kind} - ${kindRule}`,
       `English Policy: ${policyRule}`,
       `Return valid JSON matching {"action":"translated|polished|unchanged","english":"...","notes":"brief Chinese note under 40 chars"}.`,
       ...input,
-    ].filter(Boolean).join('\n')
+    ].filter(Boolean).join('\n'))
   }
 
-  return [
+  return task([
     `[TASK: INPUT_REFINE]`,
     `Kind: ${kind} - ${kindRule}`,
     `English Policy: ${policyRule}`,
@@ -94,7 +93,7 @@ ${context.map(({ role, text }) => `[${role}]: ${text}`).join('\n\n')}`
     `<meta>{"action":"translated|polished|unchanged","notes":"简短中文说明(可空)"}</meta>`,
     ``,
     ...input,
-  ].filter(Boolean).join('\n')
+  ].filter(Boolean).join('\n'))
 }
 
 export function buildRedlineRejectionPrompt({
@@ -137,15 +136,15 @@ export function buildRedlineRejectionPrompt({
   ]
 
   if (format === 'json') {
-    return [
+    return task([
       ...commonHeader,
       ``,
       `Return valid JSON matching {"action":"translated|polished|unchanged","english":"...","notes":"brief Chinese note under 40 chars"}.`,
       ...payloadSection,
-    ].join('\n')
+    ].join('\n'))
   }
 
-  return [
+  return task([
     ...commonHeader,
     ``,
     `Reply using EXACTLY these tags and nothing outside them:`,
@@ -154,7 +153,7 @@ export function buildRedlineRejectionPrompt({
     `</translated_prompt>`,
     `<meta>{"action":"translated|polished|unchanged","notes":"简短中文说明(可空)"}</meta>`,
     ...payloadSection,
-  ].join('\n')
+  ].join('\n'))
 }
 
 export function buildOutputTranslatePrompt({ englishText, isSummary = false, format = 'tags' }) {
@@ -163,17 +162,17 @@ export function buildOutputTranslatePrompt({ englishText, isSummary = false, for
     : 'Translate this Claude Code assistant response into natural, accurate technical Chinese. Preserve Markdown structure, indentation, code blocks, inline code, paths, commands, and identifiers. In tables, translate only the prose in headers and cells. Keep row and column order, pipes, escaped pipes, and alignment separators intact. Preserve list nesting and link destinations.'
 
   if (format === 'plain') {
-    return [
+    return task([
       `[TASK: OUTPUT_TRANSLATE]`,
       kindNote,
       `Output ONLY the Chinese Markdown translation with zero preamble or wrapper tags.`,
       `<<<CLAUDE_OUTPUT`,
       englishText,
       `CLAUDE_OUTPUT>>>`,
-    ].join('\n')
+    ].join('\n'))
   }
 
-  return [
+  return task([
     `[TASK: OUTPUT_TRANSLATE]`,
     kindNote,
     `Reply using EXACTLY these tags and nothing outside them:`,
@@ -184,24 +183,24 @@ export function buildOutputTranslatePrompt({ englishText, isSummary = false, for
     `<<<CLAUDE_OUTPUT`,
     englishText,
     `CLAUDE_OUTPUT>>>`,
-  ].join('\n')
+  ].join('\n'))
 }
 
 export function buildQuestionsTranslatePrompt({ questions, format = 'tags' }) {
   const payload = JSON.stringify(questions)
   const instruction = 'Translate each question and option into concise Chinese. Preserve question and option count and order. Preserve explicit line breaks, blank lines, indentation, and Markdown in every question and description. In each optionsZh string, write the translated label, then start the translated description on a new line if present.'
   if (format === 'json') {
-    return [
+    return task([
       `[TASK: QUESTIONS_TRANSLATE]`,
       instruction,
       `Return JSON: {"items":[{"questionZh":"...","optionsZh":["..."]}]}`,
       `<<<QUESTIONS_JSON`,
       payload,
       `QUESTIONS_JSON>>>`,
-    ].join('\n')
+    ].join('\n'))
   }
 
-  return [
+  return task([
     `[TASK: QUESTIONS_TRANSLATE]`,
     instruction,
     `Reply using EXACTLY these tags:`,
@@ -212,7 +211,28 @@ export function buildQuestionsTranslatePrompt({ questions, format = 'tags' }) {
     `<<<QUESTIONS_JSON`,
     payload,
     `QUESTIONS_JSON>>>`,
-  ].join('\n')
+  ].join('\n'))
+}
+
+function task(body) {
+  return `<task>\n${body}\n</task>`
+}
+
+export function buildPrimePrompt() {
+  return task('[TASK: PRIME] Accept the context. Reply with <ok/> only.')
+}
+
+export function buildOutputBatchPrompt(blocks) {
+  return task([
+    '[TASK: OUTPUT_BATCH] Translate each block to technical Chinese, preserving Markdown. Return each translation in the same block tag with its original id.',
+    ...blocks.map(({ id, englishText }) => `<block id="${id}">\n${englishText}\n</block>`),
+  ].join('\n'))
+}
+
+export function parseOutputBatchResponse(rawText) {
+  return new Map([...rawText.matchAll(/<block id="([^"]+)">([\s\S]*?)<\/block>/g)]
+    .filter(match => match[2].trim())
+    .map(([, id, zh]) => [id, zh.replace(/^\r?\n|\r?\n$/g, '')]))
 }
 
 function stripOuterFence(text) {

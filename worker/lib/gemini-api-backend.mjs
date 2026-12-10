@@ -237,7 +237,10 @@ export class GeminiApiBackend {
   }
 
   async translateInput({ text, kind = 'prompt', englishPolicy = 'polish', context, signal }) {
-    const taskPrompt = buildInputRefinePrompt({ text, kind, englishPolicy, context, format: 'json' })
+    const task = buildInputRefinePrompt({ text, kind, englishPolicy, format: 'json' })
+    const taskPrompt = context?.length
+      ? `[RECENT CONVERSATION FOR REFERENCE]\n${context.map(({ role, text }) => `[${role}]: ${text}`).join('\n\n')}\n${task}`
+      : task
     const initial = await this.callGenerate({
       contents: [{ role: 'user', parts: [{ text: taskPrompt }] }],
       responseSchema: INPUT_REFINE_SCHEMA,

@@ -27,6 +27,7 @@ function send(msg) {
 
 let sessionSeq = 0
 let promptCount = 0
+const sessions = new Set()
 let activeModel = 'gemini-4-carbon-low'
 let activeEffort = 'low'
 let activeMode = 'default'
@@ -69,13 +70,14 @@ lines.on('line', async line => {
       result: {
         protocolVersion: 1,
         agentInfo: { name: 'fake-agy', version: '1.5.28' },
-        agentCapabilities: { sessionCapabilities: { resume: true } },
+        agentCapabilities: { sessionCapabilities: { resume: true, close: !scenario.noClose } },
       },
     })
   }
 
   if (method === 'session/new') {
     const sessionId = `fake-acp-session-${++sessionSeq}`
+    sessions.add(sessionId)
     return send({
       jsonrpc: '2.0',
       id,
@@ -132,11 +134,19 @@ lines.on('line', async line => {
     })
   }
 
+  if (method === 'session/close') {
+    sessions.delete(params.sessionId)
+    return send({ jsonrpc: '2.0', id, result: {} })
+  }
+
   if (method === 'session/cancel') {
     return
   }
 
   if (method === 'session/prompt') {
+    if (!sessions.has(params.sessionId)) {
+      return send({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Session not found' } })
+    }
     promptCount++
     const text = (params.prompt || []).map(b => b.text || '').join('\n')
 

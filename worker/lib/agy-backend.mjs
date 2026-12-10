@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { AcpClient, assertCompliantAgyModel, buildTranslatorAgyArgs } from './acp-client.mjs'
+import { ConversationContext } from './conversation.mjs'
 import { classifyError } from './errors.mjs'
 import {
   buildInputRefinePrompt,
@@ -13,7 +14,7 @@ import {
   parseOutputTranslateResponse,
   parseQuestionsTranslateResponse,
   StreamingTagExtractor,
-  TRANSLATOR_SYSTEM_PROMPT,
+  SESSION_PRIMER,
 } from './prompts.mjs'
 
 const COMPOUND_EFFORT_RE = /-(low|medium|high|xhigh)$/i
@@ -60,7 +61,7 @@ export class AgyBackend {
     this.client = null
     this.sessionId = null
     this.canCloseSession = false
-    this.hasPrompted = false
+    this.conversation = new ConversationContext()
     this.activeChunkHandler = null
     this.turns = 0
     this.lastError = null
@@ -221,8 +222,7 @@ export class AgyBackend {
       if (!openRes?.sessionId) throw new Error('agy acp session/new returned no sessionId')
       await this.applySessionConfig(client, openRes.sessionId, openRes)
       this.sessionId = openRes.sessionId
-      this.hasPrompted = false
-      return { client, sessionId: this.sessionId }
+        return { client, sessionId: this.sessionId }
     } catch (err) {
       const classified = err?.classified ?? classifyError(err, client.stderr, 'agy')
       this.lastError = classified
@@ -232,17 +232,36 @@ export class AgyBackend {
     }
   }
 
-  async startTask(taskPrompt, signal, onRawChunk) {
-    if (this.hasPrompted && this.sessionId) {
-      const sessionId = this.sessionId
-      this.sessionId = null
-      if (this.canCloseSession && this.client && !this.client.fatalError) {
-        await this.client.request('session/close', { sessionId }, 2_000).catch(() => undefined)
-      }
+  async closeSession() {
+    const { sessionId, client } = this
+    this.sessionId = null
+    if (!sessionId || !client) return
+    if (this.canCloseSession && !client.fatalError) {
+      try {
+        await client.request('session/close', { sessionId }, 2_000)
+        return
+      } catch {}
     }
-    return this.runTurn([{ type: 'text', text: `${TRANSLATOR_SYSTEM_PROMPT}
+    await this.closeClientOnly()
+  }
 
-${taskPrompt}` }], signal, onRawChunk)
+  async runTask(taskPrompt, { conversation = this.conversation, context, summaryId, signal }, onRawChunk) {
+    if (this.conversation !== conversation) {
+      await this.closeSession()
+      this.conversation = conversation
+      conversation.resetWindow()
+    }
+    const entries = conversation.observe(context, summaryId)
+    if (conversation.rotate) {
+      await this.closeSession()
+      conversation.resetWindow()
+    }
+    if (!this.sessionId || this.client?.fatalError) conversation.resetWindow()
+    const { seed, delta, ids } = conversation.prepare(entries)
+    const prompt = [conversation.seeded ? '' : SESSION_PRIMER, seed, delta, taskPrompt].filter(Boolean).join('\n\n')
+    const result = await this.runTurn([{ type: 'text', text: prompt }], signal, onRawChunk)
+    conversation.delivered(ids)
+    return result
   }
 
   async runTurn(promptBlocks, signal, onRawChunk) {
@@ -251,7 +270,6 @@ ${taskPrompt}` }], signal, onRawChunk)
     const startedAt = performance.now()
     let rawText = ''
     this.inFlight = true
-    this.hasPrompted = true
     this.activeChunkHandler = chunk => {
       rawText += chunk
       onRawChunk?.(chunk)
@@ -276,6 +294,8 @@ ${taskPrompt}` }], signal, onRawChunk)
       if (promptRes?.stopReason === 'refusal') {
         throw new Error('agy refused translation request')
       }
+      signal?.throwIfAborted()
+      this.conversation.account(promptBlocks.map(block => block.text).join(''), rawText, usage)
       return { rawText, usage, latencyMs: this.lastLatencyMs }
     } catch (err) {
       const classified = err?.classified ?? classifyError(err, client?.stderr, 'agy')
@@ -288,9 +308,10 @@ ${taskPrompt}` }], signal, onRawChunk)
     }
   }
 
-  async translateInput({ text, kind = 'prompt', englishPolicy = 'polish', context, signal }) {
-    const taskPrompt = buildInputRefinePrompt({ text, kind, englishPolicy, context, format: 'tags' })
-    let { rawText, usage, latencyMs } = await this.startTask(taskPrompt, signal)
+  async translateInput(req) {
+    const { text, kind, signal } = req
+    const taskPrompt = buildInputRefinePrompt(req)
+    let { rawText, usage, latencyMs } = await this.runTask(taskPrompt, req)
     let parsed = parseInputRefineResponse(rawText, { originalText: text, format: 'tags' })
     let redlineRetries = 0
     const autoReplacedSymbols = [...parsed.autoReplacedSymbols]
@@ -326,6 +347,7 @@ ${taskPrompt}` }], signal, onRawChunk)
       )
     }
 
+    this.conversation.deliveredText('user', parsed.english)
     return {
       action: parsed.action,
       english: parsed.english,
@@ -338,10 +360,10 @@ ${taskPrompt}` }], signal, onRawChunk)
     }
   }
 
-  async translateOutput({ englishText, isSummary = false, signal }, onDelta) {
-    const taskPrompt = buildOutputTranslatePrompt({ englishText, isSummary, format: 'tags' })
+  async translateOutput(req, onDelta) {
+    const taskPrompt = buildOutputTranslatePrompt(req)
     const extractor = onDelta ? new StreamingTagExtractor() : null
-    const { rawText, usage, latencyMs } = await this.startTask(taskPrompt, signal, chunk => {
+    const { rawText, usage, latencyMs } = await this.runTask(taskPrompt, req, chunk => {
       if (!extractor) return
       const piece = extractor.push(chunk)
       if (piece) onDelta(piece)
@@ -354,6 +376,7 @@ ${taskPrompt}` }], signal, onRawChunk)
     } else {
       zh = parseOutputTranslateResponse(rawText, { format: 'tags' })
     }
+    this.conversation.deliveredText('assistant', req.englishText)
     return {
       zh,
       usage,
@@ -362,9 +385,9 @@ ${taskPrompt}` }], signal, onRawChunk)
     }
   }
 
-  async translateQuestions({ questions, signal }) {
-    const taskPrompt = buildQuestionsTranslatePrompt({ questions, format: 'tags' })
-    const { rawText, usage, latencyMs } = await this.startTask(taskPrompt, signal)
+  async translateQuestions(req) {
+    const taskPrompt = buildQuestionsTranslatePrompt(req)
+    const { rawText, usage, latencyMs } = await this.runTask(taskPrompt, req)
     const items = parseQuestionsTranslateResponse(rawText, { format: 'tags' })
     return {
       items,
@@ -404,7 +427,6 @@ ${taskPrompt}` }], signal, onRawChunk)
     this.client = null
     this.sessionId = null
     this.canCloseSession = false
-    this.hasPrompted = false
     if (client) {
       try {
         await client.close(2500)

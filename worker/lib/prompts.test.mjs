@@ -9,9 +9,13 @@ import {
   replaceSimpleForbiddenSymbols,
 } from './cjk-guard.mjs'
 import {
+  buildInputRefinePrompt,
+  buildOutputBatchPrompt,
+  buildPrimePrompt,
   buildRedlineRejectionPrompt,
   MAX_REDLINE_RETRIES,
   parseInputRefineResponse,
+  parseOutputBatchResponse,
   parseOutputTranslateResponse,
   parseQuestionsTranslateResponse,
   StreamingTagExtractor,
@@ -171,4 +175,14 @@ test('parseOutputTranslateResponse and parseQuestionsTranslateResponse parse str
   const reply = JSON.stringify({ items })
   assert.deepEqual(parseQuestionsTranslateResponse(`<questions_zh>${reply}</questions_zh>`), items)
   assert.deepEqual(parseQuestionsTranslateResponse(reply, { format: 'json' }), items)
+})
+
+test('task builders keep context separate and batch parsing preserves block IDs and Markdown', () => {
+  const prompt = buildInputRefinePrompt({ text: 'Translate me', context: [{ text: 'Prior text' }] })
+  assert.match(prompt, /^<task>[\s\S]*Translate me[\s\S]*<\/task>$/)
+  assert.doesNotMatch(prompt, /Prior text/)
+  assert.match(buildPrimePrompt(), /<ok\/>/)
+  const batch = buildOutputBatchPrompt([{ id: '0', englishText: 'An example' }])
+  assert.match(batch, /<block id="0">\nAn example\n<\/block>/)
+  assert.deepEqual([...parseOutputBatchResponse('<block id="0">\n    例子\n<\/block><block id="1"> </block>')], [['0', '    例子']])
 })

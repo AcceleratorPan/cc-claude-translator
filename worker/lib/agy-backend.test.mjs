@@ -11,6 +11,8 @@ import {
   buildTranslatorAgyArgs,
 } from './acp-client.mjs'
 import { AgyBackend } from './agy-backend.mjs'
+import { hashText } from './cjk-guard.mjs'
+import { SESSION_PRIMER } from './prompts.mjs'
 
 const FAKE_AGY = fileURLToPath(new URL('../../test/fixtures/fake-agy.mjs', import.meta.url))
 
@@ -56,7 +58,8 @@ test('AgyBackend runs in isolated empty sandbox, sets gemini-4-hydrogen-medium, 
   process.env.FAKE_AGY_SCENARIO = JSON.stringify({ logFile, attemptPermissionOnTurn: 1 })
   const backend = new AgyBackend({ agyPath: FAKE_AGY, agyModel: 'gemini-4-hydrogen-medium', agyEffort: 'inherit' })
   try {
-    const res = await backend.translateInput({ text: '帮我修复登录超时', kind: 'prompt', englishPolicy: 'polish' })
+    const opening = { role: 'user', text: 'Earlier prompt', opening: true }
+    const res = await backend.translateInput({ text: '帮我修复登录超时', context: [opening] })
     assert.equal(res.action, 'translated')
     assert.equal(res.english, 'Investigate and fix the login timeout issue cleanly.')
     assert.equal(res.model, 'gemini-4-hydrogen-medium')
@@ -66,7 +69,11 @@ test('AgyBackend runs in isolated empty sandbox, sets gemini-4-hydrogen-medium, 
     assert.equal(out.zh, '已定位到登录超时问题，正在修复 `auth.ts`。')
     assert.equal(streamed.join('').includes('<zh_translation>'), false)
 
-    await backend.translateInput({ text: '继续', context: [{ role: 'user', text: 'Earlier prompt' }] })
+    const transcript = [opening, { role: 'user', text: res.english }, { role: 'assistant', text: 'Found login timeout in auth.ts.' }]
+    await backend.translateInput({ text: '继续', context: transcript })
+    const fresh = { role: 'assistant', text: 'An unprocessed reply' }
+    await backend.translateInput({ text: '继续', context: [...transcript, fresh] })
+    await backend.translateInput({ text: '继续', context: [...transcript, fresh] })
 
     const logs = readLogs(logFile)
     const spawnLog = logs.find(l => l.type === 'spawn')
@@ -89,13 +96,29 @@ test('AgyBackend runs in isolated empty sandbox, sets gemini-4-hydrogen-medium, 
     const setThought = logs.find(l => l.type === 'rpc' && l.method === 'session/set_config_option' && l.params.configId === 'thought_level')
     assert.equal(setThought, undefined)
 
-    // Each task gets fresh context in the same ACP process.
     assert.equal(logs.filter(l => l.type === 'spawn').length, 1)
-    assert.equal(logs.filter(l => l.type === 'rpc' && l.method === 'session/new').length, 3)
+    assert.equal(logs.filter(l => l.method === 'session/new').length, 1)
     const prompts = logs.filter(l => l.method === 'session/prompt').map(l => l.params)
-    assert.equal(new Set(prompts.map(p => p.sessionId)).size, 3)
-    assert.doesNotMatch(prompts[1].prompt[0].text, /帮我修复登录超时/)
-    assert.match(prompts[2].prompt[0].text, /Earlier prompt/)
+    assert.equal(prompts.length, 5)
+    assert.equal(new Set(prompts.map(p => p.sessionId)).size, 1)
+    const [first, second, third, fourth, fifth] = prompts.map(p => p.prompt[0].text)
+    assert.ok(first.startsWith(SESSION_PRIMER))
+    assert.match(first, /<context kind="seed">[\s\S]*Earlier prompt/)
+    for (const prompt of [second, third, fifth]) assert.doesNotMatch(prompt, /<context|This session receives/)
+    assert.match(fourth, /<context kind="delta">[\s\S]*An unprocessed reply/)
+    assert.doesNotMatch(fourth, /Earlier prompt|Found login timeout/)
+
+    backend.conversation.sessionChars = 300_000
+    await backend.translateInput({ text: '继续' })
+    await backend.translateInput({ text: '继续' })
+    const summary = { role: 'summary', text: 'Compacted.' }
+    await backend.translateInput({ text: '继续', context: [summary], summaryId: 's:' + hashText(summary.text) })
+    const rotated = readLogs(logFile).filter(l => l.method === 'session/prompt').slice(5)
+    assert.notEqual(rotated[0].params.sessionId, rotated[1].params.sessionId)
+    assert.notEqual(rotated[1].params.sessionId, rotated[2].params.sessionId)
+    assert.match(rotated[1].params.prompt[0].text, /<context kind="seed">[\s\S]*Earlier prompt/)
+    assert.match(rotated[2].params.prompt[0].text, /<context kind="seed">[\s\S]*Compacted\./)
+    assert.equal(readLogs(logFile).filter(l => l.method === 'session/close').length, 2)
   } finally {
     await backend.close()
     if (prevScenario === undefined) delete process.env.FAKE_AGY_SCENARIO
