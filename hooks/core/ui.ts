@@ -71,10 +71,13 @@ export async function renderAssistantMessage(
 
   const isClassic = e.surface === 'terminal' && e.viewport?.isFullscreen === false
   if (ctx.autoTranslate && ctx.liveBlockHashes.has(hash)) {
-    const retry = record?.status === 'error' && (record.attempts ?? 0) < 3 && Date.now() > (record.retryAt ?? 0)
+    const epoch = ctx.outputEpoch
+    const retry = record?.status === 'error' && (record.attempts ?? 0) < 3 &&
+      await $.clock.now().catch(() => Date.now()) > (record.retryAt ?? 0)
+    if (epoch !== ctx.outputEpoch) return next(e)
     const job = !record || retry
       ? translateOutputBlock($, ctx, rawText, {
-          isSummary: e.props.isSummary, classicSync: isClassic, epoch: ctx.outputEpoch,
+          isSummary: e.props.isSummary, classicSync: isClassic, epoch,
         })
       : ctx.inFlightOutputs.get(hash)
     if (isClassic && job) await waitForClassic($, job)

@@ -20,6 +20,7 @@ async function resolveDataDir($: $): Promise<string | undefined> {
 async function replaceFile($: $, filePath: string, text: string) {
   const temp = `${filePath}.${crypto.randomUUID()}.tmp`
   try {
+    // The host creates the sessions directory on first write.
     await $.fs.write(temp, text)
     await $.fs.rename(temp, filePath)
   } catch (err) {

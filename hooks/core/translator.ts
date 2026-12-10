@@ -57,6 +57,13 @@ function setInputStatus($: $, ctx: TranslatorCtx, text?: string) {
   updateTranslationStatus($, ctx)
 }
 
+function trackLiveBlock(ctx: TranslatorCtx, text: string) {
+  const hash = hashText(text)
+  ctx.liveBlockHashes.add(hash)
+  if (ctx.liveBlockHashes.size > 400) ctx.liveBlockHashes.delete(ctx.liveBlockHashes.values().next().value!)
+  return hash
+}
+
 function parseOptions(raw: Record<string, unknown> = {}): TranslatorOptions {
   const backend: BackendName = raw.backend === 'gemini-api' ? 'gemini-api' : 'agy'
   const displayMode: DisplayMode =
@@ -307,13 +314,13 @@ export const registerTranslator = (
 
     return next(e)
   }).catch(($, e, next) => {
-    setInputStatus($, ctx)
-    if (next.called) return next(e)
     const reason = next.error?.message || next.error?.kind || 'Unknown error.'
     if (e.command === 'tr') {
       $.ui.toast(`/tr could not run. ${reason}`, { timeoutMs: 7_000 })
       return { isTextDisplayOnly: true }
     }
+    setInputStatus($, ctx)
+    if (next.called) return next(e)
     if (e.command !== 'compact' && !isLocalNonPromptCommand(e.command) && containsForbiddenChinese(e.args)) {
       return { text: `/${e.command} blocked: ${reason}`, isTextDisplayOnly: true }
     }
@@ -442,42 +449,72 @@ export const registerTranslator = (
     return next({ ...e, message: { ...e.message, content: sanitized as never } })
   })
 
+  on('session.append', { door: 'command' }, ($, e, next) => {
+    const { content, name, role } = e.message
+    const block = content[0]
+    if (name !== 'local_command' || role !== 'user' || block?.type !== 'text' || typeof block.text !== 'string') return next(e)
+
+    // Claude Code 2.1.341 can carry immediate command output despite isTextDisplayOnly.
+    const stdout = /^<local-command-stdout>cc-gemini-translator: ([\s\S]*)<\/local-command-stdout>$/.exec(block.text)
+    const echo = /^<command-name>\/([^<]+)<\/command-name>/.exec(block.text)?.[1]
+    if (stdout) {
+      for (const part of stdout[1]!.match(/[\s\S]{1,1000}/gu) ?? []) $.ui.log(part)
+    } else if (echo !== 'tr' && !(echo && !isLocalNonPromptCommand(echo) && containsForbiddenChinese(block.text))) {
+      return next(e)
+    }
+    return next({ ...e, message: { ...e.message, content: [] } })
+  })
+
+  on('session.append', { door: 'response' }, ($, e, next) => {
+    // Classic draws stored blocks before turn.step sees the next text index.
+    if (!e.agentId && ctx.knownFullscreen === false && ctx.activeOutputStep?.epoch === ctx.outputEpoch) {
+      for (const block of e.message.content) {
+        if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) trackLiveBlock(ctx, block.text)
+      }
+    }
+    return next(e)
+  })
+
   on('turn.step', async function* ($, e, next) {
     if (e.agentId || !ctx.autoTranslate) return yield* next(e)
 
-    const { store, liveBlockHashes, outputEpoch: epoch } = ctx
+    const { store, outputEpoch: epoch } = ctx
+    const active = { epoch }
     const textBuffers = new Map<number, string>()
 
     const finishBlock = (idx: number) => {
       const text = textBuffers.get(idx)
       textBuffers.delete(idx)
       if (!text?.trim() || ctx.store !== store || epoch !== ctx.outputEpoch) return
-      const hash = hashText(text)
-      liveBlockHashes.add(hash)
-      if (liveBlockHashes.size > 400) liveBlockHashes.delete(liveBlockHashes.values().next().value!)
-      if (ctx.knownFullscreen !== false) {
+      const hash = trackLiveBlock(ctx, text)
+      if (ctx.knownFullscreen !== false && !store.outputs.has(hash)) {
         void translateOutputBlock($, ctx, text, { classicSync: false, epoch })
       }
     }
 
-    const gen = next(e)
-    let current = await gen.next()
-    while (!current.done) {
-      const chunk = current.value as TurnStepChunk
-      if (chunk.kind === 'text') {
-        for (const prevIdx of textBuffers.keys()) {
-          if (prevIdx !== chunk.index) finishBlock(prevIdx)
+    ctx.activeOutputStep = active
+    try {
+      const gen = next(e)
+      let current = await gen.next()
+      while (!current.done) {
+        const chunk = current.value as TurnStepChunk
+        if (chunk.kind === 'text') {
+          for (const prevIdx of textBuffers.keys()) {
+            if (prevIdx !== chunk.index) finishBlock(prevIdx)
+          }
+          textBuffers.set(chunk.index, (textBuffers.get(chunk.index) ?? '') + chunk.text)
+        } else if (chunk.kind === 'tool' || chunk.kind === 'stop') {
+          for (const idx of textBuffers.keys()) finishBlock(idx)
         }
-        textBuffers.set(chunk.index, (textBuffers.get(chunk.index) ?? '') + chunk.text)
-      } else if (chunk.kind === 'tool' || chunk.kind === 'stop') {
-        for (const idx of textBuffers.keys()) finishBlock(idx)
+        yield chunk
+        current = await gen.next()
       }
-      yield chunk
-      current = await gen.next()
-    }
 
-    for (const idx of textBuffers.keys()) finishBlock(idx)
-    return current.value
+      for (const idx of textBuffers.keys()) finishBlock(idx)
+      return current.value
+    } finally {
+      if (ctx.activeOutputStep === active) ctx.activeOutputStep = undefined
+    }
   })
 
   on('turn.complete', async ($, e, next) => {

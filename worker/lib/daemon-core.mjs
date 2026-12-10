@@ -53,9 +53,13 @@ export class TranslatorCoordinator {
     if (typeof conversationId !== 'string' || !conversationId) {
       throw Object.assign(new Error('conversationId is required'), { httpStatus: 400, errorCode: 'CONVERSATION_REQUIRED' })
     }
-    if (generation < this.latestGeneration || generation <= (this.closedIds.get(conversationId) ?? -1)) {
+    const closedGeneration = this.closedIds.get(conversationId)
+    if (closedGeneration !== undefined && generation <= closedGeneration) {
+      this.closedIds.delete(conversationId)
+      this.closedIds.set(conversationId, closedGeneration)
       throw staleConversation()
     }
+    if (generation < this.latestGeneration) throw staleConversation()
     if (this.conversation?.id === conversationId && this.conversation.generation === generation) return this.conversation
     if (this.conversation) this.closeConversation(this.conversation.id, this.conversation.generation)
     this.latestGeneration = generation
@@ -245,10 +249,16 @@ export class TranslatorCoordinator {
   }
 
   async translateBatch({ blocks, ...req }, signal, onItem) {
+    let failed
     const translateOne = async ({ id, englishText }) => {
-      const { zh } = await this.translateOutput({ ...req, englishText }, signal)
-      if (!zh.trim()) throw new Error(`Empty translation for block ${id}`)
-      onItem({ id, zh })
+      try {
+        const { zh } = await this.translateOutput({ ...req, englishText }, signal)
+        if (!zh.trim()) throw new Error(`Empty translation for block ${id}`)
+        onItem({ id, zh })
+      } catch (err) {
+        if (err?.errorCode === 'CANCELLED' || err?.errorCode === 'STALE_CONVERSATION') throw err
+        failed ??= err
+      }
     }
     const translateGroup = async group => {
       if (!group.length) return
@@ -279,6 +289,7 @@ export class TranslatorCoordinator {
       }
     }
     await translateGroup(group)
+    if (failed) throw failed
   }
 
   cancel(scope = 'all') {

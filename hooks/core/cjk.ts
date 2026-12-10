@@ -76,7 +76,6 @@ export function hashText(text: string): string {
 /** Purely local Claude Code slash commands whose arguments never go to the model as natural-language prompts. */
 const LOCAL_NON_PROMPT_COMMANDS = new Set([
   'tr',
-  'translator',
   'model',
   'models',
   'effort',

@@ -8,9 +8,8 @@ A bilingual prompt refiner and output translator mod for [Claude Code](https://c
 - **Two-Stage Forbidden-Char Gate (Direct Symbol Fix → Up to 2 Gemini Revisions)**: Every translated English prompt is first scanned for forbidden characters; simple fullwidth/halfwidth/CJK punctuation, brackets, whitespace, and fullwidth ASCII (`，。！？（）：；【】《》「」｡｢｣､Ａ-Ｚ０-９`, small/vertical forms) are deterministically replaced with natural ASCII equivalents on the spot (zero extra model latency). Only if non-replaceable forbidden characters (e.g. Han ideographs, currency symbols like `￥`, Katakana/Bopomofo) remain after replacement does the daemon send a dedicated `INPUT_REFINE_REVISION` rejection prompt listing the exact remaining characters, Unicode code points (`U+XXXX`), context snippets (`>>>...<<<`), and the symbol-cleaned draft—retrying **at most 2 times** (max 3 total attempts). If forbidden characters still remain after 2 retries, it fails closed (`422 RED_LINE_CJK_REMAINING`) and drops the Chinese prompt so zero Chinese ever reaches Claude.
 - **Fail-Closed Protection**: If translation fails, times out, or hits quota without a configured Gemini API fallback, any input containing forbidden Chinese/fullwidth characters is dropped (`{ drop }`) and restored to your prompt box—never leaked to Claude.
 - **Model context**: Claude receives the refined English user prompt. Chinese display translations, original drafts, and translation status stay out of model requests. The plugin adds no tools, skills, or subagents.
-- **Translation context**: Prompt refinement uses up to two opening user messages, the latest compaction summary when available, and up to six recent text messages. Output and question translation use the text being translated. The daemon does not build a second full transcript.
-- **Resume**: Original prompts and completed display translations are cached by session under the plugin's private data directory (`CLAUDE_PLUGIN_DATA/sessions`). `/resume` restores this cache without calling Gemini again for saved translations.
-
+- **Translation context**: Prompt refinement uses up to two opening user messages, the latest compaction summary when available, and up to eight recent text messages. Each Claude conversation has its own Antigravity session. The worker sends a primer and seed when a backend session opens, then sends only new context. The Gemini API keeps the seed and the last six translation tasks.
+- **Resume**: Original prompts and completed display translations are cached by session under the plugin's private data directory (`CLAUDE_PLUGIN_DATA/sessions`). `/resume` restores this cache without calling Gemini again for saved translations. Auto translation starts off in each new or resumed conversation.
 
 ## Google Antigravity (`agy`) Compliance & 1x Billing Guardrails
 
@@ -35,15 +34,38 @@ From the project where you want to use Claude Code, run the launcher by its abso
 /path/to/cc-claude-translator/scripts/claude-translator
 ```
 
-Translation commands show their feedback as panes or notifications. For a session that already contains a legacy `/tr` or `/translator` transcript entry, close the session and run `node scripts/mark-legacy-commands-local.mjs /path/to/session.jsonl` before resuming it. The script keeps the command rows on disk, marks this plugin's entries as display-only, and saves a backup beside the transcript.
+Use `/tr` in the current conversation.
 
-Prefix any pure ASCII English prompt with `!raw ` to bypass polishing and send directly to Claude.
+| Command | Effect |
+| --- | --- |
+| `/tr` | Translate the last user turn's Claude output. |
+| `/tr N` | Translate Claude output in the last `N` turns, from 1 to 999. |
+| `/tr all` | Translate all Claude output in the current conversation. |
+| `/tr on` | Enable automatic translation for new output and questions. |
+| `/tr off` | Disable automatic translation and cancel in-progress output translation. Completed translations remain visible. |
+
+Manual translation is available while auto translation is off and reuses saved translations. Fullscreen updates the original replies as translations arrive. The classic terminal prints the requested translations together. Chinese prompt translation stays enabled in both modes.
+
+Choose `bilingual` or `zh-only` in the plugin's display settings. Choose `preview` in the prompt confirmation settings to review or edit the English prompt before sending.
+
+The launcher passes its `--plugin-dir` path to Claude Code. That path and the `agy` process are visible in `ps`. Marketplace installation lets you start Claude Code directly.
+
+```sh
+claude plugin install cc-gemini-translator --marketplace /path/to/cc-claude-translator
+```
+
+For sessions with legacy `/tr` or `/translator` transcript entries, close the session and run `node scripts/mark-legacy-commands-local.mjs /path/to/session.jsonl` before resuming. The script marks those entries as display-only and saves a backup beside the transcript.
+
+Prefix a pure ASCII English prompt with `!raw ` to bypass polishing when the text is submitted as a prompt.
 
 ## Validation & Tests
+
+Use Node.js 22.18+ for the worker suite, which also loads the TypeScript hash implementation.
 
 ```sh
 cd cc-claude-translator
 claude plugin validate --strict .
 claude plugin test .
+tsc -p .
 node --test worker/lib/*.test.mjs test/*.test.mjs
 ```

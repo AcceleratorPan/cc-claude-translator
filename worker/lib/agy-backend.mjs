@@ -88,11 +88,14 @@ export class AgyBackend {
     return this.sandboxDir
   }
 
-  async ensureClient() {
+  async ensureClient(signal) {
+    signal?.throwIfAborted()
     if (this.closed) throw new Error('agy backend is closed')
     if (this.client && !this.client.fatalError && !this.client.closed) return this.client
 
     await this.closeClientOnly()
+    signal?.throwIfAborted()
+    if (this.closed) throw new Error('agy backend is closed')
     const cwd = this.ensureSandboxDir()
     const args = buildTranslatorAgyArgs()
     this.client = new AcpClient(this.agyPath, args, cwd, {
@@ -135,6 +138,7 @@ export class AgyBackend {
         },
         30_000,
       )
+      signal?.throwIfAborted()
       this.canCloseSession = Boolean(initialized?.agentCapabilities?.sessionCapabilities?.close)
       return this.client
     } catch (err) {
@@ -223,8 +227,9 @@ export class AgyBackend {
     this.effectiveEffort = effectiveEffort
   }
 
-  async ensureSession() {
-    const client = await this.ensureClient()
+  async ensureSession(signal) {
+    const client = await this.ensureClient(signal)
+    signal?.throwIfAborted()
     if (this.sessionId) return { client, sessionId: this.sessionId }
     const cwd = this.ensureSandboxDir()
     try {
@@ -232,7 +237,8 @@ export class AgyBackend {
       if (!openRes?.sessionId) throw new Error('agy acp session/new returned no sessionId')
       await this.applySessionConfig(client, openRes.sessionId, openRes)
       this.sessionId = openRes.sessionId
-        return { client, sessionId: this.sessionId }
+      signal?.throwIfAborted()
+      return { client, sessionId: this.sessionId }
     } catch (err) {
       const classified = err?.classified ?? classifyError(err, client.stderr, 'agy')
       this.lastError = classified
@@ -275,24 +281,27 @@ export class AgyBackend {
   }
 
   async runTurn(promptBlocks, signal, onRawChunk) {
-    const { client, sessionId } = await this.ensureSession()
     signal?.throwIfAborted()
-    const startedAt = performance.now()
-    let rawText = ''
-    this.inFlight = true
-    this.activeChunkHandler = chunk => {
-      rawText += chunk
-      onRawChunk?.(chunk)
-    }
+    let client
     let cancelTimer
     const abort = () => {
-      cancelTimer = setTimeout(() => {
-        if (this.client === client) void this.closeClientOnly()
-      }, 500).unref()
+      // ACP cancellation is cooperative. Release the queue if the process does not answer it.
+      cancelTimer = setTimeout(() => void this.closeClientOnly(), 500).unref()
     }
     signal?.addEventListener('abort', abort, { once: true })
     try {
-      const promptRes = await client.request('session/prompt', { sessionId, prompt: promptBlocks }, MAX_PROMPT_TIMEOUT_MS)
+      const session = await this.ensureSession(signal)
+      client = session.client
+      signal?.throwIfAborted()
+      const startedAt = performance.now()
+      let rawText = ''
+      this.inFlight = true
+      this.activeChunkHandler = chunk => {
+        if (signal?.aborted) return
+        rawText += chunk
+        onRawChunk?.(chunk)
+      }
+      const promptRes = await client.request('session/prompt', { sessionId: session.sessionId, prompt: promptBlocks }, MAX_PROMPT_TIMEOUT_MS)
       client.cancelPendingServerRequests()
       this.turns++
       this.lastLatencyMs = Math.round(performance.now() - startedAt)
@@ -315,6 +324,7 @@ export class AgyBackend {
       this.conversation.account(promptBlocks.map(block => block.text).join(''), rawText, usage)
       return { rawText, usage, latencyMs: this.lastLatencyMs }
     } catch (err) {
+      signal?.throwIfAborted()
       const classified = err?.classified ?? classifyError(err, client?.stderr, 'agy')
       this.lastError = classified
       if (client?.fatalError) this.sessionId = null

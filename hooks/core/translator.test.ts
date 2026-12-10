@@ -29,7 +29,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
     if (!matcher) return event
     if (event === 'ui.render' && typeof matcher.component === 'string') return `ui.render:${matcher.component}`
     if (event === 'tool.call') return 'tool.call'
-    if (event === 'session.append') return 'session.append'
+    if (event === 'session.append') return `session.append:${matcher.door}`
     return `${event}:${JSON.stringify(matcher)}`
   }
 
@@ -53,6 +53,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
   let messages: { role: 'user' | 'assistant'; text: string; toolUses?: any[]; toolResults?: unknown[] }[] = []
   const toasts: string[] = []
   const statuses: (string | undefined)[] = []
+  const logs: string[] = []
   let invalidations = 0
   const registeredCommands: any[] = []
   const daemonRequests: { method: string; route: string; body: any }[] = []
@@ -86,6 +87,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
   const storeMap = new Map<string, unknown>()
   const spawnConfigs: any[] = []
   const timeouts: number[] = []
+  let now = Date.now()
   let stallDaemon = false
   let stoppedDaemons = 0
 
@@ -132,6 +134,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
       },
     },
     ui: {
+      log: (text: string) => { logs.push(text) },
       toast: (text: string | undefined) => {
         if (text) toasts.push(text)
       },
@@ -156,6 +159,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
       }),
     },
     clock: {
+      now: async () => now,
       sleep: (ms: number, options?: { signal?: AbortSignal }) => {
         timeouts.push(ms)
         if (stallDaemon && ms === 15_000) return Promise.resolve()
@@ -273,6 +277,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
     host,
     toasts,
     statuses,
+    logs,
     registeredCommands,
     daemonRequests,
     openedPanes,
@@ -282,6 +287,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
     stallDaemon: (stall: boolean) => { stallDaemon = stall },
     messageReads,
     getInvalidations: () => invalidations,
+    advanceClock: (ms: number) => { now += ms },
     setSessionId: (id: string) => {
       sessionId = id
     },
@@ -296,9 +302,10 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
     },
     setTranslateOutput: (fn: typeof translateOutputImpl) => { translateOutputImpl = fn },
     tr: (args: string) => handlers.get('command.run')!.fn(host, { command: 'tr', args }, async (e: any) => e),
-    output: async (text: string) => {
+    output: async (text: string, appended?: () => Promise<void>) => {
       const step = handlers.get('turn.step')!.fn(host, { turnId: 't1', index: 0 }, async function* () {
         yield { kind: 'text', index: 0, text }
+        await appended?.()
         yield { kind: 'stop', stopReason: 'end_turn', usage: null }
       })
       for await (const _ of step) {}
@@ -482,7 +489,7 @@ test('session.compact, session.load, and tool rejection red-line guards work end
 
   // session.append (door: tool-result) translates user rejection feedback ONLY, leaving repo code untouched
   let appendedBlocks: any[] = []
-  await h.handlers.get('session.append')!.fn(
+  await h.handlers.get('session.append:tool-result')!.fn(
     h.host,
     {
       door: 'tool-result',
@@ -715,11 +722,15 @@ test('concurrent classic renders only start one output translation', async () =>
   }, async () => ({ type: 'engine', ref: 2 }))
   await render()
   await h.tr('on')
-  await h.output('Short summary.')
-  const pending = Promise.all([render(), render()])
-  await h.handlers.get('turn.complete')!.fn(h.host, {}, async (e: any) => e)
-  expect(h.statuses.at(-1)).toBe('Gemini is translating Claude’s reply…')
-  const trees = await pending
+  let trees: any[] = []
+  await h.output('Short summary.', async () => {
+    await h.handlers.get('session.append:response')!.fn(h.host, {
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Short summary.' }] },
+    }, async (e: any) => e)
+    const pending = Promise.all([render(), render()])
+    expect(h.statuses.at(-1)).toBe('Gemini is translating Claude’s reply…')
+    trees = await pending
+  })
   expect(h.statuses.at(-1)).toBeUndefined()
   expect(trees.every(tree => JSON.stringify(tree).includes('经典终端同步译文。'))).toBe(true)
   expect(h.daemonRequests.filter(req => req.route === '/translate-output').length).toBe(1)
@@ -858,33 +869,26 @@ test('automatic output errors retry after 30 seconds up to three attempts', asyn
   await h.start()
   await h.tr('on')
   h.setTranslateOutput(() => [JSON.stringify({ type: 'error', message: 'Temporary failure' }) + '\n'])
-  const originalNow = Date.now
-  let now = originalNow()
-  Date.now = () => now
-  try {
-    const text = 'Retryable reply'
-    const count = () => h.daemonRequests.filter(req => req.route === '/translate-output').length
-    const render = () => h.handlers.get('ui.render:AssistantMessage')!.fn(h.host, {
-      surface: 'terminal', viewport: { isFullscreen: true }, props: { text },
-    }, async () => ({ type: 'engine', ref: 2 }))
-    const settle = () => new Promise<void>(resolve => setTimeout(resolve, 5))
-    await h.output(text)
-    await settle()
-    expect(JSON.stringify(await render())).toContain('Temporary failure')
-    expect(count()).toBe(1)
-    for (let attempt = 2; attempt <= 3; attempt++) {
-      now += 30_001
-      await render()
-      await settle()
-      expect(count()).toBe(attempt)
-    }
-    now += 30_001
+  const text = 'Retryable reply'
+  const count = () => h.daemonRequests.filter(req => req.route === '/translate-output').length
+  const render = () => h.handlers.get('ui.render:AssistantMessage')!.fn(h.host, {
+    surface: 'terminal', viewport: { isFullscreen: true }, props: { text },
+  }, async () => ({ type: 'engine', ref: 2 }))
+  const settle = () => new Promise<void>(resolve => setTimeout(resolve, 5))
+  await h.output(text)
+  await settle()
+  expect(JSON.stringify(await render())).toContain('Temporary failure')
+  expect(count()).toBe(1)
+  for (let attempt = 2; attempt <= 3; attempt++) {
+    h.advanceClock(30_001)
     await render()
     await settle()
-    expect(count()).toBe(3)
-  } finally {
-    Date.now = originalNow
+    expect(count()).toBe(attempt)
   }
+  h.advanceClock(30_001)
+  await render()
+  await settle()
+  expect(count()).toBe(3)
 })
 
 test('prompt submissions serialize and a new conversation drops both old running and queued prompts', async () => {
@@ -926,4 +930,20 @@ test('prompt submissions serialize and a new conversation drops both old running
   expect(await running).toEqual(stale)
   expect(await queued).toEqual(stale)
   expect(sent).toEqual(['Clean prompt.'])
+})
+
+test('classic command rows discard model-bound echoes and print the translation locally', async () => {
+  const h = createHarness()
+  const append = h.handlers.get('session.append:command')!.fn
+  const row = (text: string, role: 'user' | undefined = 'user') => ({
+    door: 'command', message: { name: 'local_command', role, content: [{ type: 'text', text }] },
+  })
+  const next = async (e: any) => e
+  const echo = row('<command-name>/tr</command-name>\n<command-args>3</command-args>')
+  const output = row('<local-command-stdout>cc-gemini-translator: 中文译文</local-command-stdout>')
+  const blocked = row('<command-name>/agy</command-name>\n<command-args>继续</command-args>')
+  const other = row('<local-command-stdout>Other plugin output</local-command-stdout>')
+  for (const event of [echo, output, blocked]) expect((await append(h.host, event, next)).message.content).toEqual([])
+  expect(await append(h.host, other, next)).toBe(other)
+  expect(h.logs).toEqual(['中文译文'])
 })

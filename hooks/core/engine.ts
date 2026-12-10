@@ -40,6 +40,7 @@ export type TranslatorCtx = {
   conversationId: string
   generation: number
   outputEpoch: number
+  activeOutputStep?: { epoch: number }
   autoTranslate: boolean
   submitChain: Promise<unknown>
   preview?: PreviewSession
@@ -249,11 +250,14 @@ export async function translateOutputBlock(
       const errorCode = err instanceof DaemonRequestError ? err.errorCode : undefined
       if (errorCode === 'CANCELLED' || errorCode === 'STALE_CONVERSATION') {
         store.outputs.delete(hash)
+        ctx.liveBlockHashes.delete(hash)
         return
       }
+      const retryAt = await $.clock.now().catch(() => Date.now()) + 30_000
+      if (ctx.store !== store || epoch !== ctx.outputEpoch) return
       store.setOutput({
         ...record, zh: '', status: 'error', error: msg,
-        retryAt: Date.now() + 30_000, attempts: (existing?.attempts ?? 0) + 1,
+        retryAt, attempts: (existing?.attempts ?? 0) + 1,
       })
       if (errorCode === 'QUOTA_EXHAUSTED_NO_FALLBACK') {
         $.ui.toast(msg, { timeoutMs: 7_000 })

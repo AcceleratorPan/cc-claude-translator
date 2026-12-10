@@ -228,7 +228,7 @@ test('daemon primes, streams batch items, preempts on input, and switches conver
   const old = { conversationId: 'claude-1', generation: 1 }
   const fresh = { conversationId: 'claude-2', generation: 3 }
   const daemon = spawnDaemon({ socketPath, config: { agyPath: FAKE_AGY, agyCwd } }, {
-    FAKE_AGY_SCENARIO: JSON.stringify({ logFile, batchDelay: 350, omitBatchIndex: 1 }),
+    FAKE_AGY_SCENARIO: JSON.stringify({ logFile, batchDelay: 350, omitBatchIndex: 1, outputDelay: 350 }),
   })
   const rpc = (route, body) => httpUnix(socketPath, 'POST', route, body)
   const batch = () => rpc('/translate-output-batch', {
@@ -255,6 +255,16 @@ test('daemon primes, streams batch items, preempts on input, and switches conver
     assert.deepEqual(readBatch(await first).map(event => event.id ?? event.type), ['a', 'b', 'done'])
     const prompts = readEvents(logFile).filter(event => event.method === 'session/prompt').map(event => event.params.prompt[0].text)
     assert.deepEqual(prompts.slice(0, 4).map(prompt => /\[TASK: (\w+)\]/.exec(prompt)[1]), ['PRIME', 'OUTPUT_BATCH', 'INPUT_REFINE', 'OUTPUT_BATCH'])
+
+    const streamCount = () => readEvents(logFile).filter(event => event.type === 'output_streaming').length
+    const previousStreams = streamCount()
+    const streaming = rpc('/translate-output', { ...old, englishText: 'Streaming output', stream: true })
+    await until(() => streamCount() > previousStreams)
+    await rpc('/cancel', { scope: 'output' })
+    const events = readBatch(await streaming)
+    assert.ok(events.some(event => event.type === 'delta'))
+    assert.equal(events.at(-1).errorCode, 'CANCELLED')
+    assert.equal(readEvents(logFile).filter(event => event.method === 'session/cancel').length, 2)
 
     const cancelled = batch()
     await until(() => batchCount() === 3)
@@ -289,12 +299,14 @@ test('daemon stops its ACP process and removes private directories when the pare
   const agyCwd = path.join(dir, 'work')
   const logFile = path.join(dir, 'events.jsonl')
   const config = { token: TOKEN, socketPath, config: { agyPath: FAKE_AGY, agyCwd } }
+  const pidFile = path.join(dir, 'pid')
   const parent = spawn(process.execPath, ['-e', `
     const { spawn } = require('node:child_process')
     const child = spawn(process.execPath, [process.argv[1]], { stdio: ['pipe', 'pipe', 'ignore'] })
+    require('node:fs').writeFileSync(process.argv[3], String(child.pid))
     child.stdout.pipe(process.stdout)
     child.stdin.end(process.argv[2])
-  `, DAEMON_PATH, JSON.stringify(config)], {
+  `, DAEMON_PATH, JSON.stringify(config), pidFile], {
     stdio: ['ignore', 'pipe', 'inherit'],
     env: { ...process.env, FAKE_AGY_SCENARIO: JSON.stringify({ logFile }) },
   })
@@ -304,9 +316,18 @@ test('daemon stops its ACP process and removes private directories when the pare
     const response = await httpUnix(socketPath, 'POST', '/prime', { conversationId: 'orphan' })
     assert.equal(response.status, 200)
     agyPid = readEvents(logFile).find(event => event.type === 'spawn').pid
+    const daemonPid = Number(fs.readFileSync(pidFile, 'utf8'))
+    const exited = pid => {
+      try {
+        process.kill(pid, 0)
+        return false
+      } catch (err) {
+        return err.code === 'ESRCH'
+      }
+    }
     parent.kill('SIGKILL')
-    await until(() => !fs.existsSync(path.dirname(socketPath)) && !fs.existsSync(agyCwd), 9_500)
-    assert.throws(() => process.kill(agyPid, 0), { code: 'ESRCH' })
+    await until(() => exited(daemonPid) && exited(agyPid) &&
+      !fs.existsSync(path.dirname(socketPath)) && !fs.existsSync(agyCwd), 9_500)
   } finally {
     parent.kill()
     if (agyPid) {

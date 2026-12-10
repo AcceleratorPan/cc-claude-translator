@@ -1,7 +1,7 @@
 {
   "name": "cc-gemini-translator",
   "version": "0.1.0",
-  "description": "Bilingual prompt refiner and output translator for Claude Code powered by Gemini (agy ACP + Gemini API failover). Sends refined English prompts to Claude and renders Chinese translations in the UI.",
+  "description": "Bilingual prompt refiner and output translator for Claude Code powered by Gemini (agy ACP + Gemini API failover). Sends refined English prompts to Claude and displays Chinese output translations on demand or automatically with /tr.",
   "author": { "name": "AcceleratorPan" },
   "license": "MIT",
   "keywords": ["translator", "chinese", "english", "gemini", "agy", "acp", "prompt-refiner", "claude-code", "mod"],

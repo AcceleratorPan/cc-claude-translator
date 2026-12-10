@@ -35,6 +35,18 @@ let activeMode = 'default'
 let nextReqId = 1000
 const pendingReplies = new Map()
 
+async function pausePrompt(sessionId, delay) {
+  const completed = await new Promise(resolve => {
+    const timer = setTimeout(() => resolve(true), delay)
+    pendingPrompts.set(sessionId, () => {
+      clearTimeout(timer)
+      resolve(false)
+    })
+  })
+  pendingPrompts.delete(sessionId)
+  return completed
+}
+
 function requestClient(method, params) {
   const id = nextReqId++
   return new Promise(resolve => {
@@ -174,14 +186,7 @@ lines.on('line', async line => {
 
     if (text.includes('[TASK: PRIME]') || text.includes('[TASK: OUTPUT_BATCH]')) {
       if (text.includes('[TASK: OUTPUT_BATCH]') && scenario.batchDelay) {
-        const completed = await new Promise(resolve => {
-          const timer = setTimeout(() => resolve(true), scenario.batchDelay)
-          pendingPrompts.set(params.sessionId, () => {
-            clearTimeout(timer)
-            resolve(false)
-          })
-        })
-        pendingPrompts.delete(params.sessionId)
+        const completed = await pausePrompt(params.sessionId, scenario.batchDelay)
         if (!completed) return send({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } })
       }
       const reply = text.includes('[TASK: PRIME]')
@@ -242,12 +247,18 @@ lines.on('line', async line => {
 
     if (text.includes('[TASK: OUTPUT_TRANSLATE]')) {
       const chunks = ['<zh_tr', 'anslation>\n', '已定位到登录超时问题，', '正在修复 `auth.ts`。', '\n</zh_', 'translation>']
-      for (const piece of chunks) {
+      for (const [index, piece] of chunks.entries()) {
         send({
           jsonrpc: '2.0',
           method: 'session/update',
           params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: piece } } },
         })
+        if (scenario.outputDelay && index === 3) {
+          record({ type: 'output_streaming' })
+          if (!await pausePrompt(params.sessionId, scenario.outputDelay)) {
+            return send({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } })
+          }
+        }
       }
       return send({
         jsonrpc: '2.0',
