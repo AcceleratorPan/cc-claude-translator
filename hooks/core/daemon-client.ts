@@ -226,13 +226,14 @@ async function daemonRequestJson<T>(
   body?: unknown,
   timeoutMs = 90_000,
 ): Promise<T> {
+  const deadline = Date.now() + timeoutMs
   const { path: socketPath, authorization } = await daemonEnsureStarted($, daemon)
   const res = await $.http.fetch(`http://translator${route}`, {
     method,
     headers: { authorization, ...(body !== undefined && { 'content-type': 'application/json' }) },
     body: body !== undefined ? JSON.stringify(body) : undefined,
     socketPath,
-    timeoutMs,
+    timeoutMs: Math.max(1, deadline - Date.now()),
   })
   let parsed: Record<string, unknown> = {}
   try {
@@ -258,8 +259,9 @@ export function daemonTranslateInput(
     kind: InputKind
     englishPolicy: EnglishPolicy
   },
+  timeoutMs = 95_000,
 ): Promise<TranslateInputResponse> {
-  return daemonRequestJson<TranslateInputResponse>($, daemon, 'POST', '/translate-input', params, 95_000)
+  return daemonRequestJson<TranslateInputResponse>($, daemon, 'POST', '/translate-input', params, timeoutMs)
 }
 
 export function daemonTranslateOutput(

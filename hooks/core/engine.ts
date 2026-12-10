@@ -151,7 +151,7 @@ export async function conversationRequest($: $, ctx: TranslatorCtx): Promise<Con
 }
 
 export function assertZeroChineseOrThrow(text: string): string {
-  const clean = normalizeEnglishAsciiTypography(text)
+  const clean = normalizeEnglishAsciiTypography(text.replace(/^(?:here is|here's)[^\n]*translation[^\n]*:\s*\n/i, ''))
   if (!clean) throw new Error('The translation was empty. Sending was blocked.')
   const forbidden = findForbiddenChinese(clean)
   if (forbidden.length > 0) {
@@ -180,13 +180,16 @@ export async function translateToStrictEnglish(
   model: string
 }> {
   const gen = ctx.generation
+  const deadline = Date.now() + 95_000
   const request = await conversationRequest($, ctx)
+  const remaining = deadline - Date.now()
+  if (remaining <= 0) throw new DaemonRequestError('Input translation timed out', 504, 'TRANSLATION_TIMEOUT')
   const res = await daemonTranslateInput($, ctx.daemon, {
     ...request,
     text,
     kind,
     englishPolicy: ctx.options.englishPolicy,
-  }).catch(err => {
+  }, remaining).catch(err => {
     if (gen !== ctx.generation) throw new StaleError()
     throw err
   })
@@ -448,17 +451,23 @@ export async function runPreviewDialog(
   }
 }
 
-export async function translateStringsDeep($: $, ctx: TranslatorCtx, value: unknown, kind: InputKind): Promise<unknown> {
+export async function translateStringsDeep(
+  $: $, ctx: TranslatorCtx, value: unknown, kind: InputKind, originals: ReadonlyMap<string, string> = new Map(),
+): Promise<unknown> {
   const translated = new Map<string, string>()
 
+  async function translate(text: string) {
+    const original = originals.get(text) ?? text
+    if (!containsForbiddenChinese(original)) return original
+    const cached = translated.get(original)
+    if (cached !== undefined) return cached
+    const { english } = await translateToStrictEnglish($, ctx, original, kind)
+    translated.set(original, english)
+    return english
+  }
+
   async function visit(item: unknown): Promise<unknown> {
-    if (typeof item === 'string' && containsForbiddenChinese(item)) {
-      const cached = translated.get(item)
-      if (cached !== undefined) return cached
-      const { english } = await translateToStrictEnglish($, ctx, item, kind)
-      translated.set(item, english)
-      return english
-    }
+    if (typeof item === 'string') return translate(item)
     if (Array.isArray(item)) {
       const out: unknown[] = []
       for (const member of item) out.push(await visit(member))
@@ -466,7 +475,7 @@ export async function translateStringsDeep($: $, ctx: TranslatorCtx, value: unkn
     }
     if (item && typeof item === 'object') {
       const entries: [string, unknown][] = []
-      for (const [key, member] of Object.entries(item)) entries.push([key, await visit(member)])
+      for (const [key, member] of Object.entries(item)) entries.push([await translate(key), await visit(member)])
       return Object.fromEntries(entries)
     }
     return item

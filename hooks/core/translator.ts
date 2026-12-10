@@ -42,6 +42,8 @@ import type {
   TranslatorOptions,
 } from './types'
 import {
+  localizeQuestions,
+  questionKey,
   renderAskUserQuestion,
   renderAssistantMessage,
   renderPreviewPane,
@@ -123,65 +125,77 @@ export const registerTranslator = (
   on('prompt.submit', async ($, e, next) => {
     if (e.command || e.isMeta) return next(e)
     if (e.origin.kind !== 'composer' && e.origin.kind !== 'bridge' && e.origin.kind !== 'sdk') return next(e)
-    const rawText = e.text
-    if (!rawText.trim()) return next(e)
+    const gen = ctx.generation
+    const run = ctx.submitChain.then(async () => {
+      if (gen !== ctx.generation) return { drop: 'The session changed. Send the prompt again.' }
+      const rawText = e.text
+      if (!rawText.trim()) return next(e)
 
-    const { isRaw, body } = parseRawPrefix(rawText)
-    if (isRaw) {
-      if (containsForbiddenChinese(body)) {
-        $.ui.toast('Prompt blocked. !raw cannot send Chinese text or fullwidth characters to Claude.', { timeoutMs: 5_000 })
-        return { drop: 'Prompt blocked. Remove Chinese text and fullwidth characters, or remove !raw to translate automatically.' }
-      }
-      return body.trim() ? next({ ...e, text: body }) : { drop: 'Enter an English prompt to send.' }
-    }
-
-    const hasForbidden = containsForbiddenChinese(rawText)
-    if (!hasForbidden && ctx.options.englishPolicy === 'passthrough') {
-      return next(e)
-    }
-
-    setInputStatus($, ctx, hasForbidden ? 'Gemini is translating the prompt…' : 'Gemini is refining the English prompt…')
-    const { store } = ctx
-    try {
-      const refined = await translateToStrictEnglish($, ctx, rawText, 'prompt')
-      setInputStatus($, ctx)
-
-      let finalText = refined.english
-      if (ctx.confirmMode === 'preview' && (hasForbidden || refined.action !== 'unchanged')) {
-        const decision = await runPreviewDialog($, ctx, rawText, refined)
-        if (decision.action === 'cancel') {
-          return { drop: 'Sending canceled. The original prompt was restored to the input box.' }
+      const { isRaw, body } = parseRawPrefix(rawText)
+      if (isRaw) {
+        if (containsForbiddenChinese(body)) {
+          $.ui.toast('Prompt blocked. !raw cannot send Chinese text or fullwidth characters to Claude.', { timeoutMs: 5_000 })
+          return { drop: 'Prompt blocked. Remove Chinese text and fullwidth characters, or remove !raw to translate automatically.' }
         }
-        finalText = assertZeroChineseOrThrow(decision.text)
+        return body.trim() ? next({ ...e, text: body }) : { drop: 'Enter an English prompt to send.' }
       }
 
-      const hash = hashText(finalText)
-      if (ctx.store !== store) return { drop: 'The session changed. Send the prompt again.' }
-      if (finalText !== rawText) store.setInput({
-        hash,
-        rawInput: rawText,
-        refinedEnglish: finalText,
-        action: refined.action,
-        notes: refined.notes,
-        kind: 'prompt',
-        backend: refined.backend,
-        model: refined.model,
-        ts: Date.now(),
-      })
-      void saveBilingualStore($, store)
-      $.ui.invalidate('ui.render')
-      return next({ ...e, text: finalText })
-    } catch (err) {
-      if (err instanceof StaleError || ctx.store !== store) return { drop: new StaleError().message }
-      setInputStatus($, ctx)
-      const msg = err instanceof Error ? err.message : String(err)
-      if (hasForbidden) {
-        $.ui.toast(`Prompt blocked. ${msg}`, { timeoutMs: 7_000 })
-        return { drop: `Chinese text and fullwidth characters cannot be sent to Claude. ${msg}` }
+      const hasForbidden = containsForbiddenChinese(rawText)
+      if (!hasForbidden && ctx.options.englishPolicy === 'passthrough') {
+        return next(e)
       }
-      $.ui.toast(`English refinement failed. The original English prompt was sent. ${msg}`, { timeoutMs: 5_000 })
-      return next(e)
-    }
+
+      setInputStatus($, ctx, hasForbidden ? 'Gemini is translating the prompt…' : 'Gemini is refining the English prompt…')
+      const { store } = ctx
+      try {
+        const timer = new AbortController()
+        const refined = await Promise.race([
+          translateToStrictEnglish($, ctx, rawText, 'prompt'),
+          $.clock.sleep(95_000, { signal: timer.signal }).then(() => { throw new Error('Input translation timed out') }),
+        ]).finally(() => timer.abort())
+        if (gen !== ctx.generation) throw new StaleError()
+        setInputStatus($, ctx)
+
+        let finalText = refined.english
+        if (ctx.confirmMode === 'preview' && (hasForbidden || refined.action !== 'unchanged')) {
+          const decision = await runPreviewDialog($, ctx, rawText, refined)
+          if (gen !== ctx.generation) throw new StaleError()
+          if (decision.action === 'cancel') {
+            return { drop: 'Sending canceled. The original prompt was restored to the input box.' }
+          }
+          finalText = assertZeroChineseOrThrow(decision.text)
+        }
+
+        const hash = hashText(finalText)
+        if (gen !== ctx.generation) throw new StaleError()
+        if (finalText !== rawText) store.setInput({
+          hash,
+          rawInput: rawText,
+          refinedEnglish: finalText,
+          action: refined.action,
+          notes: refined.notes,
+          kind: 'prompt',
+          backend: refined.backend,
+          model: refined.model,
+          ts: Date.now(),
+        })
+        void saveBilingualStore($, store)
+        $.ui.invalidate('ui.render')
+        return next({ ...e, text: finalText })
+      } catch (err) {
+        if (err instanceof StaleError || gen !== ctx.generation) return { drop: 'The session changed. Send the prompt again.' }
+        setInputStatus($, ctx)
+        const msg = err instanceof Error ? err.message : String(err)
+        if (hasForbidden) {
+          $.ui.toast(`Prompt blocked. ${msg}`, { timeoutMs: 7_000 })
+          return { drop: `Chinese text and fullwidth characters cannot be sent to Claude. ${msg}` }
+        }
+        $.ui.toast(`English refinement failed. The original English prompt was sent. ${msg}`, { timeoutMs: 5_000 })
+        return next(e)
+      }
+    })
+    ctx.submitChain = run.catch(() => undefined)
+    return run
   }).catch(($, e, next) => {
     setInputStatus($, ctx)
     if (next.called) return next(e)
@@ -196,6 +210,7 @@ export const registerTranslator = (
   on('session.compact', async ($, e, next) => {
     if (e.agentId) return next(e)
 
+    const { generation, store } = ctx
     let nextEvent = e
     if (e.instructions && (containsForbiddenChinese(e.instructions) || ctx.options.englishPolicy !== 'passthrough')) {
       const hasForbidden = containsForbiddenChinese(e.instructions)
@@ -204,21 +219,21 @@ export const registerTranslator = (
         const refined = await translateToStrictEnglish($, ctx, e.instructions, 'compact')
         nextEvent = { ...e, instructions: refined.english }
       } catch (err) {
+        if (err instanceof StaleError) return { skip: err.message }
         if (hasForbidden) {
           const msg = err instanceof Error ? err.message : String(err)
           $.ui.toast(`/compact blocked. ${msg}`, { timeoutMs: 7_000 })
           return { skip: `/compact blocked because instruction translation failed. ${msg}` }
         }
       } finally {
-        setInputStatus($, ctx)
+        if (generation === ctx.generation) setInputStatus($, ctx)
       }
     }
 
     const result = await next(nextEvent)
-    if (e.trigger !== 'precompute' && !result.skip && Array.isArray(result.messages)) {
+    if (generation === ctx.generation && e.trigger !== 'precompute' && !result.skip && Array.isArray(result.messages)) {
       const summary = result.messages[0]?.text
       if (summary?.trim()) {
-        const store = ctx.store
         rememberOpening(store, e.messages)
         store.summary = contextExcerpt(summary, 2_000)
         store.dirty = true
@@ -277,7 +292,7 @@ export const registerTranslator = (
       return displayOnly
     }
 
-    if (!isLocalNonPromptCommand(e.command) && e.args.trim() && containsForbiddenChinese(e.args)) {
+    if (e.command !== 'compact' && !isLocalNonPromptCommand(e.command) && e.args.trim() && containsForbiddenChinese(e.args)) {
       setInputStatus($, ctx, `Gemini is translating /${e.command} arguments…`)
       try {
         const refined = await translateToStrictEnglish($, ctx, e.args, 'command')
@@ -299,7 +314,7 @@ export const registerTranslator = (
       $.ui.toast(`/tr could not run. ${reason}`, { timeoutMs: 7_000 })
       return { isTextDisplayOnly: true }
     }
-    if (!isLocalNonPromptCommand(e.command) && containsForbiddenChinese(e.args)) {
+    if (e.command !== 'compact' && !isLocalNonPromptCommand(e.command) && containsForbiddenChinese(e.args)) {
       return { text: `/${e.command} blocked: ${reason}`, isTextDisplayOnly: true }
     }
     return next(e)
@@ -326,7 +341,32 @@ export const registerTranslator = (
   })
 
   on('tool.call', { tool: ['AskUserQuestion', 'ExitPlanMode'] }, async ($, e, next) => {
+    const { generation, store } = ctx
+    const questions = e.tool === 'AskUserQuestion' ? e.questions : undefined
+    const originals = new Map<string, string>()
+    if (questions?.length) {
+      const record = store.questions.get(questionKey(questions))
+      if (record?.status === 'done') {
+        const localized = localizeQuestions(questions, record, true)
+        const plain = localizeQuestions(questions, record, false)
+        questions.forEach((question, index) => {
+          originals.set(localized[index]!.question, question.question)
+          originals.set(plain[index]!.question, question.question)
+          question.options?.forEach((option, optionIndex) => {
+            const description = localized[index]?.options?.[optionIndex]?.description
+            if (description && option.description) originals.set(description, option.description)
+            const translation = record.items[index]?.optionsZh[optionIndex]
+            if (translation) {
+              originals.set(translation, option.label)
+              const label = translation.split('\n', 1)[0]?.trim()
+              if (label) originals.set(label, option.label)
+            }
+          })
+        })
+      }
+    }
     const res = await next(e)
+    if (generation !== ctx.generation) return { deny: 'The session changed. Ask the user again.' }
     const kind: InputKind = e.tool === 'ExitPlanMode' ? 'rejection' : 'answer'
     if ('deny' in res && typeof res.deny === 'string' && containsForbiddenChinese(res.deny)) {
       try {
@@ -341,7 +381,7 @@ export const registerTranslator = (
       const serialized = JSON.stringify(res.result)
       if (containsForbiddenChinese(serialized)) {
         try {
-          const translated = await translateStringsDeep($, ctx, res.result, kind)
+          const translated = await translateStringsDeep($, ctx, res.result, kind, originals)
           if (containsForbiddenChinese(JSON.stringify(translated))) {
             return { deny: 'The user response could not be processed cleanly. Please ask the user again.' }
           }

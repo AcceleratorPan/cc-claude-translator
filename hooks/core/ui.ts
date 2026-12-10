@@ -8,7 +8,7 @@ import {
   translateOutputBlock,
   type TranslatorCtx,
 } from './engine'
-import type { $ } from './types'
+import type { $, QuestionRecord } from './types'
 
 function clipLine(text: string, max = 90): string {
   const flat = text.replace(/\s+/g, ' ').trim()
@@ -141,26 +141,14 @@ export async function renderAssistantMessage(
   })
 }
 
-export async function renderAskUserQuestion(
-  $: $,
-  ctx: TranslatorCtx,
-  e: RenderInput<'AskUserQuestion'>,
-  next: (ev: RenderInput<'AskUserQuestion'>) => Promise<unknown>,
-) {
-  const questions = e.props.questions as BuiltinToolInputs['AskUserQuestion']['questions']
-  if (!Array.isArray(questions) || questions.length === 0) return next(e)
+type Questions = BuiltinToolInputs['AskUserQuestion']['questions']
 
-  const key = hashText(`multiline:${JSON.stringify(questions)}`)
-  const record = ctx.store.getQuestionsByKey(key)
-  if (!record && ctx.autoTranslate) {
-    startQuestionTranslation($, ctx, key, questions.map(({ question, options }) => ({
-      question,
-      options: options?.map(({ label, description }) => ({ label, description })),
-    })))
-  }
-  if (record?.status !== 'done') return next(e)
+export function questionKey(questions: Questions) {
+  return hashText(`multiline:${JSON.stringify(questions)}`)
+}
 
-  const localized = questions.map((question, index) => {
+export function localizeQuestions(questions: Questions, record: QuestionRecord, terminal: boolean): Questions {
+  return questions.map((question, index) => {
     const item = record.items[index]
     if (!item) return question
 
@@ -172,7 +160,7 @@ export async function renderAskUserQuestion(
     })
 
     // The terminal preview list draws only labels, which the host requires us to preserve.
-    if (e.surface === 'terminal' && !question.multiSelect && question.options?.some(option => 'preview' in option && option.preview)) {
+    if (terminal && !question.multiSelect && question.options?.some(option => 'preview' in option && option.preview)) {
       question.options.forEach((_, optionIndex) => {
         const translation = item.optionsZh[optionIndex]
         if (translation?.trim()) questionLines.push(`${optionIndex + 1}. ${translation.replace(/\n(?=.)/g, '\n   ')}`)
@@ -184,6 +172,28 @@ export async function renderAskUserQuestion(
       ...(options && { options }),
     }
   })
+}
+
+export async function renderAskUserQuestion(
+  $: $,
+  ctx: TranslatorCtx,
+  e: RenderInput<'AskUserQuestion'>,
+  next: (ev: RenderInput<'AskUserQuestion'>) => Promise<unknown>,
+) {
+  const questions = e.props.questions as BuiltinToolInputs['AskUserQuestion']['questions']
+  if (!Array.isArray(questions) || questions.length === 0) return next(e)
+
+  const key = questionKey(questions)
+  const record = ctx.store.getQuestionsByKey(key)
+  if (!record && ctx.autoTranslate) {
+    startQuestionTranslation($, ctx, key, questions.map(({ question, options }) => ({
+      question,
+      options: options?.map(({ label, description }) => ({ label, description })),
+    })))
+  }
+  if (record?.status !== 'done') return next(e)
+
+  const localized = localizeQuestions(questions, record, e.surface === 'terminal')
   return next({ ...e, props: { ...e.props, questions: localized } })
 }
 

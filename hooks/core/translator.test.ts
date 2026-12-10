@@ -59,7 +59,8 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
   const openedPanes: any[] = []
   let openReturn: any = { isPlaced: true, value: { action: 'send', text: 'Edited clean English prompt.' } }
   let questionTranslations: { questionZh: string; optionsZh: string[] }[] = []
-  let translateInputImpl: (body: any) => { status: number; body: any } = body => ({
+  type InputReply = { status: number; body: any }
+  let translateInputImpl: (body: any) => InputReply | Promise<InputReply> = () => ({
     status: 200,
     body: {
       ok: true,
@@ -195,7 +196,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
         const body = init?.body ? JSON.parse(init.body) : {}
         daemonRequests.push({ method: init?.method ?? 'GET', route, body })
         if (route === '/translate-input') {
-          const res = translateInputImpl(body)
+          const res = await translateInputImpl(body)
           return { status: res.status, ok: res.status >= 200 && res.status < 300, text: JSON.stringify(res.body) }
         }
         if (route === '/translate-questions') {
@@ -433,7 +434,10 @@ test('session.compact, session.load, and tool rejection red-line guards work end
   const h = createHarness()
   await h.start()
 
-  // /compact translates its instructions and keeps the summary for the next prompt.
+  // /compact arguments travel untranslated to session.compact.
+  const compact = { command: 'compact', args: '保留登录超时改造细节' }
+  expect(await h.handlers.get('command.run')!.fn(h.host, compact, async (e: any) => e)).toBe(compact)
+  expect(h.daemonRequests.length).toBe(0)
   let passedInstructions: string | undefined
   await h.handlers.get('session.compact')!.fn(
     h.host,
@@ -657,6 +661,25 @@ test('AskUserQuestion puts translations on new lines and preserves paragraphs in
   const requests = h.daemonRequests.filter(request => request.route === '/translate-questions')
   expect(requests.length).toBe(1)
   expect(requests[0]!.body.questions[2].options).toEqual(options.slice(0, 2))
+
+  const answers = {
+    [drawn.props.questions[0].question]: translations[1],
+    [drawn.props.questions[2].question]: '请保留现有风格',
+  }
+  const submitted = await h.handlers.get('tool.call')!.fn(
+    h.host, { tool: 'AskUserQuestion', questions }, async () => ({
+      result: { answers, [drawn.props.questions[0].options[1].description]: '详细风格' },
+    }),
+  )
+  expect(submitted.result).toEqual({
+    answers: {
+      [questions[0]!.question]: 'Detailed',
+      [questions[2]!.question]: 'Investigate the login timeout in src/auth.ts.',
+    },
+    [options[1]!.description]: 'Detailed',
+  })
+  expect(h.daemonRequests.filter(req => req.route === '/translate-input').map(req => req.body.text))
+    .toEqual(['请保留现有风格'])
 })
 
 
@@ -862,4 +885,45 @@ test('automatic output errors retry after 30 seconds up to three attempts', asyn
   } finally {
     Date.now = originalNow
   }
+})
+
+test('prompt submissions serialize and a new conversation drops both old running and queued prompts', async () => {
+  const h = createHarness()
+  await h.start()
+  let release!: () => void
+  let started!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const firstRequest = new Promise<void>(resolve => { started = resolve })
+  h.setTranslateInput(async body => {
+    if (body.text === '第一条') {
+      started()
+      await gate
+    }
+    return {
+      status: 200,
+      body: { ok: true, action: 'translated', english: 'Here is the English translation:\nClean prompt.', backend: 'agy', model: 'm' },
+    }
+  })
+  const sent: string[] = []
+  const submit = (text: string) => h.handlers.get('prompt.submit')!.fn(
+    h.host, { text, origin: { kind: 'composer' } }, async (e: any) => {
+      sent.push(e.text)
+      return { text: e.text }
+    },
+  )
+  const running = submit('第一条')
+  await firstRequest
+  const queued = submit('第二条')
+  await Promise.resolve()
+  expect(h.daemonRequests.filter(req => req.route === '/translate-input').map(req => req.body.text)).toEqual(['第一条'])
+
+  await h.handlers.get('session.end')!.fn(h.host, { reason: 'resume' }, async (e: any) => e)
+  h.setSessionId('sess-2')
+  await h.handlers.get('session.load')!.fn(h.host, { id: 'sess-2' }, async () => ({ id: 'sess-2' }))
+  expect(await submit('新会话')).toEqual({ text: 'Clean prompt.' })
+  release()
+  const stale = { drop: 'The session changed. Send the prompt again.' }
+  expect(await running).toEqual(stale)
+  expect(await queued).toEqual(stale)
+  expect(sent).toEqual(['Clean prompt.'])
 })
