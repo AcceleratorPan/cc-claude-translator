@@ -45,6 +45,15 @@ export async function renderUserMessage(
   return next({ ...e, props: { ...e.props, text: bilingual } })
 }
 
+async function waitForClassic($: $, job: Promise<void>) {
+  const timer = new AbortController()
+  try {
+    await Promise.race([job, $.clock.sleep(20_000, { signal: timer.signal })])
+  } finally {
+    timer.abort()
+  }
+}
+
 export async function renderAssistantMessage(
   $: $,
   ctx: TranslatorCtx,
@@ -65,14 +74,16 @@ export async function renderAssistantMessage(
     const job = translateOutputBlock($, ctx, rawText, {
       isSummary: e.props.isSummary,
       classicSync: isClassic,
+      epoch: ctx.outputEpoch,
     })
-    if (isClassic) await job
+    if (isClassic) await waitForClassic($, job)
     record = ctx.store.outputs.get(hash)
   } else if (record && (record.status === 'pending' || record.status === 'streaming') && isClassic) {
-    await translateOutputBlock($, ctx, rawText, {
+    await waitForClassic($, translateOutputBlock($, ctx, rawText, {
       isSummary: e.props.isSummary,
       classicSync: true,
-    })
+      epoch: ctx.outputEpoch,
+    }))
     record = ctx.store.outputs.get(hash)
   }
 

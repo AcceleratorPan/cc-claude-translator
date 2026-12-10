@@ -9,21 +9,25 @@ import {
 import {
   createDaemonState,
   daemonCancel,
+  daemonCloseConversation,
   daemonShutdown,
 } from './daemon-client'
 import {
   assertZeroChineseOrThrow,
+  beginConversation,
   contextExcerpt,
+  forceStopOutputs,
   PREVIEW_PANE_ID,
   rememberOpening,
   runPreviewDialog,
+  StaleError,
   translateOutputBlock,
   translateStringsDeep,
   translateToStrictEnglish,
   updateTranslationStatus,
   type TranslatorCtx,
 } from './engine'
-import { BilingualStore, loadBilingualStore, saveBilingualStore } from './store'
+import { BilingualStore, saveBilingualStore } from './store'
 import type {
   $,
   BackendName,
@@ -84,12 +88,12 @@ export const registerTranslator = (
     store: new BilingualStore(),
     liveBlockHashes: new Set(),
     displayMode: options.displayMode,
-    activeBackend: options.backend,
-    daemon: createDaemonState(options, {
-      onFailover: info => {
-        ctx.activeBackend = info.to
-      },
-    }),
+    conversationId: '',
+    generation: 0,
+    outputEpoch: 0,
+    autoTranslate: false,
+    submitChain: Promise.resolve(),
+    daemon: createDaemonState(options),
     inFlightOutputs: new Map(),
     inFlightQuestions: new Set(),
     failoverNotifiedAt: 0,
@@ -102,7 +106,7 @@ export const registerTranslator = (
       description: 'Translate Claude output to Chinese',
     })
     const id = await $.session.id().catch(() => '')
-    if (id) await loadBilingualStore($, ctx.store, id)
+    if (id) await beginConversation($, ctx, id, { restore: true })
     return next(e)
   })
 
@@ -158,6 +162,7 @@ export const registerTranslator = (
       $.ui.invalidate('ui.render')
       return next({ ...e, text: finalText })
     } catch (err) {
+      if (err instanceof StaleError || ctx.store !== store) return { drop: new StaleError().message }
       setInputStatus($, ctx)
       const msg = err instanceof Error ? err.message : String(err)
       if (hasForbidden) {
@@ -255,28 +260,19 @@ export const registerTranslator = (
     const loaded = await next(e)
     if (!loaded.id) return loaded
 
-    const old = ctx.store
-    const store = new BilingualStore()
-    ctx.store = store
-    ctx.inFlightOutputs = new Map()
-    ctx.inFlightQuestions = new Set()
-    ctx.liveBlockHashes = new Set()
-    setInputStatus($, ctx)
-    await Promise.all([daemonCancel($, ctx.daemon), saveBilingualStore($, old)])
-    if (loaded.id === old.sessionId && !e.id && e.messages?.length === 0) {
-      store.sessionId = loaded.id
-    } else {
-      await loadBilingualStore($, store, loaded.id)
-      if (e.messages?.length && loaded.id === old.sessionId) {
-        const rows = await $.session.messages().catch(() => undefined)
-        if (Array.isArray(rows)) {
-          store.pruneToMessages(rows)
-          if (!store.summary) store.opening = []
-          void saveBilingualStore($, store)
-        }
+    const sameSession = loaded.id === ctx.store.sessionId
+    const clearing = !e.id && e.messages?.length === 0
+    await beginConversation($, ctx, loaded.id, { restore: !clearing })
+    if (sameSession && !clearing && e.messages?.length) {
+      const { store } = ctx
+      const rows = await $.session.messages().catch(() => undefined)
+      if (Array.isArray(rows) && ctx.store === store) {
+        store.pruneToMessages(rows)
+        if (!store.summary) store.opening = []
+        void saveBilingualStore($, store)
+        $.ui.invalidate('ui.render')
       }
     }
-    $.ui.invalidate('ui.render')
     return loaded
   })
 
@@ -360,18 +356,18 @@ export const registerTranslator = (
   on('turn.step', async function* ($, e, next) {
     if (e.agentId) return yield* next(e)
 
-    const { store, liveBlockHashes } = ctx
+    const { store, liveBlockHashes, outputEpoch: epoch } = ctx
     const textBuffers = new Map<number, string>()
 
     const finishBlock = (idx: number) => {
       const text = textBuffers.get(idx)
       textBuffers.delete(idx)
-      if (!text?.trim() || ctx.store !== store) return
+      if (!text?.trim() || ctx.store !== store || epoch !== ctx.outputEpoch) return
       const hash = hashText(text)
       liveBlockHashes.add(hash)
       if (liveBlockHashes.size > 400) liveBlockHashes.delete(liveBlockHashes.values().next().value!)
       if (ctx.knownFullscreen !== false) {
-        void translateOutputBlock($, ctx, text, { classicSync: false })
+        void translateOutputBlock($, ctx, text, { classicSync: false, epoch })
       }
     }
 
@@ -405,13 +401,27 @@ export const registerTranslator = (
   on('session.stop', async ($, e, next) => {
     ctx.inputStatus = undefined
     $.ui.status(undefined)
-    void daemonCancel($, ctx.daemon)
+    if (ctx.autoTranslate) void daemonCancel($, ctx.daemon, 'output')
     return next(e)
   })
 
   on('session.end', async ($, e, next) => {
-    await saveBilingualStore($, ctx.store)
-    await daemonShutdown($, ctx.daemon, typeof next.budget === 'number' ? next.budget : 1_000).catch(() => undefined)
+    const permanent = !['clear', 'resume'].includes(String(e.reason))
+    const budget = typeof next.budget === 'number' ? next.budget : 1_000
+    const { store, conversationId, generation } = ctx
+    forceStopOutputs(ctx)
+    ctx.generation++
+    ctx.conversationId = ''
+    ctx.inputStatus = undefined
+    updateTranslationStatus($, ctx)
+    const timer = new AbortController()
+    try {
+      await Promise.race([saveBilingualStore($, store), $.clock.sleep(budget * 0.4, { signal: timer.signal })])
+    } finally {
+      timer.abort()
+    }
+    if (permanent) await daemonShutdown($, ctx.daemon, budget * 0.5).catch(() => undefined)
+    else if (conversationId) void daemonCloseConversation($, ctx.daemon, conversationId, generation)
     return next(e)
   })
 

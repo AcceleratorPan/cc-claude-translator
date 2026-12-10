@@ -57,29 +57,40 @@ export type DaemonState = {
   stream?: ReturnType<$['process']['spawn']>
   stopped: boolean
   lastStderr: string
-  onFailover?: (info: FailoverInfo) => void
 }
 
-export function createDaemonState(
-  options: TranslatorOptions,
-  callbacks?: {
-    onFailover?: (info: FailoverInfo) => void
-  },
-): DaemonState {
-  return {
-    options,
-    stopped: false,
-    lastStderr: '',
-    onFailover: callbacks?.onFailover,
-  }
+export function createDaemonState(options: TranslatorOptions): DaemonState {
+  return { options, stopped: false, lastStderr: '' }
 }
 
-async function allocateSocketPath($: $): Promise<string> {
-  const runtime = await $.env.get('XDG_RUNTIME_DIR').catch(() => undefined)
-  const suffix = `/cctr-${crypto.randomUUID().slice(0, 12)}/ctl.sock`
-  // macOS sun_path is 104 bytes including trailing NUL.
-  const candidate = `${runtime}${suffix}`
-  return runtime && new TextEncoder().encode(candidate).length <= 103 ? candidate : `/tmp${suffix}`
+export type ConversationRequest = {
+  conversationId: string
+  generation: number
+  context?: ContextEntry[]
+  summaryId?: string
+}
+
+function randomName(length: number) {
+  return crypto.randomUUID().replace(/-/g, '').slice(0, length)
+}
+
+async function allocateSocketPath($: $) {
+  const [config, home, tmp] = await Promise.all(
+    ['CLAUDE_CONFIG_DIR', 'HOME', 'TMPDIR'].map(name => $.env.get(name).catch(() => undefined)),
+  )
+  const tempDir = tmp || '/tmp'
+  const candidate = `${config || `${home}/.claude`}/.rt/${randomName(8)}/s`
+  const fallback = `${tempDir}/${randomName(12)}/s`
+  const socketPath = (config || home) && new TextEncoder().encode(candidate).length <= 103
+    ? candidate
+    : new TextEncoder().encode(fallback).length <= 103 ? fallback : `/tmp/${randomName(12)}/s`
+  return { socketPath, tempDir }
+}
+
+export function daemonReset(daemon: DaemonState) {
+  daemon.socket = undefined
+  daemon.readyPromise = undefined
+  daemon.stream = undefined
 }
 
 async function daemonEnsureStarted($: $, daemon: DaemonState) {
@@ -87,9 +98,10 @@ async function daemonEnsureStarted($: $, daemon: DaemonState) {
   if (daemon.readyPromise) return daemon.readyPromise
 
   daemon.readyPromise = (async () => {
-    const [socketPath, envApiKey] = await Promise.all([
+    const [{ socketPath, tempDir }, envApiKey, hookEnv] = await Promise.all([
       allocateSocketPath($),
       daemon.options.geminiApiKey || $.env.get('GEMINI_API_KEY').catch(() => undefined),
+      $.process.hookEnv().catch(() => undefined),
     ])
     if (daemon.stopped) throw new DaemonRequestError('Translator daemon is stopped', 503, 'DAEMON_STOPPED')
     const token = crypto.randomUUID()
@@ -103,6 +115,7 @@ async function daemonEnsureStarted($: $, daemon: DaemonState) {
         agyModel: daemon.options.agyModel,
         agyEffort: daemon.options.agyEffort,
         agyPath: daemon.options.agyPath,
+        agyCwd: hookEnv?.CLAUDE_PLUGIN_DATA ? `${hookEnv.CLAUDE_PLUGIN_DATA}/w/${randomName(8)}` : `${tempDir}/${randomName(12)}`,
         geminiApiKey: daemon.options.geminiApiKey || envApiKey || '',
         geminiModel: daemon.options.geminiModel,
         geminiBaseUrl: daemon.options.geminiBaseUrl,
@@ -127,7 +140,7 @@ async function daemonEnsureStarted($: $, daemon: DaemonState) {
     })
     let settled = false
     const settleOk = () => {
-      if (settled) return
+      if (settled || daemon.stream !== proc) return
       settled = true
       daemon.socket = socket
       resolveReady(socket)
@@ -162,24 +175,13 @@ async function daemonEnsureStarted($: $, daemon: DaemonState) {
               settleOk()
             } else if (ev.type === 'error') {
               settleErr(new DaemonRequestError(String(ev.message ?? 'translator daemon failed to start'), 500, 'DAEMON_START_FAILED'))
-            } else if (ev.type === 'failover') {
-              daemon.onFailover?.({
-                from: 'agy',
-                to: 'gemini-api',
-                reason: String(ev.reason ?? 'AGY quota exhausted'),
-                at: Number(ev.at ?? Date.now()),
-              })
             }
           }
         }
       } catch (err) {
         settleErr(err instanceof Error ? err : new Error(String(err)))
       } finally {
-        if (daemon.stream === proc) {
-          daemon.stream = undefined
-          daemon.socket = undefined
-          daemon.readyPromise = undefined
-        }
+        if (daemon.stream === proc) daemonReset(daemon)
         settleErr(
           new DaemonRequestError(
             `translator daemon exited unexpectedly${daemon.lastStderr ? `: ${daemon.lastStderr.trim()}` : ''}`,
@@ -190,7 +192,19 @@ async function daemonEnsureStarted($: $, daemon: DaemonState) {
       }
     })()
 
-    return readyGate
+    const timer = new AbortController()
+    const timeout = $.clock.sleep(15_000, { signal: timer.signal }).then(() => {
+      throw new DaemonRequestError('Translator daemon did not become ready within 15 seconds', 503, 'DAEMON_READY_TIMEOUT')
+    })
+    try {
+      return await Promise.race([readyGate, timeout])
+    } catch (err) {
+      if (daemon.stream === proc) daemonReset(daemon)
+      void proc.return(undefined as never).catch(() => undefined)
+      throw err
+    } finally {
+      timer.abort()
+    }
   })()
 
   const starting = daemon.readyPromise
@@ -237,11 +251,10 @@ async function daemonRequestJson<T>(
 export function daemonTranslateInput(
   $: $,
   daemon: DaemonState,
-  params: {
+  params: ConversationRequest & {
     text: string
     kind: InputKind
     englishPolicy: EnglishPolicy
-    context?: ContextEntry[]
   },
 ): Promise<TranslateInputResponse> {
   return daemonRequestJson<TranslateInputResponse>($, daemon, 'POST', '/translate-input', params, 95_000)
@@ -250,7 +263,7 @@ export function daemonTranslateInput(
 export function daemonTranslateOutput(
   $: $,
   daemon: DaemonState,
-  params: {
+  params: ConversationRequest & {
     englishText: string
     isSummary?: boolean
   },
@@ -262,7 +275,7 @@ export function daemonTranslateOutput(
 export async function daemonTranslateOutputStream(
   $: $,
   daemon: DaemonState,
-  params: {
+  params: ConversationRequest & {
     englishText: string
     isSummary?: boolean
   },
@@ -325,33 +338,37 @@ export async function daemonTranslateOutputStream(
 export function daemonTranslateQuestions(
   $: $,
   daemon: DaemonState,
-  params: { questions: unknown[] },
+  params: ConversationRequest & { questions: unknown[] },
 ): Promise<TranslateQuestionsResponse> {
   return daemonRequestJson<TranslateQuestionsResponse>($, daemon, 'POST', '/translate-questions', params, 45_000)
 }
 
-export async function daemonPushConfig(
+async function daemonControl(
   $: $,
-  daemon: DaemonState,
-  patch: Pick<TranslatorOptions, 'backend'>,
-): Promise<DaemonStatus | undefined> {
-  daemon.options = { ...daemon.options, ...patch }
-  if (!daemon.readyPromise) return undefined
-  const res = await daemonRequestJson<{ ok: true; status: DaemonStatus }>($, daemon, 'POST', '/config', patch, 15_000)
-  return res.status
+  socket: DaemonState['socket'],
+  route: string,
+  body: unknown,
+  timeoutMs: number,
+) {
+  if (!socket) return
+  await $.http.fetch(`http://translator${route}`, {
+    method: 'POST',
+    headers: { authorization: socket.authorization, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    socketPath: socket.path,
+    timeoutMs,
+  }).catch(() => undefined)
 }
 
-export async function daemonCancel($: $, daemon: DaemonState) {
-  const socket = daemon.socket
-  if (!socket) return
-  await $.http
-    .fetch('http://translator/cancel', {
-      method: 'POST',
-      headers: { authorization: socket.authorization },
-      socketPath: socket.path,
-      timeoutMs: 2_000,
-    })
-    .catch(() => undefined)
+export function daemonCancel($: $, daemon: DaemonState, scope: 'output' | 'all' = 'output') {
+  return daemonControl($, daemon.socket, '/cancel', { scope }, 2_000)
+}
+
+export async function daemonCloseConversation(
+  $: $, daemon: DaemonState, conversationId: string, generation: number,
+) {
+  const socket = daemon.socket ?? await daemon.readyPromise?.catch(() => undefined)
+  await daemonControl($, socket, '/conversation/close', { conversationId, generation }, 1_000)
 }
 
 export async function daemonStatus($: $, daemon: DaemonState): Promise<DaemonStatus> {
@@ -361,22 +378,11 @@ export async function daemonStatus($: $, daemon: DaemonState): Promise<DaemonSta
 
 export async function daemonShutdown($: $, daemon: DaemonState, timeoutMs = 1_200) {
   daemon.stopped = true
-  const sock = daemon.socket
-  const stream = daemon.stream
-  daemon.socket = undefined
-  daemon.readyPromise = undefined
-  daemon.stream = undefined
-  if (sock) {
-    await $.http
-      .fetch('http://translator/shutdown', {
-        method: 'POST',
-        headers: { authorization: sock.authorization },
-        socketPath: sock.path,
-        timeoutMs: Math.max(300, Math.min(timeoutMs, 1_000)),
-      })
-      .catch(() => undefined)
-  }
-  if (stream) {
-    await (stream as unknown as AsyncGenerator<unknown, unknown, unknown>).return(undefined).catch(() => undefined)
+  const { socket, stream } = daemon
+  daemonReset(daemon)
+  try {
+    await daemonControl($, socket, '/shutdown', {}, timeoutMs)
+  } finally {
+    if (stream) void stream.return(undefined as never).catch(() => undefined)
   }
 }

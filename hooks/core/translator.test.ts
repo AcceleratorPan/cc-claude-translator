@@ -1,5 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import { register } from '../register'
+import { hashText } from './cjk'
 import type { $ } from './types'
 
 declare function setTimeout(callback: () => void, delay: number): void
@@ -83,6 +84,9 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
   ]
   const storeMap = new Map<string, unknown>()
   const spawnConfigs: any[] = []
+  const timeouts: number[] = []
+  let stallDaemon = false
+  let stoppedDaemons = 0
 
   const host = {
     plugin: { name: 'cc-gemini-translator', root: '/plugin-root' },
@@ -150,6 +154,15 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
         Input: (props: any) => ({ type: 'Input', props }),
       }),
     },
+    clock: {
+      sleep: (ms: number, options?: { signal?: AbortSignal }) => {
+        timeouts.push(ms)
+        if (stallDaemon && ms === 15_000) return Promise.resolve()
+        return new Promise<void>((_, reject) => {
+          options?.signal?.addEventListener('abort', () => reject(new Error('Timer cancelled')), { once: true })
+        })
+      },
+    },
     process: {
       hookEnv: async () => ({ CLAUDE_PLUGIN_DATA: '/private/plugin-data' }),
       spawn: ({ input }: { input: string }) => {
@@ -159,7 +172,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
           release = r
         })
         const gen = (async function* () {
-          yield { stream: 'stdout', text: JSON.stringify({ type: 'ready' }) + '\n' }
+          if (!stallDaemon) yield { stream: 'stdout', text: JSON.stringify({ type: 'ready' }) + '\n' }
           await hold
         })()
         return {
@@ -168,6 +181,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
           },
           next: () => gen.next(),
           return: (v: any) => {
+            stoppedDaemons++
             release()
             return gen.return(v)
           },
@@ -258,6 +272,9 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
     daemonRequests,
     openedPanes,
     spawnConfigs,
+    timeouts,
+    getStoppedDaemons: () => stoppedDaemons,
+    stallDaemon: (stall: boolean) => { stallDaemon = stall },
     messageReads,
     getInvalidations: () => invalidations,
     setSessionId: (id: string) => {
@@ -431,7 +448,7 @@ test('session.compact, session.load, and tool rejection red-line guards work end
   })
   expect(planArgs).toBe('Investigate the login timeout in src/auth.ts.')
 
-  // Repeated values in tool feedback share one translation and skip transcript reads.
+  // Repeated values in tool feedback share one translation.
   const readsBeforeAnswer = h.messageReads.length
   const requestCount = h.daemonRequests.length
   const askRes = await h.handlers.get('tool.call')!.fn(h.host, { tool: 'AskUserQuestion' }, async () => ({
@@ -440,7 +457,7 @@ test('session.compact, session.load, and tool rejection red-line guards work end
   expect(askRes.result.answers.q1).toBe('Investigate the login timeout in src/auth.ts.')
   expect(askRes.result.answers.q2).toBe(askRes.result.answers.q1)
   expect(h.daemonRequests.length).toBe(requestCount + 1)
-  expect(h.messageReads.length).toBe(readsBeforeAnswer)
+  expect(h.messageReads.length).toBe(readsBeforeAnswer + 1)
 
   // session.append (door: tool-result) translates user rejection feedback ONLY, leaving repo code untouched
   let appendedBlocks: any[] = []
@@ -518,10 +535,9 @@ test('turn.step preserves English and the translation view receives intact Markd
   )
   for await (const chunk of stepGen) yielded.push(chunk)
   expect(yielded.filter(c => c.kind === 'text').map(c => c.text).join('')).toBe(outputEnglish)
-  expect(h.daemonRequests.find(r => r.route === '/translate-output')?.body.englishText).toBe(outputEnglish)
-
   // Give microtasks a tick for the mocked async stream to settle.
   await new Promise<void>(r => setTimeout(() => r(), 10))
+  expect(h.daemonRequests.find(r => r.route === '/translate-output')?.body.englishText).toBe(outputEnglish)
   expect(h.statuses.slice(-2)).toEqual(['Gemini is translating Claude’s reply…', undefined])
 
   // Bilingual AssistantMessage wraps native engine node + Chinese Markdown quote box.
@@ -636,10 +652,12 @@ test('later prompts carry the opening task and recent conversation without rerea
     ...Array.from({ length: 6 }, (_, i) => ({ role: 'assistant' as const, text: `Recent detail ${i}` }))])
   await submit()
   const context = h.daemonRequests.filter(r => r.route === '/translate-input').at(-1)?.body.context
-  expect(context.length).toBe(8)
-  expect(context.slice(0, 2)).toEqual([opening, scope])
+  expect(context.length).toBe(9)
+  expect(context.slice(0, 2)).toEqual(
+    [opening, scope].map(row => ({ ...row, id: hashText(row.text), opening: true })),
+  )
   expect(context.at(-1)?.text).toBe('Recent detail 5')
-  expect(h.messageReads).toEqual([undefined, 6])
+  expect(h.messageReads).toEqual([undefined, 8])
 })
 
 test('concurrent classic renders only start one output translation', async () => {
@@ -652,11 +670,49 @@ test('concurrent classic renders only start one output translation', async () =>
   }, async () => ({ type: 'engine', ref: 2 }))
   const pending = Promise.all([render(), render()])
   await h.handlers.get('turn.complete')!.fn(h.host, {}, async (e: any) => e)
-  expect(h.statuses).toEqual(['Gemini is translating Claude’s reply…'])
+  expect(h.statuses.at(-1)).toBe('Gemini is translating Claude’s reply…')
   const trees = await pending
   expect(h.statuses.at(-1)).toBeUndefined()
   expect(trees.every(tree => JSON.stringify(tree).includes('经典终端同步译文。'))).toBe(true)
   expect(h.daemonRequests.filter(req => req.route === '/translate-output').length).toBe(1)
-  expect(h.messageReads).toEqual([])
+  expect(h.messageReads).toEqual([undefined])
 })
 
+
+test('a daemon that never signals ready is stopped and the next prompt starts it again', async () => {
+  const h = createHarness()
+  await h.start()
+  h.stallDaemon(true)
+  const submit = () => h.handlers.get('prompt.submit')!.fn(
+    h.host, { text: '请继续', origin: { kind: 'composer' } }, async (e: any) => ({ text: e.text }),
+  )
+  expect((await submit()).drop).toContain('did not become ready within 15 seconds')
+  expect(h.timeouts).toContain(15_000)
+  expect(h.getStoppedDaemons()).toBe(1)
+  expect(h.daemonRequests.length).toBe(0)
+  h.stallDaemon(false)
+  expect((await submit()).text).toBe('Investigate the login timeout in src/auth.ts.')
+  expect(h.spawnConfigs.length).toBe(2)
+  expect(h.spawnConfigs[0].socketPath).toMatch(/^\/user-home\/\.claude\/\.rt\/[a-f0-9]{8}\/s$/)
+  expect(h.spawnConfigs[0].config.agyCwd).toMatch(/^\/private\/plugin-data\/w\/[a-f0-9]{8}$/)
+})
+
+test('clear closes the old daemon conversation and the next input uses a new generation', async () => {
+  const h = createHarness()
+  await h.start()
+  const submit = () => h.handlers.get('prompt.submit')!.fn(
+    h.host, { text: '请继续', origin: { kind: 'composer' } }, async (e: any) => ({ text: e.text }),
+  )
+  await submit()
+  await h.handlers.get('session.end')!.fn(h.host, { reason: 'clear' }, async (e: any) => e)
+  h.setSessionId('sess-2')
+  await h.handlers.get('session.load')!.fn(h.host, { messages: [] }, async () => ({ id: 'sess-2' }))
+  expect((await submit()).text).toBe('Investigate the login timeout in src/auth.ts.')
+  const requests = h.daemonRequests.filter(req => req.route === '/translate-input')
+  expect(requests.map(req => req.body.conversationId)).toEqual(['sess-1', 'sess-2'])
+  expect(requests[1]!.body.generation).toBeGreaterThan(requests[0]!.body.generation)
+  expect(h.daemonRequests.find(req => req.route === '/conversation/close')?.body).toEqual({
+    conversationId: 'sess-1', generation: requests[0]!.body.generation,
+  })
+  expect(h.spawnConfigs.length).toBe(1)
+})

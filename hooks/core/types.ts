@@ -21,7 +21,7 @@ export type TranslatorOptions = {
   geminiBaseUrl: string
 }
 
-export type ContextEntry = { role: 'user' | 'assistant' | 'summary'; text: string }
+export type ContextEntry = { id?: string; opening?: true; role: 'user' | 'assistant' | 'summary'; text: string }
 
 export type PromptRecord = {
   hash: string
