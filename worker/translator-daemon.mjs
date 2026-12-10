@@ -23,8 +23,8 @@ async function readInitConfig() {
 async function main() {
   const init = await readInitConfig()
   const socketPath = init.socketPath
-  if (!socketPath || typeof socketPath !== 'string') {
-    emit({ type: 'error', message: 'translator-daemon requires socketPath in stdin init payload' })
+  if (!socketPath || typeof socketPath !== 'string' || typeof init.token !== 'string' || !init.token) {
+    emit({ type: 'error', message: 'translator-daemon requires socketPath and token in stdin init payload' })
     process.exit(2)
   }
 
@@ -54,7 +54,7 @@ async function main() {
     void shutdown(0)
   })
 
-  server = listenUnixSocket(socketPath, async ({ method, url, data, reply, stream }) => {
+  server = listenUnixSocket(socketPath, init.token, async ({ method, url, data, reply, stream, signal }) => {
     if (url === '/status' && method === 'GET') {
       return reply(200, { ok: true, status: coordinator.getStatus() })
     }
@@ -73,18 +73,13 @@ async function main() {
     }
 
     if (url === '/config' && method === 'POST') {
-      const result = await coordinator.updateConfig(data ?? {})
-      return reply(200, result)
-    }
-
-    if (url === '/sync' && method === 'POST') {
-      const result = await coordinator.syncContext(data ?? {})
+      const result = await coordinator.switchBackend(data?.backend)
       return reply(200, result)
     }
 
     if (url === '/translate-input' && method === 'POST') {
       try {
-        const result = await coordinator.translateInput(data ?? {})
+        const result = await coordinator.translateInput(data ?? {}, signal)
         return reply(200, { ok: true, ...result })
       } catch (err) {
         return reply(err?.httpStatus ?? 500, {
@@ -97,7 +92,7 @@ async function main() {
 
     if (url === '/translate-questions' && method === 'POST') {
       try {
-        const result = await coordinator.translateQuestions(data ?? {})
+        const result = await coordinator.translateQuestions(data ?? {}, signal)
         return reply(200, { ok: true, ...result })
       } catch (err) {
         return reply(err?.httpStatus ?? 500, {
@@ -112,8 +107,8 @@ async function main() {
       if (data?.stream) {
         stream.start(200)
         try {
-          const result = await coordinator.translateOutput(data ?? {}, delta => {
-            if (!stream.closed) stream.write({ type: 'delta', text: delta })
+          const result = await coordinator.translateOutput(data ?? {}, signal, delta => {
+            if (!stream.closed) stream.write(delta === null ? { type: 'reset' } : { type: 'delta', text: delta })
           })
           stream.end({ type: 'done', ok: true, ...result })
         } catch (err) {
@@ -127,7 +122,7 @@ async function main() {
         return
       }
       try {
-        const result = await coordinator.translateOutput(data ?? {})
+        const result = await coordinator.translateOutput(data ?? {}, signal)
         return reply(200, { ok: true, ...result })
       } catch (err) {
         return reply(err?.httpStatus ?? 500, {
@@ -144,9 +139,6 @@ async function main() {
   await server.ready
   emit({ type: 'ready', socket: socketPath, status: coordinator.getStatus() })
 
-  if (init.warmup !== false) {
-    void coordinator.warmup()
-  }
 }
 
 main().catch(err => {

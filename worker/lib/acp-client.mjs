@@ -73,8 +73,11 @@ export class AcpClient {
     this.fatalError = null
     this.stderr = ''
 
+    const env = { ...process.env }
+    delete env.GEMINI_API_KEY
     this.child = spawn(agyPath, args, {
       cwd,
+      env,
       stdio: ['pipe', 'pipe', 'pipe'],
     })
 

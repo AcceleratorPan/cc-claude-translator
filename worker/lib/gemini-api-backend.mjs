@@ -4,7 +4,6 @@ import {
   buildOutputTranslatePrompt,
   buildQuestionsTranslatePrompt,
   buildRedlineRejectionPrompt,
-  formatContextEntries,
   INPUT_REFINE_SCHEMA,
   MAX_REDLINE_RETRIES,
   parseInputRefineResponse,
@@ -13,7 +12,6 @@ import {
   TRANSLATOR_SYSTEM_PROMPT,
 } from './prompts.mjs'
 
-const MAX_CONTEXT_CHARS = 240_000
 const DEFAULT_BASE_URL = 'https://generativelanguage.googleapis.com'
 const DEFAULT_MODEL = 'gemini-2.5-flash'
 const REQUEST_TIMEOUT_MS = 60_000
@@ -34,11 +32,6 @@ function extractGeminiText(payload) {
   return parts.map(p => (typeof p?.text === 'string' ? p.text : '')).join('')
 }
 
-function buildContextTurnText(entries) {
-  const body = formatContextEntries(entries)
-  return body ? `[CLAUDE CODE CONVERSATION CONTEXT]\n${body}` : ''
-}
-
 export class GeminiApiBackend {
   constructor(config = {}) {
     this.name = 'gemini-api'
@@ -46,9 +39,6 @@ export class GeminiApiBackend {
     this.model = String(config.geminiModel || DEFAULT_MODEL).trim()
     this.baseUrl = String(config.geminiBaseUrl || DEFAULT_BASE_URL).trim().replace(/\/+$/, '')
     this.fetchImpl = config.fetchImpl ?? globalThis.fetch
-    // Alternating user/model prefix kept byte-identical across linear turns for Gemini Implicit Caching.
-    this.prefixContents = []
-    this.prefixChars = 0
     this.turns = 0
     this.lastLatencyMs = 0
     this.lastError = null
@@ -60,57 +50,11 @@ export class GeminiApiBackend {
     return Boolean(this.apiKey)
   }
 
-  updateConfig(config = {}) {
-    if (config.geminiApiKey !== undefined) {
-      this.apiKey = String(config.geminiApiKey || process.env.GEMINI_API_KEY || '').trim()
-    }
-    if (config.geminiModel !== undefined && config.geminiModel.trim()) {
-      this.model = config.geminiModel.trim()
-    }
-    if (config.geminiBaseUrl !== undefined && config.geminiBaseUrl.trim()) {
-      this.baseUrl = config.geminiBaseUrl.trim().replace(/\/+$/, '')
-    }
-  }
-
   async ensureReady() {
     if (!this.apiKey) {
       throw Object.assign(new Error('Gemini API key is not configured (set geminiApiKey in /config or GEMINI_API_KEY env var)'), {
         classified: { kind: 'auth', halt: true, message: 'Gemini API key is not configured' },
       })
-    }
-  }
-
-  async resetContext(seed) {
-    this.prefixContents = []
-    this.prefixChars = 0
-    const entries = seed?.entries ?? []
-    if (entries.length > 0) this.appendEntries(entries)
-  }
-
-  appendEntries(entries) {
-    if (!Array.isArray(entries) || entries.length === 0) return
-    const text = buildContextTurnText(entries)
-    if (!text) return
-    this.prefixContents.push(
-      { role: 'user', parts: [{ text }] },
-      { role: 'model', parts: [{ text: 'Context noted.' }] },
-    )
-    this.prefixChars += text.length + 14
-    // Trim oldest pairs only if exceeding safety ceiling (keeps recent context intact).
-    while (this.prefixChars > MAX_CONTEXT_CHARS && this.prefixContents.length > 4) {
-      const removedUser = this.prefixContents.shift()
-      const removedModel = this.prefixContents.shift()
-      this.prefixChars -= (removedUser?.parts?.[0]?.text?.length ?? 0) + (removedModel?.parts?.[0]?.text?.length ?? 0)
-    }
-  }
-
-  applySync({ syncDelta, resetSeed }) {
-    if (resetSeed) {
-      this.prefixContents = []
-      this.prefixChars = 0
-      if (resetSeed.entries?.length) this.appendEntries(resetSeed.entries)
-    } else if (syncDelta?.entries?.length) {
-      this.appendEntries(syncDelta.entries)
     }
   }
 
@@ -120,8 +64,9 @@ export class GeminiApiBackend {
     return `${this.baseUrl}/v1beta/models/${encodedModel}:${method}${suffix}`
   }
 
-  async callGenerate({ contents, responseSchema, temperature = 0.1 }) {
+  async callGenerate({ contents, responseSchema, temperature = 0.1, signal }) {
     await this.ensureReady()
+    signal?.throwIfAborted()
     const startedAt = performance.now()
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(new Error('Gemini API request timed out')), REQUEST_TIMEOUT_MS)
@@ -141,6 +86,7 @@ export class GeminiApiBackend {
     try {
       const response = await this.fetchImpl(this.endpoint('generateContent'), {
         method: 'POST',
+        redirect: 'error',
         headers: {
           'content-type': 'application/json',
           'x-goog-api-key': this.apiKey,
@@ -174,8 +120,9 @@ export class GeminiApiBackend {
     }
   }
 
-  async callStreamGenerate({ contents, temperature = 0.2 }, onDelta) {
+  async callStreamGenerate({ contents, temperature = 0.2, signal }, onDelta) {
     await this.ensureReady()
+    signal?.throwIfAborted()
     const startedAt = performance.now()
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(new Error('Gemini API stream timed out')), REQUEST_TIMEOUT_MS)
@@ -190,6 +137,7 @@ export class GeminiApiBackend {
     try {
       const response = await this.fetchImpl(this.endpoint('streamGenerateContent', true), {
         method: 'POST',
+        redirect: 'error',
         headers: {
           'content-type': 'application/json',
           'x-goog-api-key': this.apiKey,
@@ -246,7 +194,7 @@ export class GeminiApiBackend {
       }
 
       this.recordMetrics(lastUsage, performance.now() - startedAt)
-      return { text: fullText.trim(), usage: lastUsage, latencyMs: this.lastLatencyMs }
+      return { text: fullText, usage: lastUsage, latencyMs: this.lastLatencyMs }
     } catch (err) {
       const classified = err?.classified ?? classifyError(err, '', 'gemini-api')
       this.lastError = classified
@@ -288,16 +236,16 @@ export class GeminiApiBackend {
     }
   }
 
-  async translateInput({ text, kind = 'prompt', englishPolicy = 'polish', syncDelta, resetSeed }) {
-    this.applySync({ syncDelta, resetSeed })
-    const taskPrompt = buildInputRefinePrompt({ text, kind, englishPolicy, format: 'json' })
-    let attemptContents = [...this.prefixContents, { role: 'user', parts: [{ text: taskPrompt }] }]
-    let { text: rawText, usage, latencyMs } = await this.callGenerate({
-      contents: attemptContents,
+  async translateInput({ text, kind = 'prompt', englishPolicy = 'polish', context, signal }) {
+    const taskPrompt = buildInputRefinePrompt({ text, kind, englishPolicy, context, format: 'json' })
+    const initial = await this.callGenerate({
+      contents: [{ role: 'user', parts: [{ text: taskPrompt }] }],
       responseSchema: INPUT_REFINE_SCHEMA,
+      signal,
       temperature: 0.1,
     })
-    let parsed = parseInputRefineResponse(rawText, { originalText: text, format: 'json' })
+    let parsed = parseInputRefineResponse(initial.text, { originalText: text, format: 'json' })
+    let { usage, latencyMs } = initial
     let redlineRetries = 0
     const autoReplacedSymbols = [...parsed.autoReplacedSymbols]
 
@@ -312,27 +260,22 @@ export class GeminiApiBackend {
         kind,
         format: 'json',
       })
-      attemptContents = [
-        ...attemptContents,
-        { role: 'model', parts: [{ text: rawText }] },
-        { role: 'user', parts: [{ text: rejectionPrompt }] },
-      ]
       const retry = await this.callGenerate({
-        contents: attemptContents,
+        contents: [{ role: 'user', parts: [{ text: rejectionPrompt }] }],
         responseSchema: INPUT_REFINE_SCHEMA,
+        signal,
         temperature: 0.0,
       })
-      rawText = retry.text
       latencyMs += retry.latencyMs
       if (retry.usage) usage = retry.usage
-      parsed = parseInputRefineResponse(rawText, { originalText: text, format: 'json' })
+      parsed = parseInputRefineResponse(retry.text, { originalText: text, format: 'json' })
       if (parsed.autoReplacedSymbols.length) autoReplacedSymbols.push(...parsed.autoReplacedSymbols)
     }
 
     if (parsed.forbidden.length > 0) {
       throw Object.assign(
         new Error(
-          `红线拦截：经 ${MAX_REDLINE_RETRIES} 次驳回修改后，翻译结果仍包含非法字符 ${parsed.forbiddenSummary}，已阻止发送给 Claude。`,
+          `Translation blocked after ${MAX_REDLINE_RETRIES} retries. The result still contains forbidden characters (${parsed.forbiddenSummary}).`,
         ),
         {
           errorCode: 'RED_LINE_CJK_REMAINING',
@@ -354,25 +297,24 @@ export class GeminiApiBackend {
     }
   }
 
-  async translateOutput({ englishText, isSummary = false, syncDelta, resetSeed }, onDelta) {
-    this.applySync({ syncDelta, resetSeed })
+  async translateOutput({ englishText, isSummary = false, signal }, onDelta) {
     const taskPrompt = buildOutputTranslatePrompt({ englishText, isSummary, format: 'plain' })
-    const contents = [...this.prefixContents, { role: 'user', parts: [{ text: taskPrompt }] }]
+    const contents = [{ role: 'user', parts: [{ text: taskPrompt }] }]
     if (onDelta) {
-      const { text, usage, latencyMs } = await this.callStreamGenerate({ contents, temperature: 0.2 }, onDelta)
+      const { text, usage, latencyMs } = await this.callStreamGenerate({ contents, temperature: 0.2, signal }, onDelta)
       return { zh: text, usage, latencyMs, model: this.model }
     }
-    const { text, usage, latencyMs } = await this.callGenerate({ contents, temperature: 0.2 })
-    return { zh: text.trim(), usage, latencyMs, model: this.model }
+    const { text, usage, latencyMs } = await this.callGenerate({ contents, temperature: 0.2, signal })
+    return { zh: text, usage, latencyMs, model: this.model }
   }
 
-  async translateQuestions({ questions, syncDelta, resetSeed }) {
-    this.applySync({ syncDelta, resetSeed })
+  async translateQuestions({ questions, signal }) {
     const taskPrompt = buildQuestionsTranslatePrompt({ questions, format: 'json' })
-    const contents = [...this.prefixContents, { role: 'user', parts: [{ text: taskPrompt }] }]
+    const contents = [{ role: 'user', parts: [{ text: taskPrompt }] }]
     const { text, usage, latencyMs } = await this.callGenerate({
       contents,
       responseSchema: QUESTIONS_TRANSLATE_SCHEMA,
+      signal,
       temperature: 0.1,
     })
     const items = parseQuestionsTranslateResponse(text, { format: 'json' })

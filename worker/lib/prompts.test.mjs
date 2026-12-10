@@ -145,23 +145,30 @@ test('parseInputRefineResponse handles XML tags, JSON, unchanged verbatim, auto 
   assert.equal(mixedLeaked.forbidden.length, 2)
   assert.match(mixedLeaked.forbiddenSummary, /U\+767B/)
   assert.doesNotMatch(mixedLeaked.forbiddenSummary, /U\+FF0C/)
+  assert.throws(() => parseInputRefineResponse('Translator explanation outside tags'), SyntaxError)
+  assert.equal(parseInputRefineResponse('{"english":"Clean structured response."}').english, 'Clean structured response.')
+
 })
 
 test('StreamingTagExtractor strips split open/close tags without flashing wrapper tags', () => {
   const extractor = new StreamingTagExtractor()
-  const pieces = ['<zh_tr', 'anslation>\n', '第一段，', '第二段`code`', '\n</zh_', 'translation>']
+  const markdown = '    echo example\n\n| 项目 | 说明 |\n| :--- | ---: |\n| 检查 | `auth.ts` |'
+  const pieces = ['<zh_tr', 'anslation>', '\n', markdown, '\n</zh_', 'translation>']
   let out = ''
   for (const p of pieces) out += extractor.push(p)
   const fin = extractor.finish()
   out += fin.tail
-  assert.equal(out.trim(), '第一段，第二段`code`')
-  assert.equal(fin.full, '第一段，第二段`code`')
+  assert.equal(out, `\n${markdown}\n`)
+  assert.equal(fin.full, markdown)
+  assert.equal(parseOutputTranslateResponse(pieces.join('')), markdown)
   assert.equal(out.includes('<zh_translation>'), false)
   assert.equal(out.includes('</zh_translation>'), false)
 })
 
 test('parseOutputTranslateResponse and parseQuestionsTranslateResponse parse structured outputs', () => {
   assert.equal(parseOutputTranslateResponse('<zh_translation>\n中文内容\n</zh_translation>'), '中文内容')
-  const q = parseQuestionsTranslateResponse('<questions_zh>{"items":[{"questionZh":"选哪个？","optionsZh":["选项A","选项B"]}]}</questions_zh>')
-  assert.deepEqual(q, [{ questionZh: '选哪个？', optionsZh: ['选项A', '选项B'] }])
+  const items = [{ questionZh: '  选哪个？\n\n请确认。', optionsZh: ['选项A\n第一段。\n\n  - 细节', '选项B'] }]
+  const reply = JSON.stringify({ items })
+  assert.deepEqual(parseQuestionsTranslateResponse(`<questions_zh>${reply}</questions_zh>`), items)
+  assert.deepEqual(parseQuestionsTranslateResponse(reply, { format: 'json' }), items)
 })

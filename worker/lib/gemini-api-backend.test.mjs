@@ -25,8 +25,8 @@ function startMockGeminiServer(handler) {
   })
 }
 
-test('GeminiApiBackend maintains prefix contents for caching, supports SSE streaming, and resets on rewind/compact', async () => {
-  const mock = await startMockGeminiServer(async (req, res, body) => {
+test('GeminiApiBackend uses request-local input context and streams outputs without transcript history', async () => {
+  const mock = await startMockGeminiServer(async (req, res) => {
     if (req.url.includes('streamGenerateContent')) {
       res.writeHead(200, { 'content-type': 'text/event-stream' })
       res.write(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: '第一部分，' }] } }] })}\n\n`)
@@ -39,11 +39,7 @@ test('GeminiApiBackend maintains prefix contents for caching, supports SSE strea
       res.end()
       return
     }
-    const lastText = body.contents.at(-1).parts[0].text
-    const isRetry = lastText.includes('URGENT CORRECTION')
-    const jsonReply = isRetry
-      ? { action: 'translated', english: 'Fix the timeout in auth.ts.', notes: '已纠偏' }
-      : { action: 'translated', english: 'Check login timeout in auth.ts.', notes: '已精翻' }
+    const jsonReply = { action: 'translated', english: 'Check login timeout in auth.ts.', notes: '已精翻' }
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(
       JSON.stringify({
@@ -63,7 +59,7 @@ test('GeminiApiBackend maintains prefix contents for caching, supports SSE strea
     const r1 = await backend.translateInput({
       text: '检查登录超时',
       kind: 'prompt',
-      resetSeed: { reason: 'session-start', entries: [{ role: 'user', text: 'Previous English prompt' }] },
+      context: [{ role: 'user', text: 'Previous English prompt' }],
     })
     assert.equal(r1.english, 'Check login timeout in auth.ts.')
     assert.equal(mock.requests[0].headers['x-goog-api-key'], 'test-key-123')
@@ -73,24 +69,42 @@ test('GeminiApiBackend maintains prefix contents for caching, supports SSE strea
     const out = await backend.translateOutput(
       {
         englishText: 'Found root cause.',
-        syncDelta: { entries: [{ role: 'assistant', text: 'Found root cause.' }] },
       },
       chunk => deltas.push(chunk),
     )
     assert.equal(out.zh, '第一部分，第二部分。')
     assert.deepEqual(deltas, ['第一部分，', '第二部分。'])
-    // Prefix grew by one context pair (now 4 prefix messages + 1 task message = 5).
-    assert.equal(mock.requests[1].body.contents.length, 5)
-    assert.deepEqual(mock.requests[1].body.contents.slice(0, 2), mock.requests[0].body.contents.slice(0, 2))
+    assert.match(mock.requests[0].body.contents[0].parts[0].text, /Previous English prompt/)
+    assert.equal(mock.requests[1].body.contents.length, 1)
+    assert.doesNotMatch(mock.requests[1].body.contents[0].parts[0].text, /Previous English prompt/)
 
-    // Compact reset shrinks prefix back cleanly.
-    await backend.resetContext({ reason: 'compact', entries: [{ role: 'summary', text: 'Summary of auth work.' }] })
-    await backend.translateInput({ text: '继续', kind: 'prompt' })
-    assert.equal(mock.requests[2].body.contents.length, 3)
-    assert.match(mock.requests[2].body.contents[0].parts[0].text, /Compacted Session Summary/)
+    await backend.translateInput({ text: '继续', context: [{ role: 'summary', text: 'Summary of auth work.' }] })
+    assert.equal(mock.requests[2].body.contents.length, 1)
+    assert.match(mock.requests[2].body.contents[0].parts[0].text, /Summary of auth work/)
+    assert.doesNotMatch(mock.requests[2].body.contents[0].parts[0].text, /Previous English prompt/)
   } finally {
     await mock.close()
   }
+})
+
+test('GeminiApiBackend preserves Markdown in sync and streamed output', async () => {
+  const code = '    echo example\n\n'
+  const table = '| 项目 | 状态 |\n| --- | --- |\n| 登录 | 已修复 |'
+  const payload = text => JSON.stringify({ candidates: [{ content: { parts: [{ text }] } }] })
+  const backend = new GeminiApiBackend({
+    geminiApiKey: 'test-key',
+    fetchImpl: async url => new Response(
+      url.includes('streamGenerateContent')
+        ? `data: ${payload(code)}\n\ndata: ${payload(table)}\n\n`
+        : payload(code + table),
+    ),
+  })
+
+  const request = { englishText: 'Found root cause.' }
+  const deltas = []
+  assert.equal((await backend.translateOutput(request)).zh, code + table)
+  assert.equal((await backend.translateOutput(request, chunk => deltas.push(chunk))).zh, code + table)
+  assert.deepEqual(deltas, [code, table])
 })
 
 test('GeminiApiBackend replaces simple symbols directly, retries up to 2 times for remaining Han, and fails closed after 2 retries', async () => {
@@ -156,8 +170,8 @@ test('GeminiApiBackend replaces simple symbols directly, retries up to 2 times f
     assert.match(retry2Text, /'设' \(U\+8BBE/)
     assert.doesNotMatch(retry2Text, /U\+FF0C/)
     assert.match(retry2Text, /Fix the login bug for 设置, please\./)
-    // Conversation contents grew by model + user on each retry (1 -> 3 -> 5)
-    assert.equal(mock.requests[startIdx + 2].body.contents.length, 5)
+    assert.equal(mock.requests[startIdx + 1].body.contents.length, 1)
+    assert.equal(mock.requests[startIdx + 2].body.contents.length, 1)
 
     // Case 2: fails 3 consecutive attempts -> throws RED_LINE_CJK_REMAINING after exactly 3 calls
     mode = 'always-fail'
@@ -168,8 +182,9 @@ test('GeminiApiBackend replaces simple symbols directly, retries up to 2 times f
       err =>
         err.errorCode === 'RED_LINE_CJK_REMAINING' &&
         err.retriesAttempted === 2 &&
-        /经 2 次驳回修改后/.test(err.message) &&
-        /U\+767B/.test(err.message),
+        /Translation blocked after 2 retries\./.test(err.message) &&
+        /U\+767B/.test(err.message) &&
+        /^[\x20-\x7E]+$/.test(err.message),
     )
     assert.equal(mock.requests.length - beforeLen, 3)
   } finally {

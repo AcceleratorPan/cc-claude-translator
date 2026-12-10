@@ -1,10 +1,10 @@
 // Strict zero-Chinese & zero-fullwidth red-line guard (must stay identical to worker/lib/cjk-guard.mjs).
 
 export const FORBIDDEN_CHINESE_RE =
-  /[\p{Script=Han}\u2E80-\u2FDF\u2FF0-\u303F\u3100-\u312F\u3190-\u31EF\u3200-\u33FF\uFE10-\uFE1F\uFE30-\uFE6F\uFF00-\uFFEF\u{1F200}-\u{1F2FF}]/u
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u2E80-\u2FDF\u2FF0-\u303F\u3100-\u312F\u3190-\u31EF\u3200-\u33FF\uFE10-\uFE1F\uFE30-\uFE6F\uFF00-\uFFEF\u{1F200}-\u{1F2FF}]/u
 
 export const FORBIDDEN_CHINESE_GLOBAL_RE =
-  /[\p{Script=Han}\u2E80-\u2FDF\u2FF0-\u303F\u3100-\u312F\u3190-\u31EF\u3200-\u33FF\uFE10-\uFE1F\uFE30-\uFE6F\uFF00-\uFFEF\u{1F200}-\u{1F2FF}]/gu
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u2E80-\u2FDF\u2FF0-\u303F\u3100-\u312F\u3190-\u31EF\u3200-\u33FF\uFE10-\uFE1F\uFE30-\uFE6F\uFF00-\uFFEF\u{1F200}-\u{1F2FF}]/gu
 
 export type ForbiddenMatch = {
   char: string
@@ -35,7 +35,7 @@ export function findForbiddenChinese(text: string, limit = 8): ForbiddenMatch[] 
 }
 
 export function formatForbiddenSummary(matches: readonly ForbiddenMatch[]): string {
-  return matches.map(m => `'${m.char}' (${m.codePoint})`).join(', ')
+  return matches.map(m => m.codePoint).join(', ')
 }
 
 export function normalizeEnglishAsciiTypography(text: string): string {

@@ -66,9 +66,7 @@ test('AgyBackend runs in isolated empty sandbox, sets gemini-4-hydrogen-medium, 
     assert.equal(out.zh, '已定位到登录超时问题，正在修复 `auth.ts`。')
     assert.equal(streamed.join('').includes('<zh_translation>'), false)
 
-    // Verify resetContext opens a fresh ACP session without respawning process.
-    await backend.resetContext({ reason: 'rewind', entries: [{ role: 'user', text: 'Earlier prompt' }] })
-    await backend.translateInput({ text: '继续', kind: 'prompt', englishPolicy: 'polish' })
+    await backend.translateInput({ text: '继续', context: [{ role: 'user', text: 'Earlier prompt' }] })
 
     const logs = readLogs(logFile)
     const spawnLog = logs.find(l => l.type === 'spawn')
@@ -91,9 +89,13 @@ test('AgyBackend runs in isolated empty sandbox, sets gemini-4-hydrogen-medium, 
     const setThought = logs.find(l => l.type === 'rpc' && l.method === 'session/set_config_option' && l.params.configId === 'thought_level')
     assert.equal(setThought, undefined)
 
-    // Two session/new calls inside ONE agy process (initial + rewind reset).
+    // Each task gets fresh context in the same ACP process.
     assert.equal(logs.filter(l => l.type === 'spawn').length, 1)
-    assert.equal(logs.filter(l => l.type === 'rpc' && l.method === 'session/new').length, 2)
+    assert.equal(logs.filter(l => l.type === 'rpc' && l.method === 'session/new').length, 3)
+    const prompts = logs.filter(l => l.method === 'session/prompt').map(l => l.params)
+    assert.equal(new Set(prompts.map(p => p.sessionId)).size, 3)
+    assert.doesNotMatch(prompts[1].prompt[0].text, /帮我修复登录超时/)
+    assert.match(prompts[2].prompt[0].text, /Earlier prompt/)
   } finally {
     await backend.close()
     if (prevScenario === undefined) delete process.env.FAKE_AGY_SCENARIO
@@ -167,8 +169,9 @@ test('AgyBackend directly replaces simple fullwidth symbols without retrying Gem
       err =>
         err.errorCode === 'RED_LINE_CJK_REMAINING' &&
         err.retriesAttempted === 2 &&
-        /经 2 次驳回修改后/.test(err.message) &&
-        /U\+8BBE/.test(err.message),
+        /Translation blocked after 2 retries\./.test(err.message) &&
+        /U\+8BBE/.test(err.message) &&
+        /^[\x20-\x7E]+$/.test(err.message),
     )
     const prompts = readLogs(run2.logFile).filter(l => l.type === 'rpc' && l.method === 'session/prompt')
     // Strictly 1 initial + 2 retries = 3 total attempts, never more.

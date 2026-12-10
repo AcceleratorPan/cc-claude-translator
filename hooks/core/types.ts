@@ -21,17 +21,7 @@ export type TranslatorOptions = {
   geminiBaseUrl: string
 }
 
-export type ContextEntry = {
-  role: 'summary' | 'user' | 'assistant'
-  text: string
-  rawZh?: string
-  tools?: string
-}
-
-export type ContextSyncPayload = {
-  syncDelta?: { entries: ContextEntry[] }
-  resetSeed?: { reason: string; entries: ContextEntry[] }
-}
+export type ContextEntry = { role: 'user' | 'assistant' | 'summary'; text: string }
 
 export type PromptRecord = {
   hash: string
@@ -104,7 +94,6 @@ export type DaemonStatus = {
   configuredBackend: BackendName
   failover: FailoverInfo | null
   geminiApiConfigured: boolean
-  canonicalEntries: number
   agy: BackendStatus
   geminiApi: BackendStatus
 }

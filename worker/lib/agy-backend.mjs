@@ -4,12 +4,10 @@ import path from 'node:path'
 import { AcpClient, assertCompliantAgyModel, buildTranslatorAgyArgs } from './acp-client.mjs'
 import { classifyError } from './errors.mjs'
 import {
-  buildDeltaEnvelope,
   buildInputRefinePrompt,
   buildOutputTranslatePrompt,
   buildQuestionsTranslatePrompt,
   buildRedlineRejectionPrompt,
-  buildSeedEnvelope,
   MAX_REDLINE_RETRIES,
   parseInputRefineResponse,
   parseOutputTranslateResponse,
@@ -61,9 +59,8 @@ export class AgyBackend {
     this.sandboxDir = null
     this.client = null
     this.sessionId = null
-    this.initialized = false
-    this.sessionSeeded = false
-    this.pendingSeed = null
+    this.canCloseSession = false
+    this.hasPrompted = false
     this.activeChunkHandler = null
     this.turns = 0
     this.lastError = null
@@ -71,22 +68,6 @@ export class AgyBackend {
     this.lastLatencyMs = 0
     this.inFlight = false
     this.closed = false
-  }
-
-  updateConfig(config = {}) {
-    const nextModel = config.agyModel !== undefined ? assertCompliantAgyModel(config.agyModel) : this.requestedModel
-    const modelChanged = config.agyModel !== undefined && nextModel !== this.requestedModel
-    const effortChanged = config.agyEffort !== undefined && config.agyEffort !== this.requestedEffort
-    const pathChanged = config.agyPath !== undefined && config.agyPath !== this.agyPath
-    if (config.agyPath !== undefined) this.agyPath = config.agyPath || 'agy'
-    if (config.agyModel !== undefined) this.requestedModel = nextModel
-    if (config.agyEffort !== undefined) this.requestedEffort = config.agyEffort || 'inherit'
-    if (pathChanged && this.client) {
-      void this.closeClientOnly()
-    } else if ((modelChanged || effortChanged) && this.client && this.sessionId) {
-      this.sessionId = null
-      this.sessionSeeded = false
-    }
   }
 
   ensureSandboxDir() {
@@ -131,7 +112,7 @@ export class AgyBackend {
     })
 
     try {
-      await this.client.request(
+      const initialized = await this.client.request(
         'initialize',
         {
           protocolVersion: 1,
@@ -143,7 +124,7 @@ export class AgyBackend {
         },
         30_000,
       )
-      this.initialized = true
+      this.canCloseSession = Boolean(initialized?.agentCapabilities?.sessionCapabilities?.close)
       return this.client
     } catch (err) {
       const classified = classifyError(err, this.client?.stderr, 'agy')
@@ -238,9 +219,9 @@ export class AgyBackend {
     try {
       const openRes = await client.request('session/new', { cwd, mcpServers: [] }, 45_000)
       if (!openRes?.sessionId) throw new Error('agy acp session/new returned no sessionId')
+      await this.applySessionConfig(client, openRes.sessionId, openRes)
       this.sessionId = openRes.sessionId
-      this.sessionSeeded = false
-      await this.applySessionConfig(client, this.sessionId, openRes)
+      this.hasPrompted = false
       return { client, sessionId: this.sessionId }
     } catch (err) {
       const classified = err?.classified ?? classifyError(err, client.stderr, 'agy')
@@ -251,42 +232,26 @@ export class AgyBackend {
     }
   }
 
-  async ensureReady() {
-    await this.ensureSession()
-  }
-
-  async resetContext(seed) {
-    this.pendingSeed = seed ?? { reason: 'reset', entries: [] }
-    this.sessionSeeded = false
-    if (this.client && !this.client.fatalError && !this.client.closed) {
-      // Opening a fresh ACP session inside the warm process is fast and clears prior history completely.
+  async startTask(taskPrompt, signal, onRawChunk) {
+    if (this.hasPrompted && this.sessionId) {
+      const sessionId = this.sessionId
       this.sessionId = null
-      await this.ensureSession()
-    } else {
-      this.sessionId = null
+      if (this.canCloseSession && this.client && !this.client.fatalError) {
+        await this.client.request('session/close', { sessionId }, 2_000).catch(() => undefined)
+      }
     }
+    return this.runTurn([{ type: 'text', text: `${TRANSLATOR_SYSTEM_PROMPT}
+
+${taskPrompt}` }], signal, onRawChunk)
   }
 
-  buildPromptBlocks({ taskPrompt, syncDelta, resetSeed }) {
-    const parts = []
-    if (!this.sessionSeeded) {
-      parts.push(TRANSLATOR_SYSTEM_PROMPT)
-      const seed = resetSeed ?? this.pendingSeed
-      if (seed) parts.push(buildSeedEnvelope(seed))
-      this.pendingSeed = null
-    } else if (syncDelta) {
-      const deltaBlock = buildDeltaEnvelope(syncDelta)
-      if (deltaBlock) parts.push(deltaBlock)
-    }
-    parts.push(taskPrompt)
-    return [{ type: 'text', text: parts.join('\n\n') }]
-  }
-
-  async runTurn(promptBlocks, onRawChunk) {
+  async runTurn(promptBlocks, signal, onRawChunk) {
     const { client, sessionId } = await this.ensureSession()
+    signal?.throwIfAborted()
     const startedAt = performance.now()
     let rawText = ''
     this.inFlight = true
+    this.hasPrompted = true
     this.activeChunkHandler = chunk => {
       rawText += chunk
       onRawChunk?.(chunk)
@@ -294,7 +259,6 @@ export class AgyBackend {
     try {
       const promptRes = await client.request('session/prompt', { sessionId, prompt: promptBlocks }, MAX_PROMPT_TIMEOUT_MS)
       client.cancelPendingServerRequests()
-      this.sessionSeeded = true
       this.turns++
       this.lastLatencyMs = Math.round(performance.now() - startedAt)
       this.lastError = null
@@ -316,10 +280,7 @@ export class AgyBackend {
     } catch (err) {
       const classified = err?.classified ?? classifyError(err, client?.stderr, 'agy')
       this.lastError = classified
-      if (client?.fatalError) {
-        this.sessionId = null
-        this.sessionSeeded = false
-      }
+      if (client?.fatalError) this.sessionId = null
       throw Object.assign(new Error(classified.message), { classified, cause: err })
     } finally {
       this.inFlight = false
@@ -327,11 +288,9 @@ export class AgyBackend {
     }
   }
 
-  async translateInput({ text, kind = 'prompt', englishPolicy = 'polish', syncDelta, resetSeed }) {
-    if (resetSeed) await this.resetContext(resetSeed)
-    const taskPrompt = buildInputRefinePrompt({ text, kind, englishPolicy, format: 'tags' })
-    const blocks = this.buildPromptBlocks({ taskPrompt, syncDelta, resetSeed })
-    let { rawText, usage, latencyMs } = await this.runTurn(blocks)
+  async translateInput({ text, kind = 'prompt', englishPolicy = 'polish', context, signal }) {
+    const taskPrompt = buildInputRefinePrompt({ text, kind, englishPolicy, context, format: 'tags' })
+    let { rawText, usage, latencyMs } = await this.startTask(taskPrompt, signal)
     let parsed = parseInputRefineResponse(rawText, { originalText: text, format: 'tags' })
     let redlineRetries = 0
     const autoReplacedSymbols = [...parsed.autoReplacedSymbols]
@@ -347,7 +306,7 @@ export class AgyBackend {
         kind,
         format: 'tags',
       })
-      const retry = await this.runTurn([{ type: 'text', text: rejectionPrompt }])
+      const retry = await this.runTurn([{ type: 'text', text: rejectionPrompt }], signal)
       latencyMs += retry.latencyMs
       if (retry.usage) usage = retry.usage
       parsed = parseInputRefineResponse(retry.rawText, { originalText: text, format: 'tags' })
@@ -357,7 +316,7 @@ export class AgyBackend {
     if (parsed.forbidden.length > 0) {
       throw Object.assign(
         new Error(
-          `红线拦截：经 ${MAX_REDLINE_RETRIES} 次驳回修改后，翻译结果仍包含非法字符 ${parsed.forbiddenSummary}，已阻止发送给 Claude。`,
+          `Translation blocked after ${MAX_REDLINE_RETRIES} retries. The result still contains forbidden characters (${parsed.forbiddenSummary}).`,
         ),
         {
           errorCode: 'RED_LINE_CJK_REMAINING',
@@ -379,12 +338,10 @@ export class AgyBackend {
     }
   }
 
-  async translateOutput({ englishText, isSummary = false, syncDelta, resetSeed }, onDelta) {
-    if (resetSeed) await this.resetContext(resetSeed)
+  async translateOutput({ englishText, isSummary = false, signal }, onDelta) {
     const taskPrompt = buildOutputTranslatePrompt({ englishText, isSummary, format: 'tags' })
-    const blocks = this.buildPromptBlocks({ taskPrompt, syncDelta, resetSeed })
     const extractor = onDelta ? new StreamingTagExtractor() : null
-    const { rawText, usage, latencyMs } = await this.runTurn(blocks, chunk => {
+    const { rawText, usage, latencyMs } = await this.startTask(taskPrompt, signal, chunk => {
       if (!extractor) return
       const piece = extractor.push(chunk)
       if (piece) onDelta(piece)
@@ -405,11 +362,9 @@ export class AgyBackend {
     }
   }
 
-  async translateQuestions({ questions, syncDelta, resetSeed }) {
-    if (resetSeed) await this.resetContext(resetSeed)
+  async translateQuestions({ questions, signal }) {
     const taskPrompt = buildQuestionsTranslatePrompt({ questions, format: 'tags' })
-    const blocks = this.buildPromptBlocks({ taskPrompt, syncDelta, resetSeed })
-    const { rawText, usage, latencyMs } = await this.runTurn(blocks)
+    const { rawText, usage, latencyMs } = await this.startTask(taskPrompt, signal)
     const items = parseQuestionsTranslateResponse(rawText, { format: 'tags' })
     return {
       items,
@@ -448,8 +403,8 @@ export class AgyBackend {
     const client = this.client
     this.client = null
     this.sessionId = null
-    this.initialized = false
-    this.sessionSeeded = false
+    this.canCloseSession = false
+    this.hasPrompted = false
     if (client) {
       try {
         await client.close(2500)

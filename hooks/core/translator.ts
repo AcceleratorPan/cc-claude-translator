@@ -4,22 +4,20 @@ import {
   extractUserRejectionFeedback,
   hashText,
   isLocalNonPromptCommand,
-  normalizeEnglishAsciiTypography,
   parseRawPrefix,
 } from './cjk'
 import {
   createDaemonState,
   daemonCancel,
-  daemonEnsureStarted,
   daemonShutdown,
   daemonStatus,
-  daemonSync,
 } from './daemon-client'
 import {
   assertZeroChineseOrThrow,
+  contextExcerpt,
   PREVIEW_PANE_ID,
-  readMainMessages,
   refreshStatus,
+  rememberOpening,
   runPreviewDialog,
   setDisplayMode,
   switchBackend,
@@ -27,11 +25,12 @@ import {
   translateStringsDeep,
   translateToStrictEnglish,
   TRANSLATOR_PANE_ID,
+  updateTranslationStatus,
   type TranslatorCtx,
 } from './engine'
 import { BilingualStore, loadBilingualStore, saveBilingualStore } from './store'
-import { ContextSynchronizer, type TranscriptRow } from './sync'
 import type {
+  $,
   BackendName,
   ConfirmMode,
   DaemonStatus,
@@ -47,6 +46,11 @@ import {
   renderTranslatorPane,
   renderUserMessage,
 } from './ui'
+
+function setInputStatus($: $, ctx: TranslatorCtx, text?: string) {
+  ctx.inputStatus = text
+  updateTranslationStatus($, ctx)
+}
 
 function parseOptions(raw: Record<string, unknown> = {}): TranslatorOptions {
   const backend: BackendName = raw.backend === 'gemini-api' ? 'gemini-api' : 'agy'
@@ -83,16 +87,16 @@ function formatStatusText(
   status: DaemonStatus,
 ): string {
   const lines = [
-    `cc-gemini-translator 状态：`,
-    `  显示模式: ${displayMode} · 发送确认: ${confirmMode} · 英文策略: ${englishPolicy}`,
-    `  当前后端: ${status.activeBackend} (配置默认: ${status.configuredBackend})${status.failover ? ' · 已从 AGY 自动故障转移' : ''}`,
-    `  已同步上下文条数: ${status.canonicalEntries} · Gemini API Key: ${status.geminiApiConfigured ? '已配置' : '未配置'}`,
+    'cc-gemini-translator status',
+    `  Display mode: ${displayMode} · Prompt confirmation: ${confirmMode} · English policy: ${englishPolicy}`,
+    `  Active backend: ${status.activeBackend} (configured default: ${status.configuredBackend})${status.failover ? ' · Automatically switched from AGY' : ''}`,
+    `  Gemini API key: ${status.geminiApiConfigured ? 'Configured' : 'Not configured'}`,
     `  AGY: model=${status.agy.model} effort=${status.agy.effort ?? 'inherit'} ready=${status.agy.ready} turns=${status.agy.turns} cache=${status.agy.cacheHitPercent}% last=${status.agy.lastLatencyMs}ms`,
     `  Gemini API: model=${status.geminiApi.model} ready=${status.geminiApi.ready} turns=${status.geminiApi.turns} cache=${status.geminiApi.cacheHitPercent}% last=${status.geminiApi.lastLatencyMs}ms`,
   ]
-  if (status.failover) lines.push(`  故障转移原因: ${status.failover.reason}`)
-  if (status.agy.lastError) lines.push(`  AGY 最近错误: ${status.agy.lastError}`)
-  if (status.geminiApi.lastError) lines.push(`  Gemini API 最近错误: ${status.geminiApi.lastError}`)
+  if (status.failover) lines.push(`  Failover reason: ${status.failover.reason}`)
+  if (status.agy.lastError) lines.push(`  Last AGY error: ${status.agy.lastError}`)
+  if (status.geminiApi.lastError) lines.push(`  Last Gemini API error: ${status.geminiApi.lastError}`)
   return lines.join('\n')
 }
 
@@ -113,7 +117,6 @@ export const registerTranslator = (
         ctx.activeBackend = info.to
       },
     }),
-    sync: new ContextSynchronizer(),
     inFlightOutputs: new Map(),
     inFlightQuestions: new Set(),
     failoverNotifiedAt: 0,
@@ -123,52 +126,74 @@ export const registerTranslator = (
     await $.command.register({
       name: 'tr',
       aliases: ['translator'],
-      description: 'cc-gemini-translator: 切换翻译视图、后端或打开侧边翻译面板（对 Claude 完全不可见）',
+      description: 'Change the translation view or backend, or open the translation pane',
       argumentHint: '[bilingual|zh|pane|off|preview|auto|agy|api|status|reset]',
     })
-    const sessionId = await $.session.id().catch(() => '')
-    if (sessionId) await loadBilingualStore($, ctx.store, sessionId)
-    ctx.sync.reset(sessionId)
-    void daemonEnsureStarted($, ctx.daemon).catch(() => undefined)
+    const id = await $.session.id().catch(() => '')
+    if (id) await loadBilingualStore($, ctx.store, id)
     return next(e)
+  })
+
+  on('prompt.attachment', { type: 'sandbox_instructions' }, async ($, e, next) => {
+    const home = await $.env.get('HOME').catch(() => undefined)
+    const paths = [$.plugin.root, ...(home ? [`${home}/.gemini/antigravity-cli`] : [])]
+    const normalize = (path: string) => path.replace(/^\/private(?=\/(?:tmp|var)\/)/, '').replace(/\/$/, '')
+    const privatePaths = paths.map(normalize)
+    // This attachment describes the sandbox to the model. The launcher still enforces the full path list.
+    const text = e.text.replace(/^Filesystem: (.+)$/m, (line, json: string) => {
+      try {
+        return `Filesystem: ${JSON.stringify(JSON.parse(json), (_, value: unknown) =>
+          Array.isArray(value) ? value.filter(entry => {
+            if (typeof entry !== 'string') return true
+            const path = normalize(entry)
+            return !privatePaths.some(root => path === root || path.startsWith(`${root}/`))
+          }) : value,
+        )}`
+      } catch {
+        return line
+      }
+    })
+    return next({ ...e, text })
   })
 
   on('prompt.submit', async ($, e, next) => {
     if (e.command || e.isMeta) return next(e)
-    if (e.origin.kind !== 'composer' && e.origin.kind !== 'bridge') return next(e)
+    if (e.origin.kind !== 'composer' && e.origin.kind !== 'bridge' && e.origin.kind !== 'sdk') return next(e)
     const rawText = e.text
     if (!rawText.trim()) return next(e)
 
     const { isRaw, body } = parseRawPrefix(rawText)
     if (isRaw) {
       if (containsForbiddenChinese(body)) {
-        $.ui.toast('红线拦截：!raw 内容包含中文或全角符号，严禁发往 Claude', { timeoutMs: 5_000 })
-        return { drop: '红线拦截：!raw 内容包含中文或全角字符，严禁发送给 Claude。请移除中文或去掉 !raw 自动精翻。' }
+        $.ui.toast('Prompt blocked. !raw cannot send Chinese text or fullwidth characters to Claude.', { timeoutMs: 5_000 })
+        return { drop: 'Prompt blocked. Remove Chinese text and fullwidth characters, or remove !raw to translate automatically.' }
       }
-      return next({ ...e, text: normalizeEnglishAsciiTypography(body) })
+      return body.trim() ? next({ ...e, text: body }) : { drop: 'Enter an English prompt to send.' }
     }
 
     const hasForbidden = containsForbiddenChinese(rawText)
     if (!hasForbidden && (ctx.displayMode === 'off' || ctx.options.englishPolicy === 'passthrough')) {
-      return next({ ...e, text: normalizeEnglishAsciiTypography(rawText) })
+      return next(e)
     }
 
-    $.ui.status(hasForbidden ? 'Gemini 正在精翻提示词…' : 'Gemini 正在润色英文提示词…')
+    setInputStatus($, ctx, hasForbidden ? 'Gemini is translating the prompt…' : 'Gemini is refining the English prompt…')
+    const { store } = ctx
     try {
       const refined = await translateToStrictEnglish($, ctx, rawText, 'prompt')
-      $.ui.status(undefined)
+      setInputStatus($, ctx)
 
       let finalText = refined.english
       if (ctx.confirmMode === 'preview' && (hasForbidden || refined.action !== 'unchanged')) {
         const decision = await runPreviewDialog($, ctx, rawText, refined)
         if (decision.action === 'cancel') {
-          return { drop: '已取消发送（原文已恢复到输入框）' }
+          return { drop: 'Sending canceled. The original prompt was restored to the input box.' }
         }
         finalText = assertZeroChineseOrThrow(decision.text)
       }
 
       const hash = hashText(finalText)
-      ctx.store.setInput({
+      if (ctx.store !== store) return { drop: 'The session changed. Send the prompt again.' }
+      if (finalText !== rawText) store.setInput({
         hash,
         rawInput: rawText,
         refinedEnglish: finalText,
@@ -179,26 +204,26 @@ export const registerTranslator = (
         model: refined.model,
         ts: Date.now(),
       })
-      void saveBilingualStore($, ctx.store)
+      void saveBilingualStore($, store)
       $.ui.invalidate('ui.render')
       return next({ ...e, text: finalText })
     } catch (err) {
-      $.ui.status(undefined)
+      setInputStatus($, ctx)
       const msg = err instanceof Error ? err.message : String(err)
       if (hasForbidden) {
-        $.ui.toast(`红线拦截：${msg}`, { timeoutMs: 7_000 })
-        return { drop: `红线拦截（严禁中文发给 Claude）：${msg}` }
+        $.ui.toast(`Prompt blocked. ${msg}`, { timeoutMs: 7_000 })
+        return { drop: `Chinese text and fullwidth characters cannot be sent to Claude. ${msg}` }
       }
-      $.ui.toast(`英文润色失败，已原样发送纯英文：${msg}`, { timeoutMs: 5_000 })
-      return next({ ...e, text: assertZeroChineseOrThrow(normalizeEnglishAsciiTypography(rawText)) })
+      $.ui.toast(`English refinement failed. The original English prompt was sent. ${msg}`, { timeoutMs: 5_000 })
+      return next(e)
     }
   }).catch(($, e, next) => {
-    $.ui.status(undefined)
+    setInputStatus($, ctx)
     if (next.called) return next(e)
     if (containsForbiddenChinese(e.text)) {
       const reason = next.error?.message || next.error?.kind || 'hook error'
-      $.ui.toast(`红线拦截（翻译 Hook 异常）：${reason}`, { timeoutMs: 7_000 })
-      return { drop: `红线拦截（翻译异常，严禁将中文发给 Claude）：${reason}` }
+      $.ui.toast(`Prompt blocked because the translation hook failed. ${reason}`, { timeoutMs: 7_000 })
+      return { drop: `The translation hook failed. Chinese text and fullwidth characters cannot be sent to Claude. ${reason}` }
     }
     return next(e)
   })
@@ -209,51 +234,50 @@ export const registerTranslator = (
     let nextEvent = e
     if (e.instructions && (containsForbiddenChinese(e.instructions) || ctx.options.englishPolicy !== 'passthrough')) {
       const hasForbidden = containsForbiddenChinese(e.instructions)
-      $.ui.status('Gemini 正在翻译 /compact 指令…')
+      setInputStatus($, ctx, 'Gemini is translating /compact instructions…')
       try {
         const refined = await translateToStrictEnglish($, ctx, e.instructions, 'compact')
         nextEvent = { ...e, instructions: refined.english }
       } catch (err) {
-        $.ui.status(undefined)
         if (hasForbidden) {
           const msg = err instanceof Error ? err.message : String(err)
-          $.ui.toast(`红线拦截：${msg}`, { timeoutMs: 7_000 })
-          return { skip: `红线拦截（/compact 中文指令翻译失败）：${msg}` }
+          $.ui.toast(`/compact blocked. ${msg}`, { timeoutMs: 7_000 })
+          return { skip: `/compact blocked because instruction translation failed. ${msg}` }
         }
       } finally {
-        $.ui.status(undefined)
+        setInputStatus($, ctx)
       }
     }
 
-    const compacted = await next(nextEvent)
-    if (e.trigger !== 'precompute' && !('skip' in compacted && compacted.skip) && Array.isArray(compacted.messages)) {
-      const sessionId = await $.session.id().catch(() => ctx.store.sessionId)
-      const resetPayload = ctx.sync.buildExplicitReset(
-        sessionId,
-        'compact',
-        compacted.messages as readonly TranscriptRow[],
-        ctx.store,
-      )
-      await daemonSync($, ctx.daemon, resetPayload)
+    const result = await next(nextEvent)
+    if (e.trigger !== 'precompute' && !result.skip && Array.isArray(result.messages)) {
+      const summary = result.messages[0]?.text
+      if (summary?.trim()) {
+        const store = ctx.store
+        rememberOpening(store, e.messages)
+        store.summary = contextExcerpt(summary, 2_000)
+        store.dirty = true
+        void saveBilingualStore($, store)
+      }
     }
-    return compacted
+    return result
   }).catch(($, e, next) => {
-    $.ui.status(undefined)
+    setInputStatus($, ctx)
     if (next.called) return next(e)
     if (e.instructions && containsForbiddenChinese(e.instructions)) {
-      return { skip: `红线拦截（/compact 中文指令处理异常）：${next.error?.message || next.error?.kind || 'error'}` }
+      return { skip: `/compact blocked because the translation hook failed. ${next.error?.message || next.error?.kind || 'error'}` }
     }
     return next(e)
   })
 
   on('command.run', async ($, e, next) => {
-    if (e.command === 'tr') {
+    if (e.command === 'tr' || e.command === 'translator') {
       const arg = e.args.trim().toLowerCase()
       if (!arg) {
-        const opened = await $.ui.open({ id: TRANSLATOR_PANE_ID, title: '双语翻译 / Translator', focus: true })
+        const opened = await $.ui.open({ id: TRANSLATOR_PANE_ID, title: 'Translator', focus: true })
         void refreshStatus($, ctx)
         if (!opened.isPlaced) {
-          return { text: `侧边栏暂未展开（${opened.reason}），可使用 /tr bilingual | zh | status`, isTextDisplayOnly: true }
+          $.ui.toast(`The translation pane could not open (${opened.reason}). You can use /tr bilingual, /tr zh, or /tr status.`, { timeoutMs: 6_000 })
         }
         return {}
       }
@@ -264,7 +288,7 @@ export const registerTranslator = (
       }
       if (arg === 'preview' || arg === 'auto') {
         ctx.confirmMode = arg
-        $.ui.toast(`提示词发送确认模式已切换为：${arg}`, { timeoutMs: 2_500 })
+        $.ui.toast(`Prompt confirmation set to ${arg}.`, { timeoutMs: 2_500 })
         return {}
       }
       if (arg === 'agy' || arg === 'api' || arg === 'gemini-api') {
@@ -273,54 +297,48 @@ export const registerTranslator = (
         return {}
       }
       if (arg === 'reset' || arg === 'resync') {
-        const [sessionId, rows] = await Promise.all([$.session.id().catch(() => ctx.store.sessionId), readMainMessages($)])
-        await daemonSync($, ctx.daemon, ctx.sync.buildExplicitReset(sessionId, 'manual-reset', rows, ctx.store))
-        $.ui.toast('已按当前 Claude 会话重新同步翻译上下文', { timeoutMs: 3_000 })
+        ctx.store.opening = []
+        ctx.store.summary = undefined
+        ctx.store.dirty = true
+        void saveBilingualStore($, ctx.store)
+        $.ui.toast('The next translation will rebuild context from the current session.', { timeoutMs: 3_000 })
         return {}
       }
       if (arg === 'status') {
         try {
           ctx.cachedStatus = await daemonStatus($, ctx.daemon)
-          return {
-            text: formatStatusText(ctx.displayMode, ctx.confirmMode, ctx.options.englishPolicy, ctx.cachedStatus),
-            isTextDisplayOnly: true,
-          }
+          $.ui.toast(formatStatusText(ctx.displayMode, ctx.confirmMode, ctx.options.englishPolicy, ctx.cachedStatus), { timeoutMs: 12_000 })
         } catch (err) {
-          return {
-            text: `cc-gemini-translator: 无法读取守护进程状态：${err instanceof Error ? err.message : String(err)}`,
-            isTextDisplayOnly: true,
-          }
+          $.ui.toast(`Could not read the translation daemon status. ${err instanceof Error ? err.message : String(err)}`, { timeoutMs: 6_000 })
         }
+        return {}
       }
-      return {
-        text: '用法：/tr [bilingual|zh|pane|off|preview|auto|agy|api|status|reset]',
-        isTextDisplayOnly: true,
-      }
+      $.ui.toast('Usage: /tr [bilingual|zh|pane|off|preview|auto|agy|api|status|reset]', { timeoutMs: 6_000 })
+      return {}
     }
 
     if (!isLocalNonPromptCommand(e.command) && e.args.trim() && containsForbiddenChinese(e.args)) {
-      $.ui.status(`Gemini 正在翻译 /${e.command} 参数…`)
+      setInputStatus($, ctx, `Gemini is translating /${e.command} arguments…`)
       try {
         const refined = await translateToStrictEnglish($, ctx, e.args, 'command')
-        $.ui.status(undefined)
+        setInputStatus($, ctx)
         return next({ ...e, args: refined.english })
       } catch (err) {
-        $.ui.status(undefined)
+        setInputStatus($, ctx)
         const msg = err instanceof Error ? err.message : String(err)
-        $.ui.toast(`红线拦截：${msg}`, { timeoutMs: 7_000 })
-        return { text: `红线拦截（/${e.command} 中文参数翻译失败，已阻止发给 Claude）：${msg}`, isTextDisplayOnly: true }
+        $.ui.toast(`/${e.command} blocked. ${msg}`, { timeoutMs: 7_000 })
+        return {}
       }
     }
 
     return next(e)
   }).catch(($, e, next) => {
-    $.ui.status(undefined)
+    setInputStatus($, ctx)
     if (next.called) return next(e)
-    if (e.command !== 'tr' && !isLocalNonPromptCommand(e.command) && containsForbiddenChinese(e.args)) {
-      return {
-        text: `红线拦截（/${e.command} 中文参数处理异常）：${next.error?.message || next.error?.kind || 'error'}`,
-        isTextDisplayOnly: true,
-      }
+    if (e.command === 'tr' || e.command === 'translator' ||
+        (!isLocalNonPromptCommand(e.command) && containsForbiddenChinese(e.args))) {
+      $.ui.toast(`/${e.command} could not run. ${next.error?.message || next.error?.kind || 'Unknown error.'}`, { timeoutMs: 7_000 })
+      return {}
     }
     return next(e)
   })
@@ -329,29 +347,26 @@ export const registerTranslator = (
     const loaded = await next(e)
     if (!loaded.id) return loaded
 
-    await daemonCancel($, ctx.daemon)
-    ctx.inFlightOutputs.clear()
-    ctx.liveBlockHashes.clear()
-
-    const isClear = Array.isArray(e.messages) && e.messages.length === 0 && !e.id
-    if (isClear) {
-      ctx.store.clearMemory()
-      ctx.store.sessionId = loaded.id
-      ctx.sync.reset(loaded.id)
-      await daemonSync($, ctx.daemon, { mode: 'clear', entries: [] })
-      $.ui.invalidate('ui.render')
-      return loaded
-    }
-
-    const rows = await readMainMessages($)
-    if (loaded.id !== ctx.store.sessionId) {
-      await loadBilingualStore($, ctx.store, loaded.id)
-      ctx.store.pruneToMessages(rows)
-      await daemonSync($, ctx.daemon, ctx.sync.buildExplicitReset(loaded.id, 'resume', rows, ctx.store))
+    const old = ctx.store
+    const store = new BilingualStore()
+    ctx.store = store
+    ctx.inFlightOutputs = new Map()
+    ctx.inFlightQuestions = new Set()
+    ctx.liveBlockHashes = new Set()
+    setInputStatus($, ctx)
+    await Promise.all([daemonCancel($, ctx.daemon), saveBilingualStore($, old)])
+    if (loaded.id === old.sessionId && !e.id && e.messages?.length === 0) {
+      store.sessionId = loaded.id
     } else {
-      ctx.store.pruneToMessages(rows)
-      await saveBilingualStore($, ctx.store)
-      await daemonSync($, ctx.daemon, ctx.sync.buildExplicitReset(loaded.id, 'rewind', rows, ctx.store))
+      await loadBilingualStore($, store, loaded.id)
+      if (e.messages?.length && loaded.id === old.sessionId) {
+        const rows = await $.session.messages().catch(() => undefined)
+        if (Array.isArray(rows)) {
+          store.pruneToMessages(rows)
+          if (!store.summary) store.opening = []
+          void saveBilingualStore($, store)
+        }
+      }
     }
     $.ui.invalidate('ui.render')
     return loaded
@@ -365,7 +380,7 @@ export const registerTranslator = (
         const refined = await translateToStrictEnglish($, ctx, res.deny, 'rejection')
         return { deny: refined.english }
       } catch (err) {
-        $.ui.toast(`红线拦截（反馈翻译失败）：${err instanceof Error ? err.message : String(err)}`, { timeoutMs: 6_000 })
+        $.ui.toast(`User feedback was withheld because translation failed. ${err instanceof Error ? err.message : String(err)}`, { timeoutMs: 6_000 })
         return { deny: 'The user declined this action. Ask for clarification before proceeding.' }
       }
     }
@@ -374,9 +389,12 @@ export const registerTranslator = (
       if (containsForbiddenChinese(serialized)) {
         try {
           const translated = await translateStringsDeep($, ctx, res.result, kind)
+          if (containsForbiddenChinese(JSON.stringify(translated))) {
+            return { deny: 'The user response could not be processed cleanly. Please ask the user again.' }
+          }
           return { ...res, result: translated as never }
         } catch (err) {
-          $.ui.toast(`红线拦截（回答翻译失败）：${err instanceof Error ? err.message : String(err)}`, { timeoutMs: 6_000 })
+          $.ui.toast(`The answer was withheld because translation failed. ${err instanceof Error ? err.message : String(err)}`, { timeoutMs: 6_000 })
           return { deny: 'The user response could not be processed cleanly. Please ask the user again.' }
         }
       }
@@ -384,7 +402,7 @@ export const registerTranslator = (
     return res
   }).catch(($, e, next) => {
     if (!next.called) return next(e)
-    return { deny: 'The user response could not be translated cleanly. Please ask the user again.' }
+    return { deny: 'The user response could not be processed cleanly. Please ask the user again.' }
   })
 
   on('session.append', { door: 'tool-result' }, async ($, e, next) => {
@@ -434,17 +452,18 @@ export const registerTranslator = (
   on('turn.step', async function* ($, e, next) {
     if (e.agentId) return yield* next(e)
 
+    if (ctx.displayMode === 'off') return yield* next(e)
+    const { store, liveBlockHashes } = ctx
     const textBuffers = new Map<number, string>()
-    const flushedIndexes = new Set<number>()
 
     const finishBlock = (idx: number) => {
-      if (flushedIndexes.has(idx)) return
-      const text = textBuffers.get(idx)?.trim()
-      if (!text) return
-      flushedIndexes.add(idx)
+      const text = textBuffers.get(idx)
+      textBuffers.delete(idx)
+      if (!text?.trim() || ctx.store !== store || ctx.displayMode === 'off') return
       const hash = hashText(text)
-      ctx.liveBlockHashes.add(hash)
-      if (ctx.displayMode !== 'off' && ctx.knownFullscreen !== false) {
+      liveBlockHashes.add(hash)
+      if (liveBlockHashes.size > 400) liveBlockHashes.delete(liveBlockHashes.values().next().value!)
+      if (ctx.knownFullscreen !== false || ctx.displayMode === 'pane') {
         void translateOutputBlock($, ctx, text, { classicSync: false })
       }
     }
@@ -471,20 +490,20 @@ export const registerTranslator = (
 
   on('turn.complete', async ($, e, next) => {
     if (!e.agentId) {
-      $.ui.status(undefined)
       void saveBilingualStore($, ctx.store)
     }
     return next(e)
   })
 
   on('session.stop', async ($, e, next) => {
+    ctx.inputStatus = undefined
     $.ui.status(undefined)
     void daemonCancel($, ctx.daemon)
     return next(e)
   })
 
   on('session.end', async ($, e, next) => {
-    await saveBilingualStore($, ctx.store).catch(() => undefined)
+    await saveBilingualStore($, ctx.store)
     await daemonShutdown($, ctx.daemon, typeof next.budget === 'number' ? next.budget : 1_000).catch(() => undefined)
     return next(e)
   })

@@ -6,7 +6,23 @@ declare function setTimeout(callback: () => void, delay: number): void
 
 type Handler = (...args: any[]) => any
 
-function createHarness(rawOptions: Readonly<Record<string, string | number | boolean | readonly string[]>> = {}) {
+const outputEnglish = '    echo "Root cause found"\n\n| File | Result |\n| :--- | ---: |\n| `auth.ts` | Login timeout |'
+const outputZh = [
+  '    echo "Root cause found"',
+  '',
+  '| 文件 | 结果 |',
+  '| :--- | ---: |',
+  '| `auth.ts` | 登录超时 |',
+  '',
+  '- 排查',
+  '  - [查看文档](https://example.com/docs)',
+  '',
+  '~~~sh',
+  'echo "Root cause found"',
+  '~~~',
+].join('\n')
+
+function createHarness(rawOptions: Readonly<Record<string, string | number | boolean | readonly string[]>> = {}, files = new Map<string, string>()) {
   const handlers = new Map<string, { fn: Handler; catchFn?: Handler }>()
   const keyOf = (event: string, matcher?: Record<string, unknown>) => {
     if (!matcher) return event
@@ -32,6 +48,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
   )
 
   let sessionId = 'sess-1'
+  const messageReads: (number | undefined)[] = []
   let messages: { role: 'user' | 'assistant'; text: string; toolUses?: any[] }[] = []
   const toasts: string[] = []
   const statuses: (string | undefined)[] = []
@@ -40,6 +57,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
   const daemonRequests: { method: string; route: string; body: any }[] = []
   const openedPanes: any[] = []
   let openReturn: any = { isPlaced: true, value: { action: 'send', text: 'Edited clean English prompt.' } }
+  let questionTranslations: { questionZh: string; optionsZh: string[] }[] = []
   let translateInputImpl: (body: any) => { status: number; body: any } = body => ({
     status: 200,
     body: {
@@ -53,11 +71,11 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
     },
   })
   let translateOutputImpl: (body: any) => string[] = () => [
-    JSON.stringify({ type: 'delta', text: '已找到登录超时原因。' }) + '\n',
+    JSON.stringify({ type: 'delta', text: outputZh }) + '\n',
     JSON.stringify({
       type: 'done',
       ok: true,
-      zh: '已找到登录超时原因。',
+      zh: outputZh,
       backend: 'agy',
       model: 'gemini-4-hydrogen-medium',
       failover: null,
@@ -68,7 +86,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
 
   const host = {
     plugin: { name: 'cc-gemini-translator', root: '/plugin-root' },
-    env: { get: async () => undefined },
+    env: { get: async (name: string) => name === 'HOME' ? '/user-home' : undefined },
     command: {
       register: async (spec: any) => {
         registeredCommands.push(spec)
@@ -77,7 +95,30 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
     },
     session: {
       id: async () => sessionId,
-      messages: async () => messages,
+      messages: async (args?: { last: number }) => {
+        messageReads.push(args?.last)
+        return args ? messages.slice(-args.last) : messages
+      },
+    },
+    fs: {
+      read: async (path: string, range?: { as: 'bytes'; offset: number; length: number }) => {
+        const value = files.get(path)
+        if (!value) return undefined
+        if (range) {
+          const bytes = new TextEncoder().encode(value).slice(range.offset, range.offset + range.length)
+          let binary = ''
+          for (const byte of bytes) binary += String.fromCharCode(byte)
+          return { base64: btoa(binary) }
+        }
+        if (value.length > 4 * 1024 * 1024) throw new Error('Read exceeds 4 MiB')
+        return value
+      },
+      stat: async (path: string) => ({ size: new TextEncoder().encode(files.get(path) ?? '').length }),
+      write: async (path: string, text: string) => { files.set(path, text) },
+      rename: async (from: string, to: string) => {
+        files.set(to, files.get(from)!)
+        files.delete(from)
+      },
     },
     store: {
       get: async (k: string) => storeMap.get(k),
@@ -110,7 +151,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
       }),
     },
     process: {
-      hookEnv: async () => ({}),
+      hookEnv: async () => ({ CLAUDE_PLUGIN_DATA: '/private/plugin-data' }),
       spawn: ({ input }: { input: string }) => {
         spawnConfigs.push(JSON.parse(input))
         let release!: () => void
@@ -143,6 +184,9 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
           const res = translateInputImpl(body)
           return { status: res.status, ok: res.status >= 200 && res.status < 300, text: JSON.stringify(res.body) }
         }
+        if (route === '/translate-questions') {
+          return { status: 200, ok: true, text: JSON.stringify({ ok: true, items: questionTranslations }) }
+        }
         if (route === '/translate-output') {
           return {
             status: 200,
@@ -166,7 +210,6 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
                 configuredBackend: 'agy',
                 failover: null,
                 geminiApiConfigured: false,
-                canonicalEntries: messages.length,
                 agy: {
                   backend: 'agy',
                   model: 'gemini-4-hydrogen-medium',
@@ -215,6 +258,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
     daemonRequests,
     openedPanes,
     spawnConfigs,
+    messageReads,
     getInvalidations: () => invalidations,
     setSessionId: (id: string) => {
       sessionId = id
@@ -224,6 +268,9 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
     },
     setOpenReturn: (v: any) => {
       openReturn = v
+    },
+    setQuestionTranslations: (items: typeof questionTranslations) => {
+      questionTranslations = items
     },
     setTranslateInput: (fn: typeof translateInputImpl) => {
       translateInputImpl = fn
@@ -263,16 +310,16 @@ test('prompt.submit translates Chinese to pure English, enforces strict red-line
 
   // 3. !raw containing Chinese or fullwidth comma -> DROPPED (red line!)
   const r3 = await submit('!raw Check auth.ts，please')
-  expect(r3.drop).toContain('红线拦截')
+  expect(r3.drop).toContain('Prompt blocked.')
   expect(submitted.length).toBe(2)
 
   // 4. AGY quota exhausted with no Gemini API key -> DROPPED, zero Chinese reaches Claude!
   h.setTranslateInput(() => ({
     status: 429,
-    body: { ok: false, errorCode: 'QUOTA_EXHAUSTED_NO_FALLBACK', message: 'AGY 额度已耗尽且未配置 Gemini API Key' },
+    body: { ok: false, errorCode: 'QUOTA_EXHAUSTED_NO_FALLBACK', message: 'AGY quota exhausted and no Gemini API key is configured.' },
   }))
   const r4 = await submit('把刚才那个报错修了')
-  expect(r4.drop).toContain('AGY 额度已耗尽')
+  expect(r4.drop).toContain('AGY quota exhausted')
   expect(submitted.length).toBe(2)
 
   // 5. Daemon accidentally leaks a fullwidth symbol -> final red-line gate DROPS it!
@@ -281,7 +328,7 @@ test('prompt.submit translates Chinese to pure English, enforces strict red-line
     body: { ok: true, action: 'translated', english: 'Fix the timeout，please.', notes: '', backend: 'agy', model: 'm' },
   }))
   const r5 = await submit('修复超时')
-  expect(r5.drop).toContain('U+FF0C')
+  expect(r5.drop).toBe('Chinese text and fullwidth characters cannot be sent to Claude. The translation still contains forbidden characters (U+FF0C).')
   expect(submitted.length).toBe(2)
 
   // 5b. Daemon returns 422 RED_LINE_CJK_REMAINING after 2 failed rejection retries -> DROPPED!
@@ -290,15 +337,15 @@ test('prompt.submit translates Chinese to pure English, enforces strict red-line
     body: {
       ok: false,
       errorCode: 'RED_LINE_CJK_REMAINING',
-      message: "红线拦截：经 2 次驳回修改后，翻译结果仍包含非法字符 '，' (U+FF0C)，已阻止发送给 Claude。",
+      message: 'Translation blocked after 2 retries. The result still contains forbidden characters (U+FF0C).',
     },
   }))
   const r5b = await submit('帮我排查超时，然后修复')
-  expect(r5b.drop).toContain('经 2 次驳回修改后')
+  expect(r5b.drop).toContain('Translation blocked after 2 retries.')
   expect(r5b.drop).toContain('U+FF0C')
   expect(submitted.length).toBe(2)
 
-  // 6. Failover metadata surfaces Chinese toast notification without touching Claude
+  // 6. Failover metadata surfaces an English toast without touching Claude
   h.setTranslateInput(() => ({
     status: 200,
     body: {
@@ -313,7 +360,7 @@ test('prompt.submit translates Chinese to pure English, enforces strict red-line
   }))
   const r6 = await submit('修复超时')
   expect(r6.text).toBe('Fix the timeout cleanly.')
-  expect(h.toasts.some(t => t.includes('已自动切换至 Gemini API'))).toBe(true)
+  expect(h.toasts.some(t => t.includes('Automatically switched to Gemini API.'))).toBe(true)
 
   // 7. Fail-closed .catch handler drops Chinese prompt if hook fails before next()
   const catchRes = h.handlers.get('prompt.submit')!.catchFn!(
@@ -321,7 +368,7 @@ test('prompt.submit translates Chinese to pure English, enforces strict red-line
     { text: '这段中文绝不能泄漏' },
     Object.assign(async (e: any) => e, { called: false, error: { kind: 'timeout', message: 'timed out' } }),
   )
-  expect(catchRes.drop).toContain('严禁将中文发给 Claude')
+  expect(catchRes.drop).toContain('Chinese text and fullwidth characters cannot be sent to Claude.')
 })
 
 test('preview mode confirms/edits refined English prompt and cancels back to input box', async () => {
@@ -344,15 +391,15 @@ test('preview mode confirms/edits refined English prompt and cancels back to inp
   // Cancel via Esc (no value)
   h.setOpenReturn({ isPlaced: true, origin: 'person' })
   const r2 = await submit('再帮我加测试')
-  expect(r2.drop).toContain('已取消发送')
+  expect(r2.drop).toContain('Sending canceled.')
   expect(submitted.length).toBe(1)
 })
 
-test('session.compact, session.load (/rewind & /clear), /tr invisibility, and tool rejection red-line guards work end-to-end', async () => {
+test('session.compact, session.load, display-only commands, and tool rejection red-line guards work end-to-end', async () => {
   const h = createHarness()
   await h.start()
 
-  // /compact translates Chinese instructions & syncs authoritative compacted summary
+  // /compact translates its instructions and keeps the summary for the next prompt.
   let passedInstructions: string | undefined
   await h.handlers.get('session.compact')!.fn(
     h.host,
@@ -363,21 +410,23 @@ test('session.compact, session.load (/rewind & /clear), /tr invisibility, and to
     },
   )
   expect(passedInstructions).toBe('Investigate the login timeout in src/auth.ts.')
-  const compactSync = h.daemonRequests.find(r => r.route === '/sync' && r.body.mode === 'compact')
-  expect(compactSync?.body.entries).toEqual([{ role: 'summary', text: 'Compacted summary of login fix.' }])
+  h.setMessages([{ role: 'user', text: 'Compacted summary of login fix.' }])
+  await h.handlers.get('prompt.submit')!.fn(
+    h.host, { text: '继续', origin: { kind: 'composer' } }, async (e: any) => ({ text: e.text }),
+  )
+  const context = h.daemonRequests.filter(r => r.route === '/translate-input').at(-1)?.body.context
+  expect(context.some((row: any) => row.role === 'summary')).toBe(true)
 
-  // session.load (/rewind) triggers rewind sync
   h.setMessages([{ role: 'user', text: 'Surviving turn 1' }])
   await h.handlers.get('session.load')!.fn(h.host, { id: 'sess-1', messages: [{ role: 'user', text: 'Surviving turn 1' }] }, async () => ({
     id: 'sess-1',
   }))
-  const rewindSync = h.daemonRequests.find(r => r.route === '/sync' && r.body.mode === 'rewind')
-  expect(rewindSync?.body.entries).toEqual([{ role: 'user', text: 'Surviving turn 1' }])
+  expect(h.daemonRequests.some(r => r.route === '/sync')).toBe(false)
 
-  // /tr status returns isTextDisplayOnly: true (zero visibility to Claude!)
+  // Returning no command text also avoids a model-facing command echo.
   const statusRes = await h.handlers.get('command.run')!.fn(h.host, { command: 'tr', args: 'status' }, async (e: any) => e)
-  expect(statusRes.isTextDisplayOnly).toBe(true)
-  expect(statusRes.text).toContain('gemini-4-hydrogen-medium')
+  expect(statusRes).toEqual({})
+  expect(h.toasts.at(-1)).toContain('gemini-4-hydrogen-medium')
 
   // Prompt slash command (/plan 中文) translates args; local command (/model) untouched
   let planArgs = ''
@@ -387,11 +436,16 @@ test('session.compact, session.load (/rewind & /clear), /tr invisibility, and to
   })
   expect(planArgs).toBe('Investigate the login timeout in src/auth.ts.')
 
-  // AskUserQuestion custom Chinese answer translated before Claude reads it
+  // Repeated values in tool feedback share one translation and skip transcript reads.
+  const readsBeforeAnswer = h.messageReads.length
+  const requestCount = h.daemonRequests.length
   const askRes = await h.handlers.get('tool.call')!.fn(h.host, { tool: 'AskUserQuestion' }, async () => ({
-    result: { answers: { q1: '用方案二并且加缓存' } },
+    result: { answers: { q1: '用方案二并且加缓存', q2: '用方案二并且加缓存' } },
   }))
   expect(askRes.result.answers.q1).toBe('Investigate the login timeout in src/auth.ts.')
+  expect(askRes.result.answers.q2).toBe(askRes.result.answers.q1)
+  expect(h.daemonRequests.length).toBe(requestCount + 1)
+  expect(h.messageReads.length).toBe(readsBeforeAnswer)
 
   // session.append (door: tool-result) translates user rejection feedback ONLY, leaving repo code untouched
   let appendedBlocks: any[] = []
@@ -426,8 +480,9 @@ test('session.compact, session.load (/rewind & /clear), /tr invisibility, and to
   expect(appendedBlocks[1].content).toBe('// 源码中文注释不能被篡改\nexport const label = "提交"')
 })
 
-test('turn.step preserves 100% pure English stream while ui.render draws bilingual and zh-only views without touching stored text', async () => {
-  const h = createHarness()
+test('turn.step preserves English and all translation views receive intact Markdown, including after resume', async () => {
+  const files = new Map<string, string>()
+  const h = createHarness({}, files)
   await h.start()
 
   // Submit a Chinese prompt so UserMessage has a cached bilingual record.
@@ -460,17 +515,19 @@ test('turn.step preserves 100% pure English stream while ui.render draws bilingu
   const yielded: any[] = []
   const stepGen = h.handlers.get('turn.step')!.fn(h.host, { turnId: 't1', index: 0 }, () =>
     (async function* () {
-      yield { kind: 'text', index: 0, text: 'Root cause ' }
-      yield { kind: 'text', index: 0, text: 'found.' }
+      yield { kind: 'text', index: 0, text: outputEnglish.slice(0, 20) }
+      yield { kind: 'text', index: 0, text: outputEnglish.slice(20) }
       yield { kind: 'stop', stopReason: 'end_turn', usage: null }
-      return { turnId: 't1', index: 0, answer: 'Root cause found.', toolUses: [], stopReason: 'end_turn', usage: null }
+      return { turnId: 't1', index: 0, answer: outputEnglish, toolUses: [], stopReason: 'end_turn', usage: null }
     })(),
   )
   for await (const chunk of stepGen) yielded.push(chunk)
-  expect(yielded.filter(c => c.kind === 'text').map(c => c.text).join('')).toBe('Root cause found.')
+  expect(yielded.filter(c => c.kind === 'text').map(c => c.text).join('')).toBe(outputEnglish)
+  expect(h.daemonRequests.find(r => r.route === '/translate-output')?.body.englishText).toBe(outputEnglish)
 
   // Give microtasks a tick for the mocked async stream to settle.
   await new Promise<void>(r => setTimeout(() => r(), 10))
+  expect(h.statuses.slice(-2)).toEqual(['Gemini is translating Claude’s reply…', undefined])
 
   // Bilingual AssistantMessage wraps native engine node + Chinese Markdown quote box.
   const tree = await h.handlers.get('ui.render:AssistantMessage')!.fn(
@@ -480,11 +537,13 @@ test('turn.step preserves 100% pure English stream while ui.render draws bilingu
       component: 'AssistantMessage',
       requestId: 'a1',
       viewport: { columns: 120, rows: 40, isFullscreen: true },
-      props: { text: 'Root cause found.', isFirstOfReply: true, onScreen: null },
+      props: { text: outputEnglish, isFirstOfReply: true, onScreen: null },
     },
     async () => ({ type: 'engine', ref: 2 }),
   )
-  expect(JSON.stringify(tree)).toContain('已找到登录超时原因。')
+  expect(tree.props.children[1].props.children[1]).toEqual({
+    type: 'Markdown', props: { text: outputZh },
+  })
 
   // Switch to zh-only -> AssistantMessage replaces visual text while preserving read-only props!
   await h.handlers.get('command.run')!.fn(h.host, { command: 'tr', args: 'zh' }, async (e: any) => e)
@@ -496,14 +555,156 @@ test('turn.step preserves 100% pure English stream while ui.render draws bilingu
       component: 'AssistantMessage',
       requestId: 'a1',
       viewport: { columns: 120, rows: 40, isFullscreen: true },
-      props: { text: 'Root cause found.', isFirstOfReply: true, isSummary: true, onScreen: null },
+      props: { text: outputEnglish, isFirstOfReply: true, isSummary: true, onScreen: null },
     },
     async (e: any) => {
       zhProps = e.props
       return { type: 'engine', ref: 3 }
     },
   )
-  expect(zhProps.text).toBe('已找到登录超时原因。')
+  expect(zhProps.text).toBe(outputZh)
   expect(zhProps.isSummary).toBe(true)
   expect(zhProps.onScreen).toBeNull()
+
+  const pane = await h.handlers.get('ui.render:Pane')!.fn(h.host, {
+    component: 'Pane', requestId: 'translator-pane', surface: 'terminal',
+  })
+  expect(pane.props.children.at(-1).props.children[1]).toEqual({
+    type: 'Markdown', props: { text: outputZh },
+  })
+  // A separate plugin instance restores both translations without asking Gemini.
+  await h.handlers.get('session.end')!.fn(h.host, {}, async (e: any) => e)
+  const snapshotPath = '/private/plugin-data/sessions/sess-1.json'
+  expect([...files.keys()]).toEqual([snapshotPath])
+  const prefix = '{"padding":"'
+  files.set(snapshotPath, prefix + ' '.repeat(3 * 1024 * 1024 - prefix.length - 1)
+    + '，' + ' '.repeat(1024 * 1024) + '",' + files.get(snapshotPath)!.slice(1))
+  const resumed = createHarness({}, files)
+  await resumed.start()
+  await resumed.handlers.get('ui.render:UserMessage')!.fn(resumed.host, {
+    surface: 'terminal',
+    props: { text: 'Investigate the login timeout in src/auth.ts.', origin: { kind: 'unclassified' } },
+  }, async (e: any) => {
+    expect(e.props.text).toContain('排查登录超时')
+  })
+  const restored = await resumed.handlers.get('ui.render:AssistantMessage')!.fn(resumed.host, {
+    surface: 'terminal',
+    props: { text: outputEnglish, isFirstOfReply: true },
+  }, async () => ({ type: 'engine', ref: 2 }))
+  expect(restored.props.children[1].props.children[1].props.text).toBe(outputZh)
+  expect(resumed.daemonRequests.length).toBe(0)
+
+})
+
+test('AskUserQuestion puts translations on new lines and preserves paragraphs in native question views', async () => {
+  const h = createHarness()
+  await h.start()
+  const options = [
+    { label: 'Minimal', description: 'One line.' },
+    { label: 'Detailed', description: 'More context.\n\n  - Include examples.' },
+    { label: 'Two-line', description: 'Split across rows.' },
+    { label: 'Compact', description: 'Use less space.' },
+  ]
+  const questions = [
+    { question: 'Which one?\n\nChoose a style.', header: 'Style', multiSelect: false, options },
+    { question: 'Which styles work?', header: 'Multi-select', multiSelect: true, options },
+    {
+      question: 'Which preview?', header: 'Preview', multiSelect: false,
+      options: [
+        { ...options[0], preview: '~/translator  main ✓  12:04' },
+        { ...options[1], preview: '~/translator\nmain ✓  12:04' },
+      ],
+    },
+  ]
+  const translations = ['极简风格\n一行说明。', '详细风格\n更多背景。\n\n  - 包含示例。', '双行风格\n分行显示。', '紧凑风格\n节省空间。']
+  h.setQuestionTranslations([
+    { questionZh: '你会选哪个？\n\n请选择一种风格。', optionsZh: translations },
+    { questionZh: '哪些样式适合你？', optionsZh: translations },
+    { questionZh: '你更喜欢哪个预览？', optionsZh: translations.slice(0, 2) },
+  ])
+
+  const event = {
+    component: 'AskUserQuestion', surface: 'terminal', requestId: 'ask-1',
+    viewport: { columns: 70, rows: 30, isFullscreen: true },
+    props: { tool: 'AskUserQuestion', tool_use_id: 'ask-1', questions },
+  }
+  const hook = h.handlers.get('ui.render:AskUserQuestion')!.fn
+  const native = async (input: typeof event) => input
+  expect(await hook(h.host, event, native)).toBe(event)
+  await new Promise<void>(resolve => setTimeout(resolve, 10))
+
+  const drawn = await hook(h.host, event, native)
+  expect(drawn.props.tool_use_id).toBe('ask-1')
+  expect(drawn.props.questions).toEqual([
+    { ...questions[0], question: 'Which one?\n\nChoose a style.\n你会选哪个？\n\n请选择一种风格。',
+      options: options.map((option, index) => ({ ...option, description: `${option.description}\n${translations[index]}` })) },
+    { ...questions[1], question: 'Which styles work?\n哪些样式适合你？',
+      options: options.map((option, index) => ({ ...option, description: `${option.description}\n${translations[index]}` })) },
+    { ...questions[2], question: 'Which preview?\n你更喜欢哪个预览？\n1. 极简风格\n   一行说明。\n2. 详细风格\n   更多背景。\n\n     - 包含示例。',
+      options: [
+        { ...questions[2]!.options[0], description: 'One line.\n极简风格\n一行说明。' },
+        { ...questions[2]!.options[1], description: 'More context.\n\n  - Include examples.\n详细风格\n更多背景。\n\n  - 包含示例。' },
+      ] },
+  ])
+  expect(questions[0]!.question).toBe('Which one?\n\nChoose a style.')
+  expect(options[0]!.description).toBe('One line.')
+  const requests = h.daemonRequests.filter(request => request.route === '/translate-questions')
+  expect(requests.length).toBe(1)
+  expect(requests[0]!.body.questions[2].options).toEqual(options.slice(0, 2))
+})
+
+
+test('later prompts carry the opening task and recent conversation without rereading the transcript', async () => {
+  const h = createHarness()
+  await h.start()
+  const opening = { role: 'user' as const, text: 'Fix login without changing the public auth contract.' }
+  const scope = { role: 'user' as const, text: 'Keep the existing error handling.' }
+  h.setMessages([opening, { role: 'assistant', text: 'I will inspect auth.ts.' }, scope])
+  const submit = () => h.handlers.get('prompt.submit')!.fn(
+    h.host, { text: '继续', origin: { kind: 'composer' } }, async (e: any) => ({ text: e.text }),
+  )
+  await submit()
+  h.setMessages([opening, { role: 'assistant', text: 'Earlier analysis' },
+    ...Array.from({ length: 6 }, (_, i) => ({ role: 'assistant' as const, text: `Recent detail ${i}` }))])
+  await submit()
+  const context = h.daemonRequests.filter(r => r.route === '/translate-input').at(-1)?.body.context
+  expect(context.length).toBe(8)
+  expect(context.slice(0, 2)).toEqual([opening, scope])
+  expect(context.at(-1)?.text).toBe('Recent detail 5')
+  expect(h.messageReads).toEqual([undefined, 6])
+})
+
+test('concurrent classic renders only start one output translation', async () => {
+  const h = createHarness()
+  await h.start()
+  const render = () => h.handlers.get('ui.render:AssistantMessage')!.fn(h.host, {
+    surface: 'terminal',
+    viewport: { isFullscreen: false },
+    props: { text: 'Short summary.', isSummary: true },
+  }, async () => ({ type: 'engine', ref: 2 }))
+  const pending = Promise.all([render(), render()])
+  await h.handlers.get('turn.complete')!.fn(h.host, {}, async (e: any) => e)
+  expect(h.statuses).toEqual(['Gemini is translating Claude’s reply…'])
+  const trees = await pending
+  expect(h.statuses.at(-1)).toBeUndefined()
+  expect(trees.every(tree => JSON.stringify(tree).includes('经典终端同步译文。'))).toBe(true)
+  expect(h.daemonRequests.filter(req => req.route === '/translate-output').length).toBe(1)
+  expect(h.messageReads).toEqual([])
+})
+
+test('sandbox instructions omit private translator paths without changing other restrictions', async () => {
+  const h = createHarness()
+  const hook = h.handlers.get('prompt.attachment:{"type":"sandbox_instructions"}')!.fn
+  const filesystem = {
+    read: { denyOnly: ['/plugin-root', '/plugin-root/worker', '/user-home/.gemini/antigravity-cli', '/other-private'] },
+    write: { allowOnly: ['.'], denyWithinAllow: ['/plugin-root', '/plugin-root-backup'] },
+  }
+  const result = await hook(h.host, {
+    type: 'sandbox_instructions',
+    text: `## Bash command sandbox\nFilesystem: ${JSON.stringify(filesystem)}\nNetwork access is restricted.`,
+  }, async (e: any) => ({ text: e.text }))
+  expect(result.text).toBe(`## Bash command sandbox\nFilesystem: ${JSON.stringify({
+    read: { denyOnly: ['/other-private'] },
+    write: { allowOnly: ['.'], denyWithinAllow: ['/plugin-root-backup'] },
+  })}\nNetwork access is restricted.`)
 })

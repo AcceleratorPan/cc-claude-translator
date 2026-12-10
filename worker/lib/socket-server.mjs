@@ -3,14 +3,10 @@ import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
 
-export function listenUnixSocket(socketPath, onRequest) {
+export function listenUnixSocket(socketPath, token, onRequest) {
   const dir = path.dirname(socketPath)
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
-  try {
-    fs.unlinkSync(socketPath)
-  } catch (err) {
-    if (err.code !== 'ENOENT') throw err
-  }
+  fs.mkdirSync(dir, { mode: 0o700 })
+  const authorization = `Bearer ${token}`
 
   const connections = new Set()
   const server = http.createServer(async (request, response) => {
@@ -46,6 +42,14 @@ export function listenUnixSocket(socketPath, onRequest) {
       },
     }
 
+    if (request.headers.authorization !== authorization) {
+      return reply(401, { ok: false, errorCode: 'UNAUTHORIZED' })
+    }
+
+    const controller = new AbortController()
+    response.once('close', () => {
+      if (!response.writableEnded) controller.abort()
+    })
     try {
       request.setEncoding('utf8')
       let body = ''
@@ -53,7 +57,7 @@ export function listenUnixSocket(socketPath, onRequest) {
       if (response.destroyed) return
       const data = body ? JSON.parse(body) : {}
       const url = request.url?.split('?')[0] ?? '/'
-      await onRequest({ method: request.method ?? 'GET', url, data, reply, stream, response })
+      await onRequest({ method: request.method ?? 'GET', url, data, reply, stream, signal: controller.signal })
     } catch (err) {
       if (!started) {
         reply(500, { ok: false, errorCode: 'INTERNAL_ERROR', message: err instanceof Error ? err.message : String(err) })
@@ -69,8 +73,14 @@ export function listenUnixSocket(socketPath, onRequest) {
   })
 
   const ready = (async () => {
-    await once(server.listen(socketPath), 'listening')
-    fs.chmodSync(socketPath, 0o600)
+    try {
+      await once(server.listen(socketPath), 'listening')
+      fs.chmodSync(socketPath, 0o600)
+    } catch (error) {
+      if (server.listening) await new Promise(resolve => server.close(resolve))
+      fs.rmdirSync(dir)
+      throw error
+    }
   })()
 
   return {
@@ -83,7 +93,7 @@ export function listenUnixSocket(socketPath, onRequest) {
         for (const conn of connections) conn.destroy()
         await closed
         try {
-          fs.rmSync(dir, { recursive: true, force: true })
+          fs.rmdirSync(dir)
         } catch {}
       }
     },

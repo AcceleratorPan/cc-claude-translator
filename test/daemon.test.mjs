@@ -11,7 +11,9 @@ import { fileURLToPath } from 'node:url'
 const DAEMON_PATH = fileURLToPath(new URL('../worker/translator-daemon.mjs', import.meta.url))
 const FAKE_AGY = fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url))
 
-function httpUnix(socketPath, method, route, body) {
+const TOKEN = 'test-translator-token'
+
+function httpUnix(socketPath, method, route, body, authorization = `Bearer ${TOKEN}`) {
   return new Promise((resolve, reject) => {
     const payload = body !== undefined ? JSON.stringify(body) : undefined
     const req = http.request(
@@ -19,7 +21,10 @@ function httpUnix(socketPath, method, route, body) {
         socketPath,
         path: route,
         method,
-        headers: payload ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } : {},
+        headers: {
+          authorization,
+          ...(payload ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } : {}),
+        },
       },
       res => {
         res.setEncoding('utf8')
@@ -54,7 +59,7 @@ function spawnDaemon(initPayload, env = {}) {
       if (ev.type === 'ready') resolveReady(ev)
     } catch {}
   })
-  child.stdin.end(JSON.stringify(initPayload))
+  child.stdin.end(JSON.stringify({ token: TOKEN, ...initPayload }))
   return {
     child,
     events,
@@ -95,14 +100,13 @@ function startMockGemini() {
   })
 }
 
-test('daemon automatically fails over from agy to gemini-api with full preserved session context on 429 quota exhaustion', async () => {
+test('daemon automatically fails over from agy to gemini-api with the current prompt context on 429 quota exhaustion', async () => {
   const mockGemini = await startMockGemini()
   const sockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-tr-d1-'))
-  const socketPath = path.join(sockDir, 'ctl.sock')
+  const socketPath = path.join(sockDir, 'private', 'ctl.sock')
   const daemon = spawnDaemon(
     {
       socketPath,
-      warmup: false,
       config: {
         backend: 'agy',
         agyPath: FAKE_AGY,
@@ -117,22 +121,23 @@ test('daemon automatically fails over from agy to gemini-api with full preserved
 
   try {
     await daemon.ready
-    // Turn 1 runs on AGY and populates canonical context.
+    assert.equal((await httpUnix(socketPath, 'POST', '/config', { backend: 'gemini-api' }, 'Bearer wrong')).status, 401)
+    // Turn 1 runs on AGY. Its context is not retained by the coordinator.
     const t1 = await httpUnix(socketPath, 'POST', '/translate-input', {
       text: '帮我查登录超时',
       kind: 'prompt',
-      resetSeed: { reason: 'session-start', entries: [{ role: 'user', text: 'Prior turn context about auth.ts' }] },
+      context: [{ role: 'user', text: 'Old context from the first request.' }],
     })
     assert.equal(t1.status, 200)
     const p1 = JSON.parse(t1.text)
     assert.equal(p1.backend, 'agy')
     assert.equal(p1.failover, null)
 
-    // Turn 2 hits 429 on AGY -> seamlessly fails over to Gemini API with Turn 1 context seeded!
+    // The retry gets exactly the context of the request that hit the quota.
     const t2 = await httpUnix(socketPath, 'POST', '/translate-input', {
       text: '继续改这个文件',
       kind: 'prompt',
-      syncDelta: { entries: [{ role: 'assistant', text: 'Analyzed auth.ts timeout.' }] },
+      context: [{ role: 'user', text: 'Opening task about auth.ts.' }, { role: 'assistant', text: 'Analyzed auth.ts timeout.' }],
     })
     assert.equal(t2.status, 200)
     const p2 = JSON.parse(t2.text)
@@ -141,12 +146,11 @@ test('daemon automatically fails over from agy to gemini-api with full preserved
     assert.equal(p2.failover.from, 'agy')
     assert.equal(p2.failover.to, 'gemini-api')
 
-    // Verify Gemini API received the full canonical context from before the failover!
     const geminiText = JSON.stringify(mockGemini.received[0].body.contents)
-    assert.match(geminiText, /Prior turn context about auth\.ts/)
+    assert.match(geminiText, /Opening task about auth\.ts/)
+    assert.doesNotMatch(geminiText, /Old context from the first request/)
     assert.match(geminiText, /Analyzed auth\.ts timeout/)
 
-    // Verify streaming output endpoint emits clean NDJSON deltas.
     const st = await httpUnix(socketPath, 'GET', '/status')
     assert.equal(JSON.parse(st.text).status.activeBackend, 'gemini-api')
 
@@ -155,17 +159,17 @@ test('daemon automatically fails over from agy to gemini-api with full preserved
     assert.equal(fs.existsSync(socketPath), false)
   } finally {
     await mockGemini.close()
+    daemon.child.kill()
     fs.rmSync(sockDir, { recursive: true, force: true })
   }
 })
 
 test('daemon returns 429 QUOTA_EXHAUSTED_NO_FALLBACK when agy hits quota and no Gemini API key is configured', async () => {
   const sockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-tr-d2-'))
-  const socketPath = path.join(sockDir, 'ctl.sock')
+  const socketPath = path.join(sockDir, 'private', 'ctl.sock')
   const daemon = spawnDaemon(
     {
       socketPath,
-      warmup: false,
       config: {
         backend: 'agy',
         agyPath: FAKE_AGY,
@@ -186,11 +190,12 @@ test('daemon returns 429 QUOTA_EXHAUSTED_NO_FALLBACK when agy hits quota and no 
     const body = JSON.parse(res.text)
     assert.equal(body.ok, false)
     assert.equal(body.errorCode, 'QUOTA_EXHAUSTED_NO_FALLBACK')
-    assert.match(body.message, /AGY 额度已耗尽/)
+    assert.match(body.message, /AGY quota exhausted and no Gemini API key is configured/)
 
     await httpUnix(socketPath, 'POST', '/shutdown', {})
     await daemon.exited
   } finally {
+    daemon.child.kill()
     fs.rmSync(sockDir, { recursive: true, force: true })
   }
 })

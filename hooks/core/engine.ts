@@ -15,12 +15,12 @@ import {
   daemonTranslateQuestions,
   type DaemonState,
 } from './daemon-client'
-import { BilingualStore, saveBilingualStore } from './store'
-import { ContextSynchronizer, type TranscriptRow } from './sync'
+import { saveBilingualStore, type BilingualStore } from './store'
 import type {
   $,
   BackendName,
   ConfirmMode,
+  ContextEntry,
   DaemonStatus,
   DisplayMode,
   FailoverInfo,
@@ -43,27 +43,66 @@ export type TranslatorCtx = {
   preview?: PreviewSession
   knownFullscreen?: boolean
   daemon: DaemonState
-  sync: ContextSynchronizer
   inFlightOutputs: Map<string, Promise<void>>
   inFlightQuestions: Set<string>
+  inputStatus?: string
   failoverNotifiedAt: number
 }
 
-export async function readMainMessages($: $): Promise<TranscriptRow[]> {
-  try {
-    const raw = await $.session.messages()
-    return Array.isArray(raw) ? (raw as TranscriptRow[]) : []
-  } catch {
-    return []
+export function updateTranslationStatus($: $, ctx: TranslatorCtx) {
+  $.ui.status(ctx.inputStatus ?? (ctx.inFlightOutputs.size ? 'Gemini is translating Claude’s reply…' : undefined))
+}
+
+export function contextExcerpt(text: string, limit: number): string {
+  const clean = text.trim()
+  if (clean.length <= limit) return clean
+  const head = Math.floor(limit * 0.7)
+  return `${clean.slice(0, head)}
+…
+${clean.slice(-(limit - head - 3))}`
+}
+
+export function rememberOpening(store: BilingualStore, rows: readonly { role: string; text: string }[]) {
+  const opening = [...store.opening]
+  for (const row of rows) {
+    if (opening.length >= 2) break
+    if (row.role !== 'user' || !row.text?.trim() || contextExcerpt(row.text, 2_000) === store.summary) continue
+    const text = contextExcerpt(row.text, 1_200)
+    if (!opening.some(entry => entry.text === text)) opening.push({ role: 'user', text })
   }
+  if (opening.length > store.opening.length) {
+    store.opening = opening
+    store.dirty = true
+  }
+}
+
+async function readPromptContext($: $, store: BilingualStore): Promise<ContextEntry[]> {
+  // The opening tasks are cached across turns and resumes; only the latest window changes.
+  const rows = await (store.opening.length ? $.session.messages({ last: 6 }) : $.session.messages()).catch(() => [])
+  if (!Array.isArray(rows)) return []
+  if (store.opening.length < 2) {
+    rememberOpening(store, rows)
+    void saveBilingualStore($, store)
+  }
+  const recent: ContextEntry[] = rows.slice(-6).flatMap(({ role, text }) => {
+    if ((role !== 'user' && role !== 'assistant') || !text?.trim()) return []
+    if (role === 'user' && store.opening.some(entry => entry.text === contextExcerpt(text, 1_200))) return []
+    if (store.summary && contextExcerpt(text, 2_000) === store.summary) return []
+    return [{ role, text: contextExcerpt(text, 1_000) }]
+  })
+  return [
+    ...store.opening,
+    ...(store.summary ? [{ role: 'summary' as const, text: store.summary }] : []),
+    ...recent,
+  ]
 }
 
 export function assertZeroChineseOrThrow(text: string): string {
   const clean = normalizeEnglishAsciiTypography(text)
-  if (!clean) throw new Error('翻译结果为空，已拦截发送')
+  if (!clean) throw new Error('The translation was empty. Sending was blocked.')
   const forbidden = findForbiddenChinese(clean)
   if (forbidden.length > 0) {
-    throw new Error(`红线拦截：输出仍包含禁止中文/全角字符 ${formatForbiddenSummary(forbidden)}`)
+    throw new Error(`The translation still contains forbidden characters (${formatForbiddenSummary(forbidden)}).`)
   }
   return clean
 }
@@ -72,13 +111,8 @@ export function notifyFailover($: $, ctx: TranslatorCtx, info: FailoverInfo | nu
   if (!info || info.at === ctx.failoverNotifiedAt) return
   ctx.failoverNotifiedAt = info.at
   ctx.activeBackend = info.to
-  $.ui.toast('AGY 额度已耗尽，已自动切换至 Gemini API 后端', { timeoutMs: 6_000 })
+  $.ui.toast('AGY quota exhausted. Automatically switched to Gemini API.', { timeoutMs: 6_000 })
   $.ui.invalidate('ui.render')
-}
-
-export async function computeCurrentSync($: $, ctx: TranslatorCtx, forcedReason?: string) {
-  const [sessionId, rows] = await Promise.all([$.session.id().catch(() => ''), readMainMessages($)])
-  return ctx.sync.computeSync(sessionId, rows, ctx.store, forcedReason)
 }
 
 export async function translateToStrictEnglish(
@@ -93,12 +127,12 @@ export async function translateToStrictEnglish(
   backend: BackendName
   model: string
 }> {
-  const syncPayload = await computeCurrentSync($, ctx)
+  const context = kind === 'prompt' ? await readPromptContext($, ctx.store) : undefined
   const res = await daemonTranslateInput($, ctx.daemon, {
     text,
     kind,
     englishPolicy: ctx.options.englishPolicy,
-    ...syncPayload,
+    context,
   })
   notifyFailover($, ctx, res.failover)
   ctx.activeBackend = res.backend
@@ -118,124 +152,76 @@ export async function translateOutputBlock(
   englishText: string,
   opts: { isSummary?: boolean; classicSync: boolean },
 ): Promise<void> {
-  const trimmed = englishText.trim()
-  if (!trimmed) return
-  const hash = hashText(trimmed)
-  const existing = ctx.store.outputs.get(hash)
-  if (existing && existing.status === 'done') return
-
-  if (opts.classicSync) {
-    const syncPayload = await computeCurrentSync($, ctx)
-    ctx.store.setOutput({ hash, english: trimmed, zh: '', status: 'pending', isSummary: opts.isSummary, ts: Date.now() })
-    try {
-      const res = await daemonTranslateOutput(
-        $,
-        ctx.daemon,
-        { englishText: trimmed, isSummary: opts.isSummary, ...syncPayload },
-        22_000,
-      )
-      notifyFailover($, ctx, res.failover)
-      ctx.activeBackend = res.backend
-      ctx.store.setOutput({
-        hash,
-        english: trimmed,
-        zh: res.zh,
-        status: 'done',
-        isSummary: opts.isSummary,
-        backend: res.backend,
-        model: res.model,
-        ts: Date.now(),
-      })
-      void saveBilingualStore($, ctx.store)
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      ctx.store.setOutput({ hash, english: trimmed, zh: '', status: 'error', error: msg, isSummary: opts.isSummary, ts: Date.now() })
-      if (err instanceof DaemonRequestError && err.errorCode === 'QUOTA_EXHAUSTED_NO_FALLBACK') {
-        $.ui.toast(msg, { timeoutMs: 7_000 })
-      }
-    }
-    return
-  }
-
-  const running = ctx.inFlightOutputs.get(hash)
+  if (!englishText.trim()) return
+  const hash = hashText(englishText)
+  const { store, inFlightOutputs } = ctx
+  const existing = store.outputs.get(hash)
+  if (existing?.status === 'done') return
+  const running = inFlightOutputs.get(hash)
   if (running) return running
 
-  ctx.store.setOutput({ hash, english: trimmed, zh: '', status: 'pending', isSummary: opts.isSummary, ts: Date.now() })
-  $.ui.invalidate('ui.render')
+  const record = { hash, english: englishText, isSummary: opts.isSummary, ts: Date.now() }
+  store.setOutput({ ...record, zh: '', status: 'pending' })
 
   const job = (async () => {
     try {
-      const syncPayload = await computeCurrentSync($, ctx)
       let streamed = ''
-      const res = await daemonTranslateOutputStream(
-        $,
-        ctx.daemon,
-        { englishText: trimmed, isSummary: opts.isSummary, ...syncPayload },
-        chunk => {
-          streamed += chunk
-          ctx.store.setOutput({
-            hash,
-            english: trimmed,
-            zh: streamed,
-            status: 'streaming',
-            isSummary: opts.isSummary,
-            ts: Date.now(),
+      const request = { englishText, isSummary: opts.isSummary }
+      const res = opts.classicSync
+        ? await daemonTranslateOutput($, ctx.daemon, request)
+        : await daemonTranslateOutputStream($, ctx.daemon, request, chunk => {
+            if (ctx.store !== store) return
+            streamed = chunk === null ? '' : streamed + chunk
+            store.setOutput({ ...record, zh: streamed, status: streamed ? 'streaming' : 'pending' })
+            $.ui.invalidate('ui.render')
           })
-          $.ui.invalidate('ui.render')
-        },
-      )
+      if (ctx.store !== store) return
+      const zh = res.zh || streamed
+      if (!zh.trim()) throw new Error('The translation was empty.')
       notifyFailover($, ctx, res.failover)
       ctx.activeBackend = res.backend
-      ctx.store.setOutput({
-        hash,
-        english: trimmed,
-        zh: res.zh || streamed,
-        status: 'done',
-        isSummary: opts.isSummary,
-        backend: res.backend,
-        model: res.model,
-        ts: Date.now(),
-      })
-      $.ui.invalidate('ui.render')
-      void saveBilingualStore($, ctx.store)
+      store.setOutput({ ...record, zh, status: 'done', backend: res.backend, model: res.model })
+      void saveBilingualStore($, store)
     } catch (err) {
+      if (ctx.store !== store) return
       const msg = err instanceof Error ? err.message : String(err)
-      ctx.store.setOutput({ hash, english: trimmed, zh: '', status: 'error', error: msg, isSummary: opts.isSummary, ts: Date.now() })
-      $.ui.invalidate('ui.render')
+      store.setOutput({ ...record, zh: '', status: 'error', error: msg })
       if (err instanceof DaemonRequestError && err.errorCode === 'QUOTA_EXHAUSTED_NO_FALLBACK') {
         $.ui.toast(msg, { timeoutMs: 7_000 })
       }
     } finally {
-      ctx.inFlightOutputs.delete(hash)
+      inFlightOutputs.delete(hash)
+      if (ctx.store === store) {
+        if (!inFlightOutputs.size) updateTranslationStatus($, ctx)
+        $.ui.invalidate('ui.render')
+      }
     }
   })()
-
-  ctx.inFlightOutputs.set(hash, job)
+  inFlightOutputs.set(hash, job)
+  if (inFlightOutputs.size === 1) updateTranslationStatus($, ctx)
   return job
 }
 
 export function startQuestionTranslation($: $, ctx: TranslatorCtx, key: string, questions: unknown[]) {
-  if (ctx.inFlightQuestions.has(key) || ctx.store.questions.has(key)) return
-  ctx.inFlightQuestions.add(key)
-  ctx.store.setQuestions({ hash: key, status: 'pending', items: [], ts: Date.now() })
+  const { store, inFlightQuestions } = ctx
+  if (inFlightQuestions.has(key) || store.questions.has(key)) return
+  inFlightQuestions.add(key)
+  store.setQuestions({ hash: key, status: 'pending', items: [], ts: Date.now() })
   void (async () => {
     try {
-      const syncPayload = await computeCurrentSync($, ctx)
-      const res = await daemonTranslateQuestions($, ctx.daemon, { questions, ...syncPayload })
+      const res = await daemonTranslateQuestions($, ctx.daemon, { questions })
+      if (ctx.store !== store) return
       notifyFailover($, ctx, res.failover)
-      ctx.store.setQuestions({ hash: key, status: 'done', items: res.items, ts: Date.now() })
-      void saveBilingualStore($, ctx.store)
+      store.setQuestions({ hash: key, status: 'done', items: res.items, ts: Date.now() })
+      void saveBilingualStore($, store)
     } catch (err) {
-      ctx.store.setQuestions({
-        hash: key,
-        status: 'error',
-        items: [],
-        error: err instanceof Error ? err.message : String(err),
-        ts: Date.now(),
-      })
+      if (ctx.store !== store) return
+      const error = err instanceof Error ? err.message : String(err)
+      store.setQuestions({ hash: key, status: 'error', items: [], error, ts: Date.now() })
+      $.ui.toast(`Question translation failed. ${error}`, { timeoutMs: 4_000 })
     } finally {
-      ctx.inFlightQuestions.delete(key)
-      $.ui.invalidate('ui.render')
+      inFlightQuestions.delete(key)
+      if (ctx.store === store) $.ui.invalidate('ui.render')
     }
   })()
 }
@@ -244,18 +230,18 @@ export function setDisplayMode($: $, ctx: TranslatorCtx, mode: DisplayMode) {
   ctx.displayMode = mode
   $.ui.invalidate('ui.render')
   if (mode === 'pane') {
-    void $.ui.open({ id: TRANSLATOR_PANE_ID, title: '双语翻译 / Translator' }).catch(() => undefined)
+    void $.ui.open({ id: TRANSLATOR_PANE_ID, title: 'Translator' }).catch(() => undefined)
   }
-  $.ui.toast(`翻译显示模式已切换为：${mode}`, { timeoutMs: 2_500 })
+  $.ui.toast(`Translation display mode set to ${mode}.`, { timeoutMs: 2_500 })
 }
 
 export async function switchBackend($: $, ctx: TranslatorCtx, target: BackendName) {
   ctx.activeBackend = target
   try {
     ctx.cachedStatus = await daemonPushConfig($, ctx.daemon, { backend: target })
-    $.ui.toast(`翻译后端已切换为：${target}`, { timeoutMs: 2_500 })
+    $.ui.toast(`Translation backend switched to ${target}.`, { timeoutMs: 2_500 })
   } catch (err) {
-    $.ui.toast(`切换后端失败：${err instanceof Error ? err.message : String(err)}`, { timeoutMs: 4_000 })
+    $.ui.toast(`Could not switch translation backends. ${err instanceof Error ? err.message : String(err)}`, { timeoutMs: 4_000 })
   }
   $.ui.invalidate('ui.render')
 }
@@ -270,12 +256,12 @@ export async function confirmPreview($: $, ctx: TranslatorCtx) {
   if (!preview) return
   const candidate = preview.draft.trim()
   if (!candidate) {
-    preview.error = '提示词不能为空'
+    preview.error = 'Enter a prompt to send.'
     $.ui.invalidate('ui.render')
     return
   }
   if (containsForbiddenChinese(candidate)) {
-    preview.error = `红线阻断：包含禁止字符 ${formatForbiddenSummary(findForbiddenChinese(candidate))}`
+    preview.error = `The prompt contains forbidden characters (${formatForbiddenSummary(findForbiddenChinese(candidate))}).`
     $.ui.invalidate('ui.render')
     return
   }
@@ -327,7 +313,7 @@ export async function runPreviewDialog(
   try {
     const opened = await $.ui.open({
       id: PREVIEW_PANE_ID,
-      title: '确认英文提示词',
+      title: 'Confirm English Prompt',
       focus: true,
       closeOnEscape: true,
       holdToasts: true,
@@ -337,7 +323,7 @@ export async function runPreviewDialog(
 
     if (!opened.isPlaced) {
       const choice = await $.ui
-        .ask(`确认发送以下精翻英文给 Claude？\n\n${initial.english}`, ['Send to Claude', 'Cancel'])
+        .ask(`Send this English prompt to Claude?\n\n${initial.english}`, ['Send to Claude', 'Cancel'])
         .catch(() => 'Cancel')
       return choice === 'Send to Claude' ? { action: 'send', text: initial.english } : { action: 'cancel' }
     }
@@ -353,22 +339,28 @@ export async function runPreviewDialog(
 }
 
 export async function translateStringsDeep($: $, ctx: TranslatorCtx, value: unknown, kind: InputKind): Promise<unknown> {
-  if (typeof value === 'string') {
-    if (!containsForbiddenChinese(value)) return value
-    const refined = await translateToStrictEnglish($, ctx, value, kind)
-    return refined.english
-  }
-  if (Array.isArray(value)) {
-    const out: unknown[] = []
-    for (const item of value) out.push(await translateStringsDeep($, ctx, item, kind))
-    return out
-  }
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = await translateStringsDeep($, ctx, v, kind)
+  const translated = new Map<string, string>()
+
+  async function visit(item: unknown): Promise<unknown> {
+    if (typeof item === 'string' && containsForbiddenChinese(item)) {
+      const cached = translated.get(item)
+      if (cached !== undefined) return cached
+      const { english } = await translateToStrictEnglish($, ctx, item, kind)
+      translated.set(item, english)
+      return english
     }
-    return out
+    if (Array.isArray(item)) {
+      const out: unknown[] = []
+      for (const member of item) out.push(await visit(member))
+      return out
+    }
+    if (item && typeof item === 'object') {
+      const entries: [string, unknown][] = []
+      for (const [key, member] of Object.entries(item)) entries.push([key, await visit(member)])
+      return Object.fromEntries(entries)
+    }
+    return item
   }
-  return value
+
+  return visit(value)
 }

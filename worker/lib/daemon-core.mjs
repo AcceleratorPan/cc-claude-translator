@@ -2,10 +2,8 @@ import { AgyBackend } from './agy-backend.mjs'
 import { classifyError } from './errors.mjs'
 import { GeminiApiBackend } from './gemini-api-backend.mjs'
 
-const MAX_CANONICAL_CHARS = 240_000
-
-function entrySize(entry) {
-  return (entry?.text?.length ?? 0) + (entry?.rawZh?.length ?? 0) + (entry?.tools?.length ?? 0) + 32
+function cancellation() {
+  return Object.assign(new Error('Translation cancelled'), { httpStatus: 499, errorCode: 'CANCELLED' })
 }
 
 export class TranslatorCoordinator {
@@ -26,11 +24,9 @@ export class TranslatorCoordinator {
     this.activeBackendName = this.config.backend
     this.failoverInfo = null
     this.unreportedFailover = null
-    this.canonicalEntries = []
-    this.canonicalChars = 0
-    this.syncedByBackend = { agy: false, 'gemini-api': false }
     this.queue = []
     this.running = false
+    this.activeRequest = null
     this.closed = false
   }
 
@@ -38,36 +34,13 @@ export class TranslatorCoordinator {
     return this.activeBackendName === 'gemini-api' ? this.geminiBackend : this.agyBackend
   }
 
-  recordCanonical({ syncDelta, resetSeed }) {
-    if (resetSeed) {
-      this.canonicalEntries = Array.isArray(resetSeed.entries) ? [...resetSeed.entries] : []
-      this.canonicalChars = this.canonicalEntries.reduce((sum, e) => sum + entrySize(e), 0)
-      this.syncedByBackend.agy = false
-      this.syncedByBackend['gemini-api'] = false
-      return
-    }
-    if (Array.isArray(syncDelta?.entries) && syncDelta.entries.length > 0) {
-      for (const entry of syncDelta.entries) {
-        this.canonicalEntries.push(entry)
-        this.canonicalChars += entrySize(entry)
-      }
-      while (this.canonicalChars > MAX_CANONICAL_CHARS && this.canonicalEntries.length > 4) {
-        const dropIndex = this.canonicalEntries[0]?.role === 'summary' ? 1 : 0
-        const [removed] = this.canonicalEntries.splice(dropIndex, 1)
-        this.canonicalChars -= entrySize(removed)
-      }
-      // Mark the inactive backend out of sync so a future switch/failover seeds it cleanly.
-      const other = this.activeBackendName === 'agy' ? 'gemini-api' : 'agy'
-      this.syncedByBackend[other] = false
-    }
-  }
-
-  enqueue(task, { priority = false } = {}) {
+  enqueue(task, { priority = false, signal } = {}) {
     if (this.closed) return Promise.reject(new Error('translator daemon is shutting down'))
     return new Promise((resolve, reject) => {
-      const item = { task, resolve, reject }
-      if (priority) this.queue.unshift(item)
-      else this.queue.push(item)
+      const item = { task, resolve, reject, priority, signal }
+      const firstBackground = priority ? this.queue.findIndex(pending => !pending.priority) : -1
+      if (firstBackground === -1) this.queue.push(item)
+      else this.queue.splice(firstBackground, 0, item)
       void this.drain()
     })
   }
@@ -78,10 +51,26 @@ export class TranslatorCoordinator {
     try {
       while (this.queue.length > 0 && !this.closed) {
         const item = this.queue.shift()
+        if (item.signal?.aborted) {
+          item.reject(cancellation())
+          continue
+        }
+        const controller = new AbortController()
+        const abort = () => {
+          controller.abort(cancellation())
+          this.activeBackend.cancel()
+        }
+        item.signal?.addEventListener('abort', abort, { once: true })
+        this.activeRequest = item.signal ? abort : null
         try {
-          item.resolve(await item.task())
+          const result = await item.task(controller.signal)
+          controller.signal.throwIfAborted()
+          item.resolve(result)
         } catch (err) {
           item.reject(err)
+        } finally {
+          this.activeRequest = null
+          item.signal?.removeEventListener('abort', abort)
         }
       }
     } finally {
@@ -89,23 +78,7 @@ export class TranslatorCoordinator {
     }
   }
 
-  async warmup() {
-    return this.enqueue(async () => {
-      try {
-        await this.activeBackend.ensureReady()
-      } catch (err) {
-        const classified = err?.classified ?? classifyError(err, '', this.activeBackendName)
-        if (this.activeBackendName === 'agy' && classified.kind === 'quota' && this.geminiBackend.isConfigured()) {
-          await this.activateFailover(classified.message)
-          return
-        }
-        // Keep daemon alive even if warmup fails; next request will surface a clear error or failover.
-        this.onEvent({ type: 'warn', message: classified.message })
-      }
-    })
-  }
-
-  async activateFailover(reason) {
+  activateFailover(reason) {
     this.activeBackendName = 'gemini-api'
     this.failoverInfo = {
       from: 'agy',
@@ -114,45 +87,31 @@ export class TranslatorCoordinator {
       at: Date.now(),
     }
     this.unreportedFailover = this.failoverInfo
-    await this.geminiBackend.resetContext({ reason: 'quota-failover', entries: this.canonicalEntries })
-    this.syncedByBackend['gemini-api'] = true
     this.onEvent({ type: 'failover', ...this.failoverInfo })
     return this.failoverInfo
   }
 
-  async executeWithFailover({ syncDelta, resetSeed }, runOnBackend) {
-    this.recordCanonical({ syncDelta, resetSeed })
-
-    const callBackend = async (backend, isRetryAfterFailover) => {
-      const needsSeed = !this.syncedByBackend[backend.name] || Boolean(resetSeed)
-      const effectiveReset = isRetryAfterFailover
-        ? undefined
-        : needsSeed
-          ? { reason: resetSeed?.reason || 'context-sync', entries: this.canonicalEntries }
-          : undefined
-      const effectiveDelta = isRetryAfterFailover || needsSeed ? undefined : syncDelta
-      const result = await runOnBackend(backend, { syncDelta: effectiveDelta, resetSeed: effectiveReset })
-      this.syncedByBackend[backend.name] = true
-      return result
-    }
-
+  async executeWithFailover(runOnBackend, signal, onFailover) {
     try {
-      const result = await callBackend(this.activeBackend, false)
+      const result = await runOnBackend(this.activeBackend)
       const failover = this.unreportedFailover
       this.unreportedFailover = null
       return { ...result, backend: this.activeBackendName, failover }
     } catch (err) {
+      signal.throwIfAborted()
       const classified = err?.classified ?? classifyError(err, '', this.activeBackendName)
       if (this.activeBackendName === 'agy' && classified.kind === 'quota') {
         if (this.geminiBackend.isConfigured()) {
-          const failover = await this.activateFailover(classified.message)
-          const retryResult = await callBackend(this.geminiBackend, true)
+          const failover = this.activateFailover(classified.message)
+          signal.throwIfAborted()
+          onFailover?.()
+          const retryResult = await runOnBackend(this.geminiBackend)
           this.unreportedFailover = null
           return { ...retryResult, backend: 'gemini-api', failover }
         }
         throw Object.assign(
           new Error(
-            'AGY 额度已耗尽且未配置 Gemini API Key（可在 /config 设置 geminiApiKey 或配置环境变量 GEMINI_API_KEY）。为严守零中文红线，已拦截本次中文输入。',
+            'AGY quota exhausted and no Gemini API key is configured. Set geminiApiKey in /config or set the GEMINI_API_KEY environment variable.',
           ),
           {
             httpStatus: 429,
@@ -190,97 +149,47 @@ export class TranslatorCoordinator {
     }
   }
 
-  translateInput(req) {
-    return this.enqueue(
-      () =>
-        this.executeWithFailover(
-          { syncDelta: req.syncDelta, resetSeed: req.resetSeed },
-          (backend, sync) =>
-            backend.translateInput({
-              text: req.text,
-              kind: req.kind || 'prompt',
-              englishPolicy: req.englishPolicy || this.config.englishPolicy,
-              syncDelta: sync.syncDelta,
-              resetSeed: sync.resetSeed,
-            }),
-        ),
-      { priority: true },
-    )
+  translateInput(req, signal) {
+    return this.enqueue(current => this.executeWithFailover(
+      backend => backend.translateInput({ ...req, englishPolicy: req.englishPolicy || this.config.englishPolicy, signal: current }),
+      current,
+    ), { priority: true, signal })
   }
 
-  translateOutput(req, onDelta) {
-    return this.enqueue(() =>
-      this.executeWithFailover(
-        { syncDelta: req.syncDelta, resetSeed: req.resetSeed },
-        (backend, sync) =>
-          backend.translateOutput(
-            {
-              englishText: req.englishText,
-              isSummary: Boolean(req.isSummary),
-              syncDelta: sync.syncDelta,
-              resetSeed: sync.resetSeed,
-            },
-            onDelta,
-          ),
-      ),
-    )
+  translateOutput(req, signal, onDelta) {
+    return this.enqueue(current => this.executeWithFailover(
+      backend => backend.translateOutput({ ...req, signal: current }, onDelta),
+      current,
+      () => onDelta?.(null),
+    ), { signal })
   }
 
-  translateQuestions(req) {
-    return this.enqueue(
-      () =>
-        this.executeWithFailover(
-          { syncDelta: req.syncDelta, resetSeed: req.resetSeed },
-          (backend, sync) =>
-            backend.translateQuestions({
-              questions: req.questions,
-              syncDelta: sync.syncDelta,
-              resetSeed: sync.resetSeed,
-            }),
-        ),
-      { priority: true },
-    )
+  translateQuestions(req, signal) {
+    return this.enqueue(current => this.executeWithFailover(
+      backend => backend.translateQuestions({ ...req, signal: current }),
+      current,
+    ), { priority: true, signal })
   }
 
-  syncContext({ mode = 'reset', entries = [] }) {
-    return this.enqueue(async () => {
-      const seed = { reason: mode, entries: Array.isArray(entries) ? entries : [] }
-      this.recordCanonical({ resetSeed: seed })
-      try {
-        await this.activeBackend.resetContext(seed)
-        this.syncedByBackend[this.activeBackendName] = true
-      } catch (err) {
-        const classified = err?.classified ?? classifyError(err, '', this.activeBackendName)
-        if (this.activeBackendName === 'agy' && classified.kind === 'quota' && this.geminiBackend.isConfigured()) {
-          await this.activateFailover(classified.message)
-          return { ok: true, backend: this.activeBackendName, failover: this.failoverInfo }
-        }
-        // Reset state stays recorded in canonicalEntries; next active request will retry or fail cleanly.
-      }
-      return { ok: true, backend: this.activeBackendName, entries: this.canonicalEntries.length }
-    })
-  }
-
-  updateConfig(patch = {}) {
-    return this.enqueue(async () => {
-      this.config = { ...this.config, ...patch }
-      this.agyBackend.updateConfig(this.config)
-      this.geminiBackend.updateConfig(this.config)
-      if (patch.backend === 'agy' || patch.backend === 'gemini-api') {
-        const switched = patch.backend !== this.activeBackendName
-        this.activeBackendName = patch.backend
-        if (patch.backend === 'agy') this.failoverInfo = null
-        if (switched) {
-          this.syncedByBackend[this.activeBackendName] = false
-        }
+  switchBackend(backend) {
+    return this.enqueue(() => {
+      if (backend === 'agy' || backend === 'gemini-api') {
+        this.config.backend = backend
+        this.activeBackendName = backend
+        this.failoverInfo = null
+        this.unreportedFailover = null
       }
       return { ok: true, status: this.getStatus() }
     })
   }
 
   cancel() {
-    this.agyBackend.cancel()
-    this.geminiBackend.cancel()
+    this.activeRequest?.()
+    this.queue = this.queue.filter(item => {
+      if (!item.signal) return true
+      item.reject(cancellation())
+      return false
+    })
   }
 
   getStatus() {
@@ -289,7 +198,6 @@ export class TranslatorCoordinator {
       configuredBackend: this.config.backend,
       failover: this.failoverInfo,
       geminiApiConfigured: this.geminiBackend.isConfigured(),
-      canonicalEntries: this.canonicalEntries.length,
       agy: this.agyBackend.getStatus(),
       geminiApi: this.geminiBackend.getStatus(),
     }

@@ -20,6 +20,7 @@ test('strict zero-Chinese guard catches Han, CJK Ext-B, fullwidth symbols, and C
   expect(containsForbiddenChinese('Check\u3000space')).toBe(true)
   expect(containsForbiddenChinese('ExtB \u{20000}')).toBe(true)
   expect(findForbiddenChinese('a，b。c').map(m => m.codePoint)).toEqual(['U+FF0C', 'U+3002'])
+  for (const text of ['かな', 'カナ', '한글']) expect(containsForbiddenChinese(text)).toBe(true)
 })
 
 test('parseRawPrefix and normalizeEnglishAsciiTypography behave deterministically', () => {

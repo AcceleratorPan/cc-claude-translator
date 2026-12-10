@@ -1,36 +1,20 @@
 import { hashText } from './cjk'
-import type { $, OutputRecord, PromptRecord, QuestionRecord, TimelineItem } from './types'
+import type { $, ContextEntry, OutputRecord, PromptRecord, QuestionRecord, TimelineItem } from './types'
 
 const MAX_RECORDS = 400
 
 type SerializedStore = {
   version: 1
+  opening?: ContextEntry[]
+  summary?: string
   inputs: PromptRecord[]
   outputs: OutputRecord[]
   questions: QuestionRecord[]
   timeline: TimelineItem[]
 }
 
-function ignoreMissingFile(err: unknown) {
-  if (!(err instanceof Error) || (!('code' in err && err.code === 'ENOENT') && !err.message.endsWith(' failed: ENOENT'))) {
-    throw err
-  }
-}
-
 async function resolveDataDir($: $): Promise<string | undefined> {
-  try {
-    const dir = (await $.process.hookEnv()).CLAUDE_PLUGIN_DATA
-    if (!dir) return undefined
-    const probe = `${dir}/sessions/.probe-${crypto.randomUUID()}`
-    await $.fs.rename(probe, `${probe}.dst`).catch(ignoreMissingFile)
-    await $.fs.remove(probe).catch(ignoreMissingFile)
-    return dir
-  } catch (err) {
-    if (err instanceof TypeError && /^\$\.(?:process\.hookEnv|fs\.(?:rename|remove)) is not a function(?:\.|$)/.test(err.message)) {
-      return undefined
-    }
-    return undefined
-  }
+  return (await $.process.hookEnv().catch(() => undefined))?.CLAUDE_PLUGIN_DATA
 }
 
 async function replaceFile($: $, filePath: string, text: string) {
@@ -47,8 +31,7 @@ async function replaceFile($: $, filePath: string, text: string) {
 }
 
 /**
- * Isolated bilingual translation cache stored strictly under CLAUDE_PLUGIN_DATA (or $.store),
- * completely outside Claude Code's .jsonl transcript and workspace.
+ * Bilingual cache under CLAUDE_PLUGIN_DATA, separate from Claude Code's transcript and the workspace.
  */
 export class BilingualStore {
   readonly inputs = new Map<string, PromptRecord>()
@@ -56,9 +39,11 @@ export class BilingualStore {
   readonly questions = new Map<string, QuestionRecord>()
   timeline: TimelineItem[] = []
   sessionId = ''
+  opening: ContextEntry[] = []
+  summary?: string
   dataDirPromise?: Promise<string | undefined>
   dirty = false
-  saveChain: Promise<void> = Promise.resolve()
+  saving?: Promise<void>
 
   setInput(record: PromptRecord) {
     this.inputs.set(record.hash, record)
@@ -122,14 +107,6 @@ export class BilingualStore {
     }
   }
 
-  clearMemory() {
-    this.inputs.clear()
-    this.outputs.clear()
-    this.questions.clear()
-    this.timeline = []
-    this.dirty = true
-  }
-
   pruneToMessages(messages: readonly { role: string; text: string }[]) {
     const liveUserHashes = new Set<string>()
     const liveAssistantHashes = new Set<string>()
@@ -154,6 +131,8 @@ export class BilingualStore {
   serialize(): SerializedStore {
     return {
       version: 1,
+      opening: this.opening,
+      summary: this.summary,
       inputs: [...this.inputs.values()],
       outputs: [...this.outputs.values()].filter(o => o.status === 'done'),
       questions: [...this.questions.values()].filter(q => q.status === 'done'),
@@ -168,7 +147,11 @@ export class BilingualStore {
     this.outputs.clear()
     this.questions.clear()
     this.timeline = []
+    this.opening = []
+    this.summary = undefined
     if (!data || data.version !== 1) return
+    this.opening = data.opening ?? []
+    this.summary = data.summary
     for (const rec of data.inputs ?? []) {
       if (rec?.hash) this.inputs.set(rec.hash, rec)
     }
@@ -181,7 +164,24 @@ export class BilingualStore {
     if (Array.isArray(data.timeline)) {
       this.timeline = data.timeline
     }
+    this.trim()
     this.dirty = false
+  }
+}
+
+async function readSnapshot($: $, file: string): Promise<string | undefined> {
+  try {
+    return await $.fs.read(file)
+  } catch {
+    const chunkSize = 3 * 1024 * 1024
+    const stat = await $.fs.stat(file).catch(() => undefined)
+    if (!stat || stat.size <= 4 * 1024 * 1024) return undefined
+    const bytes = new Uint8Array(stat.size)
+    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+      const { base64 } = await $.fs.read(file, { as: 'bytes', offset, length: chunkSize })
+      bytes.set(Uint8Array.from(atob(base64), char => char.charCodeAt(0)), offset)
+    }
+    return new TextDecoder().decode(bytes)
   }
 }
 
@@ -191,10 +191,7 @@ export async function loadBilingualStore($: $, store: BilingualStore, sessionId:
   try {
     if (dir) {
       const file = `${dir}/sessions/${encodeURIComponent(sessionId)}.json`
-      const raw = await $.fs.read(file).catch(err => {
-        ignoreMissingFile(err)
-        return undefined
-      })
+      const raw = await readSnapshot($, file)
       if (raw) {
         store.hydrate(JSON.parse(raw) as SerializedStore)
         return
@@ -207,23 +204,23 @@ export async function loadBilingualStore($: $, store: BilingualStore, sessionId:
   }
 }
 
-export async function saveBilingualStore($: $, store: BilingualStore) {
-  if (!store.dirty || !store.sessionId) return
+export function saveBilingualStore($: $, store: BilingualStore): Promise<void> {
+  if (store.saving) return store.saving
+  if (!store.dirty || !store.sessionId) return Promise.resolve()
+
   const sessionId = store.sessionId
-  const snapshot = store.serialize()
-  store.dirty = false
-  store.saveChain = store.saveChain
-    .then(async () => {
-      const dir = await (store.dataDirPromise ??= resolveDataDir($))
-      if (dir) {
-        const file = `${dir}/sessions/${encodeURIComponent(sessionId)}.json`
-        await replaceFile($, file, JSON.stringify(snapshot))
-        return
-      }
-      await $.store.set(`session:${sessionId}`, snapshot)
-    })
-    .catch(() => {
-      // Persistence errors must never interrupt Claude Code.
-    })
-  await store.saveChain
+  store.saving = (async () => {
+    const dir = await (store.dataDirPromise ??= resolveDataDir($))
+    if (!dir) return
+    const file = `${dir}/sessions/${encodeURIComponent(sessionId)}.json`
+    while (store.dirty) {
+      store.dirty = false
+      await replaceFile($, file, JSON.stringify(store.serialize()))
+    }
+  })().catch(() => {
+    store.dirty = true
+  }).finally(() => {
+    store.saving = undefined
+  })
+  return store.saving
 }
