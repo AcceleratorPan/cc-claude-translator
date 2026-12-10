@@ -71,7 +71,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
       failover: null,
     },
   })
-  let translateOutputImpl: (body: any) => string[] = () => [
+  let translateOutputImpl: (body: any) => Iterable<string> | AsyncIterable<string> = () => [
     JSON.stringify({ type: 'delta', text: outputZh }) + '\n',
     JSON.stringify({
       type: 'done',
@@ -261,7 +261,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
               JSON.stringify({ type: 'done' }) + '\n']
           : translateOutputImpl(body)
         return (async function* () {
-          for (const text of lines) yield { text }
+          for await (const text of lines) yield { text }
         })()
       },
     },
@@ -292,6 +292,15 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
     },
     setQuestionTranslations: (items: typeof questionTranslations) => {
       questionTranslations = items
+    },
+    setTranslateOutput: (fn: typeof translateOutputImpl) => { translateOutputImpl = fn },
+    tr: (args: string) => handlers.get('command.run')!.fn(host, { command: 'tr', args }, async (e: any) => e),
+    output: async (text: string) => {
+      const step = handlers.get('turn.step')!.fn(host, { turnId: 't1', index: 0 }, async function* () {
+        yield { kind: 'text', index: 0, text }
+        yield { kind: 'stop', stopReason: 'end_turn', usage: null }
+      })
+      for await (const _ of step) {}
     },
     setTranslateInput: (fn: typeof translateInputImpl) => {
       translateInputImpl = fn
@@ -531,6 +540,8 @@ test('turn.step preserves English and the translation view receives intact Markd
   expect(renderedUserText).toContain('排查登录超时')
   expect(renderedUserText).toContain('Investigate the login timeout in src/auth.ts.')
 
+  await h.tr('on')
+
   // turn.step forwards Claude's pure English chunks untouched and triggers async Chinese translation.
   const yielded: any[] = []
   const stepGen = h.handlers.get('turn.step')!.fn(h.host, { turnId: 't1', index: 0 }, () =>
@@ -623,6 +634,9 @@ test('AskUserQuestion puts translations on new lines and preserves paragraphs in
   const hook = h.handlers.get('ui.render:AskUserQuestion')!.fn
   const native = async (input: typeof event) => input
   expect(await hook(h.host, event, native)).toBe(event)
+  expect(h.daemonRequests.length).toBe(0)
+  await h.tr('on')
+  expect(await hook(h.host, event, native)).toBe(event)
   await new Promise<void>(resolve => setTimeout(resolve, 10))
 
   const drawn = await hook(h.host, event, native)
@@ -676,6 +690,9 @@ test('concurrent classic renders only start one output translation', async () =>
     viewport: { isFullscreen: false },
     props: { text: 'Short summary.', isSummary: true },
   }, async () => ({ type: 'engine', ref: 2 }))
+  await render()
+  await h.tr('on')
+  await h.output('Short summary.')
   const pending = Promise.all([render(), render()])
   await h.handlers.get('turn.complete')!.fn(h.host, {}, async (e: any) => e)
   expect(h.statuses.at(-1)).toBe('Gemini is translating Claude’s reply…')
@@ -683,7 +700,7 @@ test('concurrent classic renders only start one output translation', async () =>
   expect(h.statuses.at(-1)).toBeUndefined()
   expect(trees.every(tree => JSON.stringify(tree).includes('经典终端同步译文。'))).toBe(true)
   expect(h.daemonRequests.filter(req => req.route === '/translate-output').length).toBe(1)
-  expect(h.messageReads).toEqual([undefined])
+  expect(h.messageReads).toEqual([undefined, undefined])
 })
 
 
@@ -764,4 +781,85 @@ test('/tr selects prompt rounds, skips completed output, and keeps every reply d
   expect(h.handlers.get('command.run')!.catchFn!(h.host, { command: 'tr', args: 'all' }, onError)).toEqual(displayOnly)
   expect(h.handlers.get('command.run')!.catchFn!(h.host, { command: 'agy', args: '继续' }, onError))
     .toEqual({ ...displayOnly, text: '/agy blocked: Unavailable' })
+})
+
+test('auto translation starts with new output and off discards late streaming data across clear and resume', async () => {
+  const h = createHarness()
+  await h.start()
+  const before = 'Reply before enabling'
+  const after = 'Reply while enabled'
+  const render = (text: string) => h.handlers.get('ui.render:AssistantMessage')!.fn(h.host, {
+    surface: 'terminal', viewport: { isFullscreen: true }, props: { text },
+  }, async () => ({ type: 'engine', ref: 2 }))
+  await h.output(before)
+  expect(await render(before)).toEqual({ type: 'engine', ref: 2 })
+  expect(h.daemonRequests.length).toBe(0)
+
+  let finish!: () => void
+  let streaming!: () => void
+  const finishGate = new Promise<void>(resolve => { finish = resolve })
+  const streamingGate = new Promise<void>(resolve => { streaming = resolve })
+  h.setTranslateOutput(async function* () {
+    yield JSON.stringify({ type: 'delta', text: '初始' }) + '\n'
+    streaming()
+    await finishGate
+    yield JSON.stringify({ type: 'done', ok: true, zh: '迟到的结果' }) + '\n'
+  })
+  await h.tr('on')
+  await h.output(after)
+  await streamingGate
+  expect(JSON.stringify(await render(after))).toContain('初始')
+  expect(await render(before)).toEqual({ type: 'engine', ref: 2 })
+  await h.tr('off')
+  expect(h.daemonRequests.at(-1)?.body).toEqual({ scope: 'output' })
+  expect(await render(after)).toEqual({ type: 'engine', ref: 2 })
+  finish()
+  await new Promise<void>(resolve => setTimeout(resolve, 10))
+  expect(await render(after)).toEqual({ type: 'engine', ref: 2 })
+
+  for (const [reason, id] of [['clear', 'sess-2'], ['resume', 'sess-1']] as const) {
+    await h.tr('on')
+    const outputCount = h.daemonRequests.filter(req => req.route === '/translate-output').length
+    await h.handlers.get('session.end')!.fn(h.host, { reason }, async (e: any) => e)
+    h.setSessionId(id)
+    await h.handlers.get('session.load')!.fn(h.host, reason === 'resume' ? { id } : { messages: [] }, async () => ({ id }))
+    await h.output(`Reply after ${reason}`)
+    expect(h.daemonRequests.filter(req => req.route === '/translate-output').length).toBe(outputCount)
+    await h.tr('off')
+    expect(h.toasts.at(-1)).toBe('Auto translation is already off.')
+  }
+})
+
+test('automatic output errors retry after 30 seconds up to three attempts', async () => {
+  const h = createHarness()
+  await h.start()
+  await h.tr('on')
+  h.setTranslateOutput(() => [JSON.stringify({ type: 'error', message: 'Temporary failure' }) + '\n'])
+  const originalNow = Date.now
+  let now = originalNow()
+  Date.now = () => now
+  try {
+    const text = 'Retryable reply'
+    const count = () => h.daemonRequests.filter(req => req.route === '/translate-output').length
+    const render = () => h.handlers.get('ui.render:AssistantMessage')!.fn(h.host, {
+      surface: 'terminal', viewport: { isFullscreen: true }, props: { text },
+    }, async () => ({ type: 'engine', ref: 2 }))
+    const settle = () => new Promise<void>(resolve => setTimeout(resolve, 5))
+    await h.output(text)
+    await settle()
+    expect(JSON.stringify(await render())).toContain('Temporary failure')
+    expect(count()).toBe(1)
+    for (let attempt = 2; attempt <= 3; attempt++) {
+      now += 30_001
+      await render()
+      await settle()
+      expect(count()).toBe(attempt)
+    }
+    now += 30_001
+    await render()
+    await settle()
+    expect(count()).toBe(3)
+  } finally {
+    Date.now = originalNow
+  }
 })

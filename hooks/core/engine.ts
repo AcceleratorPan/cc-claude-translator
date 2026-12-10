@@ -243,8 +243,16 @@ export async function translateOutputBlock(
     } catch (err) {
       if (ctx.store !== store || epoch !== ctx.outputEpoch) return
       const msg = err instanceof Error ? err.message : String(err)
-      store.setOutput({ ...record, zh: '', status: 'error', error: msg })
-      if (err instanceof DaemonRequestError && err.errorCode === 'QUOTA_EXHAUSTED_NO_FALLBACK') {
+      const errorCode = err instanceof DaemonRequestError ? err.errorCode : undefined
+      if (errorCode === 'CANCELLED' || errorCode === 'STALE_CONVERSATION') {
+        store.outputs.delete(hash)
+        return
+      }
+      store.setOutput({
+        ...record, zh: '', status: 'error', error: msg,
+        retryAt: Date.now() + 30_000, attempts: (existing?.attempts ?? 0) + 1,
+      })
+      if (errorCode === 'QUOTA_EXHAUSTED_NO_FALLBACK') {
         $.ui.toast(msg, { timeoutMs: 7_000 })
       }
     } finally {

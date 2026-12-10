@@ -92,11 +92,6 @@ export class BilingualStore {
       if (oldest === undefined) break
       this.inputs.delete(oldest)
     }
-    while (this.outputs.size > MAX_RECORDS) {
-      const oldest = this.outputs.keys().next().value
-      if (oldest === undefined) break
-      this.outputs.delete(oldest)
-    }
     while (this.questions.size > 100) {
       const oldest = this.questions.keys().next().value
       if (oldest === undefined) break

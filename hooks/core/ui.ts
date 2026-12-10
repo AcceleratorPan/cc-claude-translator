@@ -70,20 +70,14 @@ export async function renderAssistantMessage(
   let record = ctx.store.outputs.get(hash)
 
   const isClassic = e.surface === 'terminal' && e.viewport?.isFullscreen === false
-  if (!record && (ctx.liveBlockHashes.has(hash) || e.props.isSummary)) {
-    const job = translateOutputBlock($, ctx, rawText, {
-      isSummary: e.props.isSummary,
-      classicSync: isClassic,
-      epoch: ctx.outputEpoch,
-    })
-    if (isClassic) await waitForClassic($, job)
-    record = ctx.store.outputs.get(hash)
-  } else if (record && (record.status === 'pending' || record.status === 'streaming') && isClassic && (ctx.autoTranslate || ctx.liveBlockHashes.has(hash) || e.props.isSummary)) {
-    await waitForClassic($, translateOutputBlock($, ctx, rawText, {
-      isSummary: e.props.isSummary,
-      classicSync: true,
-      epoch: ctx.outputEpoch,
-    }))
+  if (ctx.autoTranslate && ctx.liveBlockHashes.has(hash)) {
+    const retry = record?.status === 'error' && (record.attempts ?? 0) < 3 && Date.now() > (record.retryAt ?? 0)
+    const job = !record || retry
+      ? translateOutputBlock($, ctx, rawText, {
+          isSummary: e.props.isSummary, classicSync: isClassic, epoch: ctx.outputEpoch,
+        })
+      : ctx.inFlightOutputs.get(hash)
+    if (isClassic && job) await waitForClassic($, job)
     record = ctx.store.outputs.get(hash)
   }
 
@@ -158,7 +152,7 @@ export async function renderAskUserQuestion(
 
   const key = hashText(`multiline:${JSON.stringify(questions)}`)
   const record = ctx.store.getQuestionsByKey(key)
-  if (!record) {
+  if (!record && ctx.autoTranslate) {
     startQuestionTranslation($, ctx, key, questions.map(({ question, options }) => ({
       question,
       options: options?.map(({ label, description }) => ({ label, description })),

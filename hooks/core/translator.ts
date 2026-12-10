@@ -403,7 +403,7 @@ export const registerTranslator = (
   })
 
   on('turn.step', async function* ($, e, next) {
-    if (e.agentId) return yield* next(e)
+    if (e.agentId || !ctx.autoTranslate) return yield* next(e)
 
     const { store, liveBlockHashes, outputEpoch: epoch } = ctx
     const textBuffers = new Map<number, string>()

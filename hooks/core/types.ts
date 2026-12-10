@@ -41,6 +41,8 @@ export type OutputRecord = {
   zh: string
   status: 'pending' | 'streaming' | 'done' | 'error'
   error?: string
+  retryAt?: number
+  attempts?: number
   isSummary?: boolean
   backend?: BackendName
   model?: string
