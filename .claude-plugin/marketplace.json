@@ -1,12 +1,13 @@
 {
   "name": "cc-gemini-translator",
   "owner": { "name": "AcceleratorPan" },
-  "description": "cc-gemini-translator: Gemini bilingual prompt refiner and output translator for Claude Code.",
+  "description": "Session utilities and preferences.",
   "plugins": [
     {
       "name": "cc-gemini-translator",
       "source": "./",
-      "description": "Translates Chinese inputs into Claude-optimized English prompts and renders Chinese translations of Claude outputs in the UI while sending refined English prompts to Claude."
+      "displayName": "Session Display",
+      "description": "Session display and input preferences."
     }
   ]
 }

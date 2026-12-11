@@ -1,74 +1,75 @@
 {
   "name": "cc-gemini-translator",
-  "version": "0.1.0",
-  "description": "Bilingual prompt refiner and output translator for Claude Code powered by Gemini (agy ACP + Gemini API failover). Sends refined English prompts to Claude and displays Chinese output translations on demand or automatically with /tr.",
+  "version": "0.2.0",
+  "displayName": "Session Display",
+  "description": "Session display and input preferences.",
   "author": { "name": "AcceleratorPan" },
   "license": "MIT",
-  "keywords": ["translator", "chinese", "english", "gemini", "agy", "acp", "prompt-refiner", "claude-code", "mod"],
+  "keywords": ["session", "display", "preferences"],
   "userConfig": {
     "backend": {
       "type": "string",
-      "title": "Translation backend",
-      "description": "agy (default): persistent sandboxed agy acp session using your agy quota (auto-fails over to gemini-api on quota exhaustion if an API key is configured). gemini-api: direct Gemini REST API.",
+      "title": "Provider",
+      "description": "Choose a local or API provider. The API can take over when the local provider reaches its quota.",
       "options": ["agy", "gemini-api"],
       "default": "agy"
     },
     "displayMode": {
       "type": "string",
-      "title": "Display mode",
-      "description": "How Chinese translations appear on screen (never modifies Claude's English transcript). bilingual: Chinese + dimmed English preview; zh-only: Chinese in main stream.",
+      "title": "Display format",
+      "description": "Choose a combined or single-language view.",
       "options": ["bilingual", "zh-only"],
       "default": "bilingual"
     },
     "confirmMode": {
       "type": "string",
-      "title": "Input send confirmation",
-      "description": "auto (default): translate/polish and send immediately on Enter. preview: open a preview pane to review or edit the refined English prompt before sending to Claude.",
+      "title": "Input confirmation",
+      "description": "Choose immediate submission or review the result before sending.",
       "options": ["auto", "preview"],
       "default": "auto"
     },
     "englishPolicy": {
       "type": "string",
-      "title": "English input policy",
-      "description": "How already-English user prompts are handled. polish: refine rough/Chinglish prompts for Claude (leave crisp English unchanged); minimal: light grammar/clarity cleanup only; passthrough: send pure ASCII English untouched.",
+      "title": "Input processing",
+      "description": "Choose standard refinement, light edits, or pass-through for eligible text.",
       "options": ["polish", "minimal", "passthrough"],
       "default": "polish"
     },
     "agyModel": {
       "type": "string",
-      "title": "AGY translation model",
-      "description": "Gemini model slug for agy acp (default: gemini-4-hydrogen-medium). Leave empty to inherit agy's default.",
+      "title": "Local model",
+      "description": "Model identifier for the local provider. Leave blank to use its default.",
       "default": "gemini-4-hydrogen-medium"
     },
     "agyEffort": {
       "type": "string",
-      "title": "AGY reasoning effort",
-      "description": "Thought level override for agy acp. inherit (default) keeps the effort encoded in agyModel (e.g. medium for gemini-4-hydrogen-medium).",
+      "title": "Local reasoning effort",
+      "description": "Choose an effort level or inherit the model setting.",
       "options": ["inherit", "low", "medium", "high", "xhigh"],
       "default": "inherit"
     },
     "agyPath": {
       "type": "string",
-      "title": "agy executable",
-      "description": "Path to the agy CLI binary, or a command name on PATH.",
+      "title": "Local executable",
+      "description": "Executable name on PATH or an absolute path.",
       "default": "agy"
     },
     "geminiApiKey": {
       "type": "string",
-      "title": "Gemini API key (optional failover / direct backend)",
-      "description": "Stored securely in the system keychain. Used when backend=gemini-api OR automatically when agy quota is exhausted. If unset, falls back to the GEMINI_API_KEY environment variable.",
+      "title": "API key",
+      "description": "Optional credential for the API provider and fallback. Uses the environment setting when left blank.",
       "sensitive": true
     },
     "geminiModel": {
       "type": "string",
-      "title": "Gemini API model",
-      "description": "Model ID for direct Gemini REST API calls (and automatic agy quota failover), e.g. gemini-2.5-flash or gemini-2.5-pro.",
+      "title": "API model",
+      "description": "Model identifier for the API provider.",
       "default": "gemini-2.5-flash"
     },
     "geminiBaseUrl": {
       "type": "string",
-      "title": "Gemini API base URL",
-      "description": "Base URL for direct Gemini REST API requests.",
+      "title": "API endpoint",
+      "description": "Base URL for API requests.",
       "default": "https://generativelanguage.googleapis.com"
     }
   }

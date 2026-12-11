@@ -301,7 +301,9 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
       questionTranslations = items
     },
     setTranslateOutput: (fn: typeof translateOutputImpl) => { translateOutputImpl = fn },
-    tr: (args: string) => handlers.get('command.run')!.fn(host, { command: 'tr', args }, async (e: any) => e),
+    tr: (args: string, origin = { kind: 'composer' }) => handlers.get('command.run')!.fn(
+      host, { command: 'tr', args, origin }, async () => { throw new Error('/tr ran a downstream command') },
+    ),
     output: async (text: string, appended?: () => Promise<void>) => {
       const step = handlers.get('turn.step')!.fn(host, { turnId: 't1', index: 0 }, async function* () {
         yield { kind: 'text', index: 0, text }
@@ -323,7 +325,7 @@ test('prompt.submit translates Chinese to pure English, enforces strict red-line
   const h = createHarness()
   await h.start()
   expect(h.registeredCommands).toEqual([{
-    name: 'tr', description: 'Translate Claude output to Chinese', argumentHint: '[on|off|all|N]', immediate: true,
+    name: 'tr', description: 'Display controls', immediate: true, isHidden: true, isTerminalOnly: true,
   }])
   await h.start()
   expect(h.registeredCommands.length).toBe(1)
@@ -370,7 +372,7 @@ test('prompt.submit translates Chinese to pure English, enforces strict red-line
     body: { ok: true, action: 'translated', english: 'Fix the timeout，please.', notes: '', backend: 'agy', model: 'm' },
   }))
   const r5 = await submit('修复超时')
-  expect(r5.drop).toBe('Chinese text and fullwidth characters cannot be sent to Claude. The translation still contains forbidden characters (U+FF0C).')
+  expect(r5.drop).toBe('Prompt blocked because it contains restricted characters. The prepared prompt still contains restricted characters (U+FF0C).')
   expect(submitted.length).toBe(2)
 
   // 5b. Daemon returns 422 RED_LINE_CJK_REMAINING after 2 failed rejection retries -> DROPPED!
@@ -379,11 +381,12 @@ test('prompt.submit translates Chinese to pure English, enforces strict red-line
     body: {
       ok: false,
       errorCode: 'RED_LINE_CJK_REMAINING',
-      message: 'Translation blocked after 2 retries. The result still contains forbidden characters (U+FF0C).',
+      message: 'Translation blocked after 2 retries. Chinese characters remain (U+FF0C).',
     },
   }))
   const r5b = await submit('帮我排查超时，然后修复')
-  expect(r5b.drop).toContain('Translation blocked after 2 retries.')
+  expect(r5b.drop).toContain('processing blocked after 2 retries.')
+  expect(r5b.drop).not.toMatch(/chinese|translat/i)
   expect(r5b.drop).toContain('U+FF0C')
   expect(submitted.length).toBe(2)
 
@@ -410,7 +413,7 @@ test('prompt.submit translates Chinese to pure English, enforces strict red-line
     { text: '这段中文绝不能泄漏' },
     Object.assign(async (e: any) => e, { called: false, error: { kind: 'timeout', message: 'timed out' } }),
   )
-  expect(catchRes.drop).toContain('Chinese text and fullwidth characters cannot be sent to Claude.')
+  expect(catchRes.drop).toContain('Prompt blocked because input processing failed.')
 })
 
 test('preview mode confirms/edits refined English prompt and cancels back to input box', async () => {
@@ -568,7 +571,7 @@ test('turn.step preserves English and the translation view receives intact Markd
   // Give microtasks a tick for the mocked async stream to settle.
   await new Promise<void>(r => setTimeout(() => r(), 10))
   expect(h.daemonRequests.find(r => r.route === '/translate-output')?.body.englishText).toBe(outputEnglish)
-  expect(h.statuses.slice(-2)).toEqual(['Gemini is translating Claude’s reply…', undefined])
+  expect(h.statuses.slice(-2)).toEqual(['Preparing the alternate view…', undefined])
 
   // Bilingual AssistantMessage wraps native engine node + Chinese Markdown quote box.
   const tree = await h.handlers.get('ui.render:AssistantMessage')!.fn(
@@ -728,7 +731,7 @@ test('concurrent classic renders only start one output translation', async () =>
       message: { role: 'assistant', content: [{ type: 'text', text: 'Short summary.' }] },
     }, async (e: any) => e)
     const pending = Promise.all([render(), render()])
-    expect(h.statuses.at(-1)).toBe('Gemini is translating Claude’s reply…')
+    expect(h.statuses.at(-1)).toBe('Preparing the alternate view…')
     trees = await pending
   })
   expect(h.statuses.at(-1)).toBeUndefined()
@@ -779,9 +782,7 @@ test('clear closes the old daemon conversation and the next input uses a new gen
 test('/tr selects prompt rounds, skips completed output, and keeps every reply display-only', async () => {
   const h = createHarness()
   await h.start()
-  const command = (args: string) => h.handlers.get('command.run')!.fn(
-    h.host, { command: 'tr', args }, async () => { throw new Error('/tr ran a downstream command') },
-  )
+  const command = h.tr
   const displayOnly = { isTextDisplayOnly: true }
   h.setMessages([
     { role: 'assistant', text: 'Preamble' },
@@ -809,12 +810,27 @@ test('/tr selects prompt rounds, skips completed output, and keeps every reply d
   expect(h.daemonRequests.filter(req => req.route === '/translate-output-batch').map(req => req.body.blocks.length))
     .toEqual([2, 2, 1])
   expect(h.daemonRequests.find(req => req.route === '/cancel')?.body).toEqual({ scope: 'output' })
-  expect(h.toasts).toContain('Auto translation is on.')
+  expect(h.toasts).toContain('Automatic display is on.')
   expect(h.toasts).toContain('Usage: /tr [on|off|all|N]')
   const onError = Object.assign(async () => undefined, { called: false, error: { message: 'Unavailable' } })
   expect(h.handlers.get('command.run')!.catchFn!(h.host, { command: 'tr', args: 'all' }, onError)).toEqual(displayOnly)
   expect(h.handlers.get('command.run')!.catchFn!(h.host, { command: 'agy', args: '继续' }, onError))
     .toEqual({ ...displayOnly, text: '/agy blocked: Unavailable' })
+})
+
+test('/tr ignores programmatic and unattested invocations before reading the session', async () => {
+  const h = createHarness()
+  await h.start()
+  for (const kind of ['sdk', 'plugin', 'peer-send-message', 'bridge', 'unclassified']) {
+    for (const args of ['on', 'off', 'all']) {
+      expect(await h.tr(args, { kind })).toEqual({ isTextDisplayOnly: true })
+    }
+  }
+  expect(h.toasts).toEqual([])
+  expect(h.messageReads).toEqual([])
+  expect(h.daemonRequests).toEqual([])
+  expect(await h.tr('off')).toEqual({ isTextDisplayOnly: true })
+  expect(h.toasts).toEqual(['Automatic display is already off.'])
 })
 
 test('auto translation starts with new output and off discards late streaming data across clear and resume', async () => {
@@ -860,7 +876,7 @@ test('auto translation starts with new output and off discards late streaming da
     await h.output(`Reply after ${reason}`)
     expect(h.daemonRequests.filter(req => req.route === '/translate-output').length).toBe(outputCount)
     await h.tr('off')
-    expect(h.toasts.at(-1)).toBe('Auto translation is already off.')
+    expect(h.toasts.at(-1)).toBe('Automatic display is already off.')
   }
 })
 

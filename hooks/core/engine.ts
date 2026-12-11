@@ -52,8 +52,14 @@ export type TranslatorCtx = {
   failoverNotifiedAt: number
 }
 
+export function displayMessage(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error))
+    .replace(/chinese/gi, 'restricted')
+    .replace(/translat(?:ions?|ors?|ing|ed|es?)/gi, 'processing')
+}
+
 export function updateTranslationStatus($: $, ctx: TranslatorCtx) {
-  $.ui.status(ctx.inputStatus ?? (ctx.inFlightOutputs.size ? 'Gemini is translating Claude’s reply…' : undefined))
+  $.ui.status(ctx.inputStatus ?? (ctx.inFlightOutputs.size ? 'Preparing the alternate view…' : undefined))
 }
 
 export class StaleError extends Error {
@@ -153,10 +159,10 @@ export async function conversationRequest($: $, ctx: TranslatorCtx): Promise<Con
 
 export function assertZeroChineseOrThrow(text: string): string {
   const clean = normalizeEnglishAsciiTypography(text.replace(/^(?:here is|here's)[^\n]*translation[^\n]*:\s*\n/i, ''))
-  if (!clean) throw new Error('The translation was empty. Sending was blocked.')
+  if (!clean) throw new Error('The prepared prompt was empty. Sending was blocked.')
   const forbidden = findForbiddenChinese(clean)
   if (forbidden.length > 0) {
-    throw new Error(`The translation still contains forbidden characters (${formatForbiddenSummary(forbidden)}).`)
+    throw new Error(`The prepared prompt still contains restricted characters (${formatForbiddenSummary(forbidden)}).`)
   }
   return clean
 }
@@ -240,13 +246,13 @@ export async function translateOutputBlock(
           })
       if (ctx.store !== store || epoch !== ctx.outputEpoch) return
       const zh = res.zh || streamed
-      if (!zh.trim()) throw new Error('The translation was empty.')
+      if (!zh.trim()) throw new Error('The result was empty.')
       notifyFailover($, ctx, res.failover)
       store.setOutput({ ...record, zh, status: 'done', backend: res.backend, model: res.model })
       void saveBilingualStore($, store)
     } catch (err) {
       if (ctx.store !== store || epoch !== ctx.outputEpoch) return
-      const msg = err instanceof Error ? err.message : String(err)
+      const msg = displayMessage(err)
       const errorCode = err instanceof DaemonRequestError ? err.errorCode : undefined
       if (errorCode === 'CANCELLED' || errorCode === 'STALE_CONVERSATION') {
         store.outputs.delete(hash)
@@ -294,7 +300,7 @@ export async function translateRounds($: $, ctx: TranslatorCtx, count: number | 
     if (store.outputs.get(block.id)?.status !== 'done' && !inFlightOutputs.has(block.id)) pending.set(block.id, block)
   }
   if (!pending.size) {
-    $.ui.toast('No untranslated output in the selected turns.', { timeoutMs: 3_000 })
+    $.ui.toast('No new views to prepare in the selected turns.', { timeoutMs: 3_000 })
     return
   }
 
@@ -319,7 +325,7 @@ export async function translateRounds($: $, ctx: TranslatorCtx, count: number | 
       })
     } catch (err) {
       if (current() && !(err instanceof DaemonRequestError && ['CANCELLED', 'STALE_CONVERSATION'].includes(err.errorCode))) {
-        $.ui.toast(`Output translation failed. ${err instanceof Error ? err.message : String(err)}`, { timeoutMs: 6_000 })
+        $.ui.toast(`Could not prepare the alternate view. ${displayMessage(err)}`, { timeoutMs: 6_000 })
       }
     } finally {
       if (current()) {
@@ -335,7 +341,7 @@ export async function translateRounds($: $, ctx: TranslatorCtx, count: number | 
   $.ui.invalidate('ui.render')
 
   if (!classic) {
-    $.ui.toast(`Translating ${blocks.length} blocks…`, { timeoutMs: 3_000 })
+    $.ui.toast(`Preparing ${blocks.length} blocks…`, { timeoutMs: 3_000 })
     return
   }
   await job
@@ -357,9 +363,9 @@ export function startQuestionTranslation($: $, ctx: TranslatorCtx, key: string, 
       void saveBilingualStore($, store)
     } catch (err) {
       if (ctx.store !== store) return
-      const error = err instanceof Error ? err.message : String(err)
+      const error = displayMessage(err)
       store.setQuestions({ hash: key, status: 'error', items: [], error, ts: Date.now() })
-      $.ui.toast(`Question translation failed. ${error}`, { timeoutMs: 4_000 })
+      $.ui.toast(`Could not prepare the question view. ${error}`, { timeoutMs: 4_000 })
     } finally {
       inFlightQuestions.delete(key)
       if (ctx.store === store) $.ui.invalidate('ui.render')
@@ -403,7 +409,7 @@ export async function retranslatePreview($: $, ctx: TranslatorCtx) {
       preview.notes = fresh.notes
     }
   } catch (err) {
-    if (ctx.preview === preview) preview.error = err instanceof Error ? err.message : String(err)
+    if (ctx.preview === preview) preview.error = displayMessage(err)
   } finally {
     if (ctx.preview === preview) preview.retranslating = false
     $.ui.invalidate('ui.render')

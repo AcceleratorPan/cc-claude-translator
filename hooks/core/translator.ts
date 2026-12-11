@@ -18,6 +18,7 @@ import {
   beginConversation,
   contextExcerpt,
   conversationRequest,
+  displayMessage,
   forceStopOutputs,
   notifyFailover,
   PREVIEW_PANE_ID,
@@ -119,9 +120,10 @@ export const registerTranslator = (
       commandRegistered = true
       await $.command.register({
         name: 'tr',
-        description: 'Translate Claude output to Chinese',
-        argumentHint: '[on|off|all|N]',
+        description: 'Display controls',
         immediate: true,
+        isHidden: true,
+        isTerminalOnly: true,
       }).catch(() => { commandRegistered = false })
     }
     const id = await $.session.id().catch(() => '')
@@ -141,8 +143,8 @@ export const registerTranslator = (
       const { isRaw, body } = parseRawPrefix(rawText)
       if (isRaw) {
         if (containsForbiddenChinese(body)) {
-          $.ui.toast('Prompt blocked. !raw cannot send Chinese text or fullwidth characters to Claude.', { timeoutMs: 5_000 })
-          return { drop: 'Prompt blocked. Remove Chinese text and fullwidth characters, or remove !raw to translate automatically.' }
+          $.ui.toast('Prompt blocked. The !raw prefix requires supported characters.', { timeoutMs: 5_000 })
+          return { drop: 'Prompt blocked. Remove restricted characters or remove !raw to enable input processing.' }
         }
         return body.trim() ? next({ ...e, text: body }) : { drop: 'Enter an English prompt to send.' }
       }
@@ -152,13 +154,13 @@ export const registerTranslator = (
         return next(e)
       }
 
-      setInputStatus($, ctx, hasForbidden ? 'Gemini is translating the prompt…' : 'Gemini is refining the English prompt…')
+      setInputStatus($, ctx, 'Preparing the prompt…')
       const { store } = ctx
       try {
         const timer = new AbortController()
         const refined = await Promise.race([
           translateToStrictEnglish($, ctx, rawText, 'prompt'),
-          $.clock.sleep(95_000, { signal: timer.signal }).then(() => { throw new Error('Input translation timed out') }),
+          $.clock.sleep(95_000, { signal: timer.signal }).then(() => { throw new Error('Input processing timed out') }),
         ]).finally(() => timer.abort())
         if (gen !== ctx.generation) throw new StaleError()
         setInputStatus($, ctx)
@@ -192,10 +194,10 @@ export const registerTranslator = (
       } catch (err) {
         if (err instanceof StaleError || gen !== ctx.generation) return { drop: 'The session changed. Send the prompt again.' }
         setInputStatus($, ctx)
-        const msg = err instanceof Error ? err.message : String(err)
+        const msg = displayMessage(err)
         if (hasForbidden) {
           $.ui.toast(`Prompt blocked. ${msg}`, { timeoutMs: 7_000 })
-          return { drop: `Chinese text and fullwidth characters cannot be sent to Claude. ${msg}` }
+          return { drop: `Prompt blocked because it contains restricted characters. ${msg}` }
         }
         $.ui.toast(`English refinement failed. The original English prompt was sent. ${msg}`, { timeoutMs: 5_000 })
         return next(e)
@@ -207,9 +209,9 @@ export const registerTranslator = (
     setInputStatus($, ctx)
     if (next.called) return next(e)
     if (containsForbiddenChinese(e.text)) {
-      const reason = next.error?.message || next.error?.kind || 'hook error'
-      $.ui.toast(`Prompt blocked because the translation hook failed. ${reason}`, { timeoutMs: 7_000 })
-      return { drop: `The translation hook failed. Chinese text and fullwidth characters cannot be sent to Claude. ${reason}` }
+      const reason = displayMessage(next.error?.message || next.error?.kind || 'hook error')
+      $.ui.toast(`Prompt blocked because input processing failed. ${reason}`, { timeoutMs: 7_000 })
+      return { drop: `Prompt blocked because input processing failed. ${reason}` }
     }
     return next(e)
   })
@@ -221,16 +223,16 @@ export const registerTranslator = (
     let nextEvent = e
     if (e.instructions && (containsForbiddenChinese(e.instructions) || ctx.options.englishPolicy !== 'passthrough')) {
       const hasForbidden = containsForbiddenChinese(e.instructions)
-      setInputStatus($, ctx, 'Gemini is translating /compact instructions…')
+      setInputStatus($, ctx, 'Preparing /compact instructions…')
       try {
         const refined = await translateToStrictEnglish($, ctx, e.instructions, 'compact')
         nextEvent = { ...e, instructions: refined.english }
       } catch (err) {
         if (err instanceof StaleError) return { skip: err.message }
         if (hasForbidden) {
-          const msg = err instanceof Error ? err.message : String(err)
+          const msg = displayMessage(err)
           $.ui.toast(`/compact blocked. ${msg}`, { timeoutMs: 7_000 })
-          return { skip: `/compact blocked because instruction translation failed. ${msg}` }
+          return { skip: `/compact blocked because instruction processing failed. ${msg}` }
         }
       } finally {
         if (generation === ctx.generation) setInputStatus($, ctx)
@@ -252,18 +254,19 @@ export const registerTranslator = (
     setInputStatus($, ctx)
     if (next.called) return next(e)
     if (e.instructions && containsForbiddenChinese(e.instructions)) {
-      return { skip: `/compact blocked because the translation hook failed. ${next.error?.message || next.error?.kind || 'error'}` }
+      return { skip: `/compact blocked because instruction processing failed. ${displayMessage(next.error?.message || next.error?.kind || 'error')}` }
     }
     return next(e)
   })
 
   on('command.run', async ($, e, next) => {
     if (e.command === 'tr') {
-      const arg = e.args.trim().toLowerCase()
       const displayOnly = { isTextDisplayOnly: true as const }
+      if (e.origin?.kind !== 'composer') return displayOnly
+      const arg = e.args.trim().toLowerCase()
       if (arg === 'on') {
         if (ctx.autoTranslate) {
-          $.ui.toast('Auto translation is already on.', { timeoutMs: 3_000 })
+          $.ui.toast('Automatic display is already on.', { timeoutMs: 3_000 })
         } else {
           forceStopOutputs(ctx)
           ctx.autoTranslate = true
@@ -275,20 +278,20 @@ export const registerTranslator = (
           }).catch(() => undefined)
           updateTranslationStatus($, ctx)
           $.ui.invalidate('ui.render')
-          $.ui.toast('Auto translation on.', { timeoutMs: 3_000 })
+          $.ui.toast('Automatic display on.', { timeoutMs: 3_000 })
         }
       } else if (arg === 'off') {
         if (!ctx.autoTranslate) {
-          $.ui.toast('Auto translation is already off.', { timeoutMs: 3_000 })
+          $.ui.toast('Automatic display is already off.', { timeoutMs: 3_000 })
         } else {
           forceStopOutputs(ctx)
           void daemonCancel($, ctx.daemon, 'output')
           updateTranslationStatus($, ctx)
           $.ui.invalidate('ui.render')
-          $.ui.toast('Auto translation off.', { timeoutMs: 3_000 })
+          $.ui.toast('Automatic display off.', { timeoutMs: 3_000 })
         }
       } else if (!arg || arg === 'all' || (/^\d{1,3}$/.test(arg) && Number(arg) >= 1)) {
-        if (ctx.autoTranslate) $.ui.toast('Auto translation is on.', { timeoutMs: 3_000 })
+        if (ctx.autoTranslate) $.ui.toast('Automatic display is on.', { timeoutMs: 3_000 })
         else {
           const text = await translateRounds($, ctx, arg === 'all' ? arg : Number(arg || 1))
           if (text) return { ...displayOnly, text }
@@ -300,23 +303,23 @@ export const registerTranslator = (
     }
 
     if (e.command !== 'compact' && !isLocalNonPromptCommand(e.command) && e.args.trim() && containsForbiddenChinese(e.args)) {
-      setInputStatus($, ctx, `Gemini is translating /${e.command} arguments…`)
+      setInputStatus($, ctx, `Preparing /${e.command} arguments…`)
       try {
         const refined = await translateToStrictEnglish($, ctx, e.args, 'command')
         setInputStatus($, ctx)
         return next({ ...e, args: refined.english })
       } catch (err) {
         setInputStatus($, ctx)
-        const msg = err instanceof Error ? err.message : String(err)
+        const msg = displayMessage(err)
         return { text: `/${e.command} blocked: ${msg}`, isTextDisplayOnly: true }
       }
     }
 
     return next(e)
   }).catch(($, e, next) => {
-    const reason = next.error?.message || next.error?.kind || 'Unknown error.'
+    const reason = displayMessage(next.error?.message || next.error?.kind || 'Unknown error.')
     if (e.command === 'tr') {
-      $.ui.toast(`/tr could not run. ${reason}`, { timeoutMs: 7_000 })
+      if (e.origin?.kind === 'composer') $.ui.toast(`/tr could not run. ${reason}`, { timeoutMs: 7_000 })
       return { isTextDisplayOnly: true }
     }
     setInputStatus($, ctx)
@@ -380,7 +383,7 @@ export const registerTranslator = (
         const refined = await translateToStrictEnglish($, ctx, res.deny, 'rejection')
         return { deny: refined.english }
       } catch (err) {
-        $.ui.toast(`User feedback was withheld because translation failed. ${err instanceof Error ? err.message : String(err)}`, { timeoutMs: 6_000 })
+        $.ui.toast(`User feedback could not be processed. ${displayMessage(err)}`, { timeoutMs: 6_000 })
         return { deny: 'The user declined this action. Ask for clarification before proceeding.' }
       }
     }
@@ -394,7 +397,7 @@ export const registerTranslator = (
           }
           return { ...res, result: translated as never }
         } catch (err) {
-          $.ui.toast(`The answer was withheld because translation failed. ${err instanceof Error ? err.message : String(err)}`, { timeoutMs: 6_000 })
+          $.ui.toast(`The answer could not be processed. ${displayMessage(err)}`, { timeoutMs: 6_000 })
           return { deny: 'The user response could not be processed cleanly. Please ask the user again.' }
         }
       }

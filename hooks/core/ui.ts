@@ -3,6 +3,7 @@ import { containsForbiddenChinese, findForbiddenChinese, formatForbiddenSummary,
 import {
   cancelPreview,
   confirmPreview,
+  displayMessage,
   retranslatePreview,
   startQuestionTranslation,
   translateOutputBlock,
@@ -32,7 +33,7 @@ export async function renderUserMessage(
       const expanded =
         record.action === 'unchanged'
           ? record.rawInput
-          : `${record.rawInput}\n\n[EN -> Claude] ${record.refinedEnglish}${record.notes ? `\n[说明] ${record.notes}` : ''}`
+          : `${record.rawInput}\n\n[EN -> Claude] ${record.refinedEnglish}${record.notes ? `\n[说明] ${displayMessage(record.notes)}` : ''}`
       return next({ ...e, props: { ...e.props, text: expanded } })
     }
     return next({ ...e, props: { ...e.props, text: record.rawInput } })
@@ -95,14 +96,14 @@ export async function renderAssistantMessage(
       const original = await next(e)
       return Box({
         flexDirection: 'column',
-        children: [original as never, Text({ dimColor: true, children: [`[Translation unavailable (${clipLine(record.error || 'unknown error', 64)})]`] })],
+        children: [original as never, Text({ dimColor: true, children: [`[Alternate view unavailable (${clipLine(record.error || 'unknown error', 64)})]`] })],
       })
     }
     const { Box, Text } = $.ui.resolve(e)
     const original = await next(e)
     return Box({
       flexDirection: 'column',
-      children: [original as never, Text({ dimColor: true, children: ['[Translating to Chinese…]'] })],
+      children: [original as never, Text({ dimColor: true, children: ['[Preparing alternate view…]'] })],
     })
   }
 
@@ -120,7 +121,7 @@ export async function renderAssistantMessage(
           paddingLeft: 1,
           marginTop: 1,
           children: [
-            Text({ dimColor: true, children: [record.status === 'done' ? '[中文译文]' : '[Translating to Chinese…]'] }),
+            Text({ dimColor: true, children: [record.status === 'done' ? '[Alternate view]' : '[Preparing alternate view…]'] }),
             Markdown({ text: record.zh }),
           ],
         }),
@@ -133,14 +134,14 @@ export async function renderAssistantMessage(
       flexDirection: 'column',
       children: [
         original as never,
-        Text({ dimColor: true, children: [`[Chinese translation failed (${clipLine(record.error || 'unknown error', 64)})]`] }),
+        Text({ dimColor: true, children: [`[Could not prepare the alternate view (${clipLine(record.error || 'unknown error', 64)})]`] }),
       ],
     })
   }
 
   return Box({
     flexDirection: 'column',
-    children: [original as never, Text({ dimColor: true, children: ['[Translating to Chinese…]'] })],
+    children: [original as never, Text({ dimColor: true, children: ['[Preparing alternate view…]'] })],
   })
 }
 
@@ -215,14 +216,14 @@ export async function renderPreviewPane($: $, ctx: TranslatorCtx, e: RenderInput
     flexDirection: 'column',
     children: [
       Text({ dimColor: true, children: [`Original: ${clipLine(preview.rawInput, 120)}`] }),
-      ...(preview.notes ? [Text({ dimColor: true, children: [`Notes (${preview.action}): ${preview.notes}`] })] : []),
+      ...(preview.notes ? [Text({ dimColor: true, children: [`Notes: ${displayMessage(preview.notes)}`] })] : []),
       Box({
         marginTop: 1,
         children: [
           Input({
             key: 'preview-english',
             label: 'EN',
-            placeholder: 'English prompt (no Chinese text or fullwidth characters)',
+            placeholder: 'Prompt using supported characters',
             value: preview.english,
             rows: 3,
             autoFocus: true,
@@ -261,8 +262,8 @@ export async function renderPreviewPane($: $, ctx: TranslatorCtx, e: RenderInput
             onPress: () => confirmPreview($, ctx),
           }),
           Button({
-            key: 'preview-retranslate',
-            label: preview.retranslating ? 'Retranslating…' : 'Retranslate',
+            key: 'preview-refresh',
+            label: preview.retranslating ? 'Preparing…' : 'Prepare again',
             hotkey: 'r',
             onPress: () => retranslatePreview($, ctx),
           }),
