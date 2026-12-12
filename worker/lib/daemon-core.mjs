@@ -215,7 +215,7 @@ export class TranslatorCoordinator {
       lane,
       backend => backend[method]({ ...req, conversation, signal: current }, onDelta),
       current,
-      () => onDelta?.(null),
+      method === 'translateOutput' ? () => onDelta?.(null) : undefined,
     ), { priority: method === 'translateInput', signal, conversation: req.conversation })
   }
 
@@ -251,11 +251,17 @@ export class TranslatorCoordinator {
     const translateGroup = async group => {
       if (!group.length) return
       const tagged = group.map(({ englishText }, index) => ({ id: String(index), englishText }))
-      const { items } = await this.dispatch('translateBatch', { ...req, blocks: tagged }, signal)
+      const delivered = new Set()
+      const emit = (id, zh) => {
+        const block = group[Number(id)]
+        if (!block || !zh?.trim() || delivered.has(id)) return
+        delivered.add(id)
+        onItem({ id: block.id, zh })
+      }
+      const { items } = await this.dispatch('translateBatch', { ...req, blocks: tagged }, signal, emit)
+      for (const [id, zh] of items) emit(id, zh)
       for (const [index, block] of group.entries()) {
-        const zh = items.get(String(index))
-        if (zh) onItem({ id: block.id, zh })
-        else await translateOne(block)
+        if (!delivered.has(String(index))) await translateOne(block)
       }
     }
     let group = []

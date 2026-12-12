@@ -43,3 +43,46 @@ test('agy revision uses the same nonce as the first attempt', async () => {
   }
   assert.equal((await agy.translateInput({ text: '修复' })).english, 'Fix this')
 })
+
+import { GeminiApiBackend } from '../worker/lib/gemini-api-backend.mjs'
+import { TranslatorCoordinator } from '../worker/lib/daemon-core.mjs'
+
+test('agy and Gemini deliver each closed batch block before the model finishes', async () => {
+  for (const backend of [new AgyBackend(), new GeminiApiBackend()]) {
+    const blocks = ['a', 'b', 'c'].map(id => ({ id, englishText: id }))
+    const received = []
+    function stream(prompt, push) {
+      const tag = /<(b_\w+) id=/.exec(prompt)[1]
+      let rawText = ''
+      for (let i = 0; i < 3; i++) {
+        const chunk = `<${tag} id="${i}">译${i}</${tag}>`
+        rawText += chunk
+        push(chunk)
+        assert.equal(received.length, i + 1)
+      }
+      return { rawText, text: rawText }
+    }
+    if (backend.name === 'agy') backend.runTask = async (prompt, _, push) => stream(prompt, push)
+    else backend.callStreamGenerate = async ({ contents }, push) => stream(contents.at(-1).parts[0].text, push)
+    const coordinator = new TranslatorCoordinator({ backend: backend.name }, { agyBackend: backend, geminiBackend: backend })
+    await coordinator.translateBatch({ blocks }, undefined, item => received.push(item.id))
+    assert.deepEqual(received, ['a', 'b', 'c'])
+  }
+})
+
+test('only missing batch entries are sent individually', async () => {
+  const agyBackend = {
+    translateBatch: async (_, emit) => {
+      emit('0', '一')
+      return { items: new Map([['0', '一']]) }
+    },
+    translateOutput: async ({ englishText }) => {
+      assert.equal(englishText, 'two')
+      return { zh: '二' }
+    },
+  }
+  const coordinator = new TranslatorCoordinator({}, { agyBackend })
+  const received = []
+  await coordinator.translateBatch({ blocks: [{ id: 'x', englishText: 'one' }, { id: 'y', englishText: 'two' }] }, undefined, item => received.push(item.zh))
+  assert.deepEqual(received, ['一', '二'])
+})

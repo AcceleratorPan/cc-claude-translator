@@ -189,6 +189,19 @@ export function parseOutputBatchResponse(rawText, nonce) {
   return items
 }
 
+export function batchChunkHandler(nonce, onItem) {
+  const close = `</b_${nonce}>`
+  let buffer = ''
+  return chunk => {
+    buffer += chunk
+    const end = buffer.lastIndexOf(close)
+    if (end < 0) return
+    const complete = buffer.slice(0, end + close.length)
+    buffer = buffer.slice(complete.length)
+    for (const [id, zh] of parseOutputBatchResponse(complete, nonce)) onItem?.(id, zh)
+  }
+}
+
 function stripOuterFence(text) {
   const trimmed = String(text ?? '').trim()
   const match = /^```(?:json|markdown|md|text)?\s*\n([\s\S]*?)\n```$/i.exec(trimmed)

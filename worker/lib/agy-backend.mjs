@@ -5,6 +5,7 @@ import { AcpClient, assertCompliantAgyModel, buildTranslatorAgyArgs } from './ac
 import { ConversationContext } from './conversation.mjs'
 import { classifyError } from './errors.mjs'
 import {
+  batchChunkHandler,
   buildInputRefinePrompt,
   buildOutputBatchPrompt,
   buildOutputTranslatePrompt,
@@ -436,9 +437,9 @@ export class AgyBackend {
     return this.runTask(null, req)
   }
 
-  async translateBatch(req) {
+  async translateBatch(req, onItem) {
     const nonce = makeNonce()
-    const { rawText } = await this.runTask(buildOutputBatchPrompt(req.blocks, nonce), req)
+    const { rawText } = await this.runTask(buildOutputBatchPrompt(req.blocks, nonce), req, batchChunkHandler(nonce, onItem))
     const items = parseOutputBatchResponse(rawText, nonce)
     for (const block of req.blocks) {
       if (items.has(block.id)) this.conversation.deliveredText('assistant', block.englishText)

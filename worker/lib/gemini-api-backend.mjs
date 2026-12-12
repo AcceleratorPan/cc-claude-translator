@@ -1,6 +1,7 @@
 import { ConversationContext, excerpt } from './conversation.mjs'
 import { classifyError } from './errors.mjs'
 import {
+  batchChunkHandler,
   buildInputRefinePrompt,
   buildOutputBatchPrompt,
   buildOutputTranslatePrompt,
@@ -375,10 +376,10 @@ export class GeminiApiBackend {
     return { ok: true }
   }
 
-  async translateBatch(req) {
+  async translateBatch(req, onItem) {
     const nonce = makeNonce()
     return this.runTask(req, async send => {
-      const { text } = await send(buildOutputBatchPrompt(req.blocks, nonce))
+      const { text } = await send(buildOutputBatchPrompt(req.blocks, nonce), {}, batchChunkHandler(nonce, onItem))
       const items = parseOutputBatchResponse(text, nonce)
       const translatedOutputs = req.blocks.filter(block => items.has(block.id)).map(block => block.englishText)
       return { items, translatedOutputs }
