@@ -90,15 +90,20 @@ export class BilingualStore {
 
   pruneToMessages(messages: readonly { role: string; text: string }[]) {
     const liveUserHashes = new Set<string>()
+    const userTexts: string[] = []
     const liveAssistantHashes = new Set<string>()
     for (const msg of messages) {
       if (!msg.text?.trim()) continue
       const h = hashTextCached(msg.text)
-      if (msg.role === 'user') liveUserHashes.add(h)
-      else if (msg.role === 'assistant') liveAssistantHashes.add(h)
+      if (msg.role === 'user') {
+        liveUserHashes.add(h)
+        userTexts.push(msg.text)
+      } else if (msg.role === 'assistant') liveAssistantHashes.add(h)
     }
-    for (const hash of [...this.inputs.keys()]) {
-      if (!liveUserHashes.has(hash)) this.inputs.delete(hash)
+    for (const [hash, record] of this.inputs) {
+      if (!liveUserHashes.has(hash) && !userTexts.some(text => text.includes(record.refinedEnglish))) {
+        this.inputs.delete(hash)
+      }
     }
     for (const hash of [...this.outputs.keys()]) {
       if (!liveAssistantHashes.has(hash)) this.outputs.delete(hash)

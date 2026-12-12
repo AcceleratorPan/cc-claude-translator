@@ -39,3 +39,14 @@ test('a burst of saves writes one snapshot after 800ms', async () => {
   assert.equal(writes.length, 1)
   assert.equal(writes[0].outputs.length, 10)
 })
+
+test('rewind retains English prompts inside user rows with attachments', () => {
+  const store = new BilingualStore()
+  store.setInput({ hash: 'kept', refinedEnglish: 'Inspect the screenshot.' })
+  store.setInput({ hash: 'gone', refinedEnglish: 'Different prompt' })
+  store.pruneToMessages([
+    { role: 'user', text: '[image]\nInspect the screenshot.\n[attachment]' },
+    { role: 'assistant', text: 'Different prompt' },
+  ])
+  assert.deepEqual([...store.inputs.keys()], ['kept'])
+})
