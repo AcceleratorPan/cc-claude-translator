@@ -299,3 +299,12 @@ test('local display groups full lines and does not split surrogate pairs in a lo
   assert.equal(parts.join(''), text)
   assert.ok(parts.every(part => part.length <= 1000 && part.isWellFormed()))
 })
+
+test('dialog code exemption stays inside each answer and preserves multiline fences', async () => {
+  const { call, requests } = host({ prewarm: 'off' })
+  await call('session.start')
+  const answers = { a: 'Use `', b: '修改', c: '`', code: '~~~js\n// 注释\n~~~' }
+  const result = await call('tool.call', { tool: 'AskUserQuestion' }, () => ({ result: { answers } }))
+  assert.deepEqual(result.result.answers, { ...answers, b: 'Fix it.' })
+  assert.deepEqual(requests.map(r => r.text), ['修改'])
+})

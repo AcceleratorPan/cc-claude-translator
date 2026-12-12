@@ -62,6 +62,12 @@ function blockedCommand({ command, text }: Args<'prompt.submit'>) {
   return command && (command.name === 'tr' || restrictedInput(command.name) || restrictedInput(command.args) || restrictedInput(text))
 }
 
+function restrictedAnswer(value: unknown): boolean {
+  if (typeof value === 'string') return restrictedInput(value)
+  return !!value && typeof value === 'object' &&
+    Object.entries(value).some(([key, item]) => restrictedInput(key) || restrictedAnswer(item))
+}
+
 type Append = Args<'session.append'>
 
 async function prepareUserRow($: $, e: Append, ctx?: TranslatorCtx): Promise<Append> {
@@ -513,11 +519,10 @@ export const registerTranslator = (
       }
     }
     if ('result' in res && res.result !== undefined) {
-      const serialized = JSON.stringify(res.result)
-      if (restrictedInput(serialized) || (res.text && restrictedInput(res.text))) {
+      if (restrictedAnswer(res.result) || (res.text && restrictedInput(res.text))) {
         try {
           const translated = await translateStringsDeep($, ctx, res.result, kind, originals)
-          if (generation !== ctx.generation || restrictedInput(JSON.stringify(translated))) {
+          if (generation !== ctx.generation || restrictedAnswer(translated)) {
             return { deny: 'The user response could not be processed cleanly. Please ask the user again.' }
           }
           // Returning the host's ref would restore its original model-facing blocks.
