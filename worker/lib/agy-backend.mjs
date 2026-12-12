@@ -164,17 +164,18 @@ export class AgyBackend {
     let usedCompoundModel = false
 
     const requestedModel = assertCompliantAgyModel(this.requestedModel)
+    const explicitEffort = this.requestedEffort !== 'inherit' ? this.requestedEffort : undefined
     if (requestedModel) {
       const availableModels = openRes?.models?.availableModels
       const compound = Array.isArray(availableModels)
         ? availableModels.some(m => m?.modelId === requestedModel)
         : cached?.usedCompound ?? false
-      const currentModel = compound ? currentModelId : currentBaseModel ?? currentModelId
+      const currentModel = compound ? currentModelId ?? currentBaseModel : currentBaseModel ?? currentModelId
       const compoundEffort = compound ? COMPOUND_EFFORT_RE.exec(requestedModel)?.[1]?.toLowerCase() : undefined
-      if (requestedModel === currentModel && (!compoundEffort || !effectiveEffort || compoundEffort === effectiveEffort)) {
+      if (requestedModel === currentModel && (explicitEffort || !compoundEffort || !effectiveEffort || compoundEffort === effectiveEffort)) {
         usedCompoundModel = compound
         effectiveModel = requestedModel
-        effectiveEffort = compoundEffort ?? effectiveEffort
+        effectiveEffort ??= compoundEffort
       } else {
         try {
           const res = compound
@@ -198,7 +199,6 @@ export class AgyBackend {
       }
     }
 
-    const explicitEffort = this.requestedEffort && this.requestedEffort !== 'inherit' ? this.requestedEffort : undefined
     const effortConfigId = effortOption(configOptions)?.id ?? cached?.effortConfigId ?? 'thought_level'
     if (explicitEffort && explicitEffort !== effectiveEffort) {
       try {

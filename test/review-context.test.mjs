@@ -137,3 +137,21 @@ test('a provider change seeds the destination with recent context in both direct
   await coordinator.translateInput({ conversation, text: '再比较一次' })
   assert.ok(apiPrompt.includes('Next step.'))
 })
+
+test('a cached compound model respects a matching explicit effort on rotation', async () => {
+  const agyModel = 'gemini-4-hydrogen-medium'
+  const agy = new AgyBackend({ agyModel, agyEffort: 'low' })
+  const calls = []
+  const client = { request: async method => calls.push(method) }
+  const configOptions = [
+    { id: 'model', currentValue: agyModel },
+    { id: 'thought_level', currentValue: 'low' },
+    { id: 'mode', currentValue: 'plan' },
+  ]
+  await agy.applySessionConfig(client, 'one', {
+    models: { currentModelId: agyModel, availableModels: [{ modelId: agyModel }] }, configOptions,
+  })
+  await agy.applySessionConfig(client, 'two', { configOptions })
+  assert.deepEqual(calls, [])
+  assert.equal(agy.getStatus().effort, 'low')
+})
