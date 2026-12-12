@@ -15,7 +15,7 @@ function staleConversation() {
 }
 
 function createLane(config, agy = new AgyBackend(config), gemini = new GeminiApiBackend(config)) {
-  return { agy, gemini, queue: [], running: false, active: null, pendingClose: false }
+  return { agy, gemini, queue: [], running: false, active: null, pendingClose: false, lastUsedAt: Date.now(), idleTimer: null }
 }
 
 export class TranslatorCoordinator {
@@ -93,6 +93,7 @@ export class TranslatorCoordinator {
       lane = this.parallel ??= createLane({ ...this.config, agyCwd: undefined })
       if (conversation) conversation = conversation.parallel ??= new ConversationContext(conversation.id, this.config)
     }
+    clearTimeout(lane.idleTimer)
     return new Promise((resolve, reject) => {
       const item = { task, resolve, reject, priority, signal, conversation }
       const firstLowerPriority = lane.queue.findIndex(pending => pending.priority > priority)
@@ -140,6 +141,15 @@ export class TranslatorCoordinator {
       }
     } finally {
       lane.running = false
+      lane.lastUsedAt = Date.now()
+      if (lane === this.parallel && !lane.queue.length && !this.closed) {
+        clearTimeout(lane.idleTimer)
+        lane.idleTimer = setTimeout(async () => {
+          if (lane !== this.parallel || lane.running || lane.queue.length) return
+          this.parallel = null
+          await Promise.allSettled([lane.agy.close(), lane.gemini.close()])
+        }, 5 * 60_000).unref()
+      }
     }
   }
 
@@ -338,6 +348,7 @@ export class TranslatorCoordinator {
 
   async close() {
     this.closed = true
+    clearTimeout(this.parallel?.idleTimer)
     this.cancel()
     await Promise.allSettled(this.lanes.flatMap(lane => [lane.agy.close(), lane.gemini.close()]))
   }

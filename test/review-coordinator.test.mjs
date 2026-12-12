@@ -54,3 +54,24 @@ test('quota failure retries agy only on a fresh request after each cooldown', as
   assert.equal(coordinator.activeBackendName, 'agy')
   assert.equal(coordinator.failoverInfo, null)
 })
+
+test('parallel lane closes after five idle minutes, restarting its timer on use', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const coordinator = new TranslatorCoordinator()
+  const busy = Promise.withResolvers()
+  const active = coordinator.enqueue(() => busy.promise)
+  let closed = 0
+  const use = () => coordinator.enqueue(async (_, lane) => {
+    lane.agy.close = async () => { closed++ }
+  }, { priority: 1 })
+  await use()
+  t.mock.timers.tick(240_000)
+  await use()
+  t.mock.timers.tick(60_000)
+  assert.ok(coordinator.parallel)
+  t.mock.timers.tick(240_000)
+  assert.equal(coordinator.parallel, null)
+  assert.equal(closed, 1)
+  busy.resolve()
+  await active
+})
