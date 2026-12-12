@@ -75,3 +75,18 @@ test('parallel lane closes after five idle minutes, restarting its timer on use'
   busy.resolve()
   await active
 })
+
+test('an individually cancelled input leaves the queue before the active input finishes', async () => {
+  const coordinator = new TranslatorCoordinator()
+  const busy = Promise.withResolvers()
+  const active = coordinator.enqueue(() => busy.promise, { priority: 0 })
+  const cancel = new AbortController()
+  const aborted = coordinator.enqueue(() => assert.fail(), { priority: 0, signal: cancel.signal })
+  const kept = coordinator.enqueue(() => 'kept', { priority: 0 })
+  cancel.abort()
+  assert.equal(coordinator.main.queue.length, 1)
+  await assert.rejects(aborted, { errorCode: 'CANCELLED' })
+  busy.resolve()
+  await active
+  assert.equal(await kept, 'kept')
+})

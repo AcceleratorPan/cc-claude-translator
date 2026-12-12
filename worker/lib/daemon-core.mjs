@@ -87,6 +87,7 @@ export class TranslatorCoordinator {
   enqueue(task, { priority = 2, signal, conversation } = {}) {
     if (this.closed) return Promise.reject(new Error('translator daemon is shutting down'))
     if (conversation?.closed) return Promise.reject(staleConversation())
+    if (signal?.aborted) return Promise.reject(cancellation())
     let lane = this.main
     // Keep a single warm session until input or a question overlaps an output. Never replay a paid turn.
     if (priority < 2 && lane.active?.priority === 2) {
@@ -95,7 +96,12 @@ export class TranslatorCoordinator {
     }
     clearTimeout(lane.idleTimer)
     return new Promise((resolve, reject) => {
-      const item = { task, resolve, reject, priority, signal, conversation }
+      const abortQueued = () => {
+        lane.queue.splice(lane.queue.indexOf(item), 1)
+        reject(cancellation())
+      }
+      const item = { task, resolve, reject, priority, signal, conversation, abortQueued }
+      signal?.addEventListener('abort', abortQueued, { once: true })
       const firstLowerPriority = lane.queue.findIndex(pending => pending.priority > priority)
       if (firstLowerPriority === -1) lane.queue.push(item)
       else lane.queue.splice(firstLowerPriority, 0, item)
@@ -115,10 +121,7 @@ export class TranslatorCoordinator {
           continue
         }
         const item = lane.queue.shift()
-        if (item.signal?.aborted) {
-          item.reject(cancellation())
-          continue
-        }
+        item.signal?.removeEventListener('abort', item.abortQueued)
         const controller = new AbortController()
         const abort = () => {
           if (controller.signal.aborted) return
@@ -318,6 +321,7 @@ export class TranslatorCoordinator {
       if (scope === 'all' || lane.active?.priority === 2) lane.active?.abort()
       lane.queue = lane.queue.filter(item => {
         if (scope === 'output' && item.priority < 2) return true
+        item.signal?.removeEventListener('abort', item.abortQueued)
         item.reject(cancellation())
         return false
       })

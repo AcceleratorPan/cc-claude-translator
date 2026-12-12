@@ -94,7 +94,7 @@ export function listenUnixSocket(socketPath, token, onRequest) {
       if (response.destroyed) return
       const data = body ? JSON.parse(body) : {}
       const url = request.url?.split('?')[0] ?? '/'
-      await onRequest({ method: request.method ?? 'GET', url, data, reply, stream, signal: controller.signal })
+      await onRequest({ method: request.method ?? 'GET', url, data, reply, stream, controller, signal: controller.signal })
     } catch (err) {
       if (!started) {
         reply(500, { ok: false, errorCode: 'INTERNAL_ERROR', message: err instanceof Error ? err.message : String(err) })

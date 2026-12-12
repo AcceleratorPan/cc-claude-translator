@@ -67,7 +67,7 @@ async function main() {
     void shutdown(0)
   })
 
-  server = listenUnixSocket(socketPath, init.token, async ({ method, url, data, reply, stream, signal }) => {
+  server = listenUnixSocket(socketPath, init.token, async ({ method, url, data, reply, stream, controller, signal }) => {
     if (url === '/status' && method === 'GET') {
       return reply(200, { ok: true, status: coordinator.getStatus() })
     }
@@ -111,11 +111,7 @@ async function main() {
     }
 
     const { requestId } = req
-    if (requestId) {
-      const controller = new AbortController()
-      requests.set(requestId, controller)
-      signal = AbortSignal.any([signal, controller.signal])
-    }
+    if (requestId) requests.set(requestId, controller)
     try {
       if (url === '/translate-output-batch' || (url === '/translate-output' && req.stream)) {
         stream.start(200)
