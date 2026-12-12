@@ -215,7 +215,12 @@ export function parseInputRefineResponse(rawText, { originalText = '', format = 
 
   if (format === 'json') {
     const cleaned = stripOuterFence(rawText)
-    const parsed = JSON.parse(cleaned)
+    let parsed
+    try {
+      parsed = JSON.parse(cleaned)
+    } catch {
+      parsed = { english: cleaned }
+    }
     if (!parsed || typeof parsed.english !== 'string') {
       throw new Error('Gemini API returned invalid JSON schema for input refinement')
     }

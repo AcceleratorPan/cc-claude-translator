@@ -155,7 +155,7 @@ test('parseInputRefineResponse handles XML tags, JSON, unchanged verbatim, auto 
   assert.equal(mixedLeaked.forbidden.length, 2)
   assert.match(mixedLeaked.forbiddenSummary, /U\+767B/)
   assert.doesNotMatch(mixedLeaked.forbiddenSummary, /U\+FF0C/)
-  assert.throws(() => parseInputRefineResponse('Translator explanation outside tags'), SyntaxError)
+  assert.equal(parseInputRefineResponse('Plain text').english, 'Plain text')
   assert.equal(parseInputRefineResponse('{"english":"Clean structured response."}').english, 'Clean structured response.')
 
 })

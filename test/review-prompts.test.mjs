@@ -86,3 +86,12 @@ test('only missing batch entries are sent individually', async () => {
   await coordinator.translateBatch({ blocks: [{ id: 'x', englishText: 'one' }, { id: 'y', englishText: 'two' }] }, undefined, item => received.push(item.zh))
   assert.deepEqual(received, ['一', '二'])
 })
+
+test('plain drafts use the same action and redline checks as tagged drafts', () => {
+  const english = 'Fix the bug in foo.ts'
+  const result = parseInputRefineResponse(english, { originalText: '修复 foo.ts 的 bug' })
+  assert.equal(result.english, english)
+  assert.equal(result.action, 'translated')
+  assert.equal(parseInputRefineResponse(english, { originalText: english }).action, 'unchanged')
+  assert.ok(parseInputRefineResponse('修复 foo.ts').needsRevision)
+})
