@@ -41,6 +41,8 @@ export type TranslatorCtx = {
   conversationId: string
   generation: number
   outputEpoch: number
+  outputQueue: { hash: string; text: string; isSummary?: boolean }[]
+  outputPumpRunning: boolean
   activeOutputStep?: { epoch: number }
   autoTranslate: boolean
   submitChain: Promise<unknown>
@@ -76,6 +78,8 @@ export class StaleError extends Error {
 export function forceStopOutputs(ctx: TranslatorCtx) {
   ctx.autoTranslate = false
   ctx.outputEpoch++
+  ctx.outputQueue.length = 0
+  ctx.outputPumpRunning = false
   for (const [hash, record] of ctx.store.outputs) {
     if (record.status === 'pending' || record.status === 'streaming') ctx.store.outputs.delete(hash)
   }
@@ -229,6 +233,38 @@ export async function translateToStrictEnglish(
   }
 }
 
+export function enqueueOutput($: $, ctx: TranslatorCtx, text: string, isSummary?: boolean) {
+  const hash = hashText(text)
+  ctx.store.setOutput({ hash, english: text, isSummary, zh: '', status: 'pending', ts: Date.now() })
+  ctx.outputQueue.push({ hash, text, isSummary })
+  if (!ctx.outputPumpRunning) void pumpOutputs($, ctx)
+}
+
+async function pumpOutputs($: $, ctx: TranslatorCtx) {
+  const { outputEpoch: epoch, outputQueue } = ctx
+  ctx.outputPumpRunning = true
+  try {
+    while (epoch === ctx.outputEpoch && outputQueue.length) {
+      const first = outputQueue.shift()!
+      const group = [first]
+      let length = first.text.length
+      while (outputQueue.length && length + outputQueue[0]!.text.length <= 12_000) {
+        const block = outputQueue.shift()!
+        length += block.text.length
+        group.push(block)
+      }
+      if (group.length === 1) {
+        await translateOutputBlock($, ctx, first.text, { isSummary: first.isSummary, classicSync: false, epoch })
+      } else {
+        const blocks = group.map(({ hash, text }) => ({ id: hash, englishText: text }))
+        await translateBatch($, ctx, new Map(blocks.map(block => [block.id, block])))
+      }
+    }
+  } finally {
+    if (epoch === ctx.outputEpoch) ctx.outputPumpRunning = false
+  }
+}
+
 export async function translateOutputBlock(
   $: $,
   ctx: TranslatorCtx,
@@ -245,7 +281,7 @@ export async function translateOutputBlock(
   if (running) return running
 
   const record = { hash, english: englishText, isSummary: opts.isSummary, ts: Date.now() }
-  store.setOutput({ ...record, zh: '', status: 'pending' })
+  if (existing?.status !== 'pending') store.setOutput({ ...record, zh: '', status: 'pending' })
 
   const job = (async () => {
     try {
@@ -334,6 +370,21 @@ export async function translateRounds($: $, ctx: TranslatorCtx, count: number | 
   }
   const translated = new Map<string, string>()
   const classic = ctx.knownFullscreen === false
+  const job = translateBatch($, ctx, pending, rows, translated)
+  if (!classic) {
+    $.ui.toast(`Preparing ${blocks.length} blocks…`, { timeoutMs: 3_000 })
+    return
+  }
+  await job
+  if (current()) return selected.flatMap(({ id }) => translated.get(id) ?? []).join('\n\n---\n\n')
+}
+
+function translateBatch(
+  $: $, ctx: TranslatorCtx, pending: Map<string, BatchBlock>, rows?: SessionMessage[], translated?: Map<string, string>,
+) {
+  const { store, outputEpoch: epoch, inFlightOutputs } = ctx
+  const current = () => ctx.store === store && ctx.outputEpoch === epoch
+  const blocks = [...pending.values()]
   const job = (async () => {
     try {
       const request = await conversationRequest($, ctx, rows)
@@ -342,18 +393,29 @@ export async function translateRounds($: $, ctx: TranslatorCtx, count: number | 
         const block = pending.get(id)
         if (!current() || !block || !zh.trim()) return
         pending.delete(id)
-        translated.set(id, zh)
+        translated?.set(id, zh)
         store.setOutput({ hash: id, english: block.englishText, zh, status: 'done', ts: Date.now() })
         $.ui.invalidate('ui.render')
       })
     } catch (err) {
       if (current() && !(err instanceof DaemonRequestError && ['CANCELLED', 'STALE_CONVERSATION'].includes(err.errorCode))) {
-        $.ui.toast(`Could not prepare the alternate view. ${displayMessage(err)}`, { timeoutMs: 6_000 })
+        const error = displayMessage(err)
+        $.ui.toast(`Could not prepare the alternate view. ${error}`, { timeoutMs: 6_000 })
+        if (!rows) {
+          const ts = Date.now()
+          for (const { id, englishText } of pending.values()) {
+            store.setOutput({ hash: id, english: englishText, zh: '', status: 'error', error, ts, retryAt: ts + 30_000, attempts: 1 })
+          }
+          pending.clear()
+        }
       }
     } finally {
       if (current()) {
         for (const { id } of blocks) inFlightOutputs.delete(id)
-        for (const id of pending.keys()) store.outputs.delete(id)
+        for (const id of pending.keys()) {
+          store.outputs.delete(id)
+          if (!rows) ctx.liveBlockHashes.delete(id)
+        }
         scheduleSave($, store)
         updateTranslationStatus($, ctx)
         $.ui.invalidate('ui.render')
@@ -363,13 +425,7 @@ export async function translateRounds($: $, ctx: TranslatorCtx, count: number | 
   for (const { id } of blocks) inFlightOutputs.set(id, job)
   updateTranslationStatus($, ctx)
   $.ui.invalidate('ui.render')
-
-  if (!classic) {
-    $.ui.toast(`Preparing ${blocks.length} blocks…`, { timeoutMs: 3_000 })
-    return
-  }
-  await job
-  if (current()) return selected.flatMap(({ id }) => translated.get(id) ?? []).join('\n\n---\n\n')
+  return job
 }
 
 export function startQuestionTranslation($: $, ctx: TranslatorCtx, key: string, questions: unknown[]) {

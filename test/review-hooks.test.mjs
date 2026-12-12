@@ -84,3 +84,55 @@ test('restored opening needs only 32 messages and sparse rounds retry at 4096', 
   await call('command.run', { command: 'tr', args: '2', origin: composer })
   assert.deepEqual(reads, [32, 80, 4096])
 })
+
+async function step(call, texts) {
+  const chunks = async function* () {
+    for (const [index, text] of texts.entries()) yield { kind: 'text', index, text }
+  }
+  for await (const _ of call('turn.step', {}, chunks)) {}
+  await tick()
+}
+
+test('automatic batch errors leave completed items intact and failed items retryable', async () => {
+  const { $, call, auto } = host({ displayMode: 'zh-only' })
+  const release = Promise.withResolvers()
+  $.ui.resolve = () => ({ Box: props => props, Text: props => props })
+  $.http.stream = async function* (_, { body }) {
+    const { blocks } = JSON.parse(body)
+    if (!blocks) {
+      await release.promise
+      yield { text: '{"type":"done","zh":"首块"}\n' }
+      return
+    }
+    yield { text: JSON.stringify({ type: 'item', id: blocks[0].id, zh: '完成' }) + '\n' }
+    yield { text: '{"type":"error","message":"offline"}\n' }
+  }
+  await call('session.start')
+  await auto()
+  await step(call, ['First', 'Second', 'Third'])
+  release.resolve()
+  await tick()
+  const render = text => call('ui.renderAssistantMessage', { props: { text } })
+  assert.equal((await render('Second')).props.text, '完成')
+  assert.match((await render('Third')).children[1].children[0], /offline/)
+})
+
+test('a busy stream coalesces the remaining four text blocks into one batch', async () => {
+  const { $, call, auto } = host()
+  const first = Promise.withResolvers()
+  const calls = []
+  $.http.stream = async function* (url, { body }) {
+    const { blocks } = JSON.parse(body)
+    calls.push([new URL(url).pathname, blocks?.length])
+    if (!blocks) await first.promise
+    for (const { id } of blocks ?? []) yield { text: JSON.stringify({ type: 'item', id, zh: '译' }) + '\n' }
+    yield { text: '{"type":"done","zh":"译"}\n' }
+  }
+  await call('session.start')
+  await auto()
+  await step(call, ['one', 'two', 'three', 'four', 'five'])
+  assert.equal(calls.length, 1)
+  first.resolve()
+  await tick()
+  assert.deepEqual(calls, [['/translate-output', undefined], ['/translate-output-batch', 4]])
+})

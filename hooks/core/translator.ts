@@ -26,7 +26,7 @@ import {
   runPreviewDialog,
   showLocalText,
   StaleError,
-  translateOutputBlock,
+  enqueueOutput,
   translateRounds,
   translateStringsDeep,
   translateToStrictEnglish,
@@ -199,6 +199,8 @@ export const registerTranslator = (
     conversationId: '',
     generation: 0,
     outputEpoch: 0,
+    outputQueue: [],
+    outputPumpRunning: false,
     autoTranslate: false,
     submitChain: Promise.resolve(),
     daemon: createDaemonState(options),
@@ -545,7 +547,7 @@ export const registerTranslator = (
       if (!text?.trim() || ctx.store !== store || epoch !== ctx.outputEpoch) return
       const hash = trackLiveBlock(ctx, text)
       if (ctx.knownFullscreen !== false && !store.outputs.has(hash)) {
-        void translateOutputBlock($, ctx, text, { classicSync: false, epoch })
+        enqueueOutput($, ctx, text)
       }
     }
 
