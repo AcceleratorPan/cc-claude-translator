@@ -28,6 +28,7 @@ export class TranslatorCoordinator {
       rotateChars: config.rotateChars,
       rotateInputTokens: Number(process.env.CC_SD_ROTATE_TOKENS) || config.rotateInputTokens,
       geminiApiKey: config.geminiApiKey || '',
+      geminiThinkingBudget: config.geminiThinkingBudget,
       geminiModel: config.geminiModel || 'gemini-2.5-flash',
       geminiBaseUrl: config.geminiBaseUrl || 'https://generativelanguage.googleapis.com',
     }

@@ -41,3 +41,19 @@ test('Gemini keeps large outputs out of history and resets short-task history as
   assert.equal(gemini.history.length, 0)
   assert.equal(gemini.seed, null)
 })
+
+test('Gemini request and stream honor the thinking budget including the Pro exception', async () => {
+  const configs = []
+  for (const [geminiModel, geminiThinkingBudget] of [[undefined], ['gemini-2.5-pro'], ['gemini-2.5-pro', 256]]) {
+    const gemini = new GeminiApiBackend({
+      geminiApiKey: 'mock', geminiModel, geminiThinkingBudget,
+      async fetchImpl(_, { body }) {
+        configs.push(JSON.parse(body).generationConfig.thinkingConfig?.thinkingBudget)
+        return new Response('{}')
+      },
+    })
+    await gemini.callGenerate({ contents: [] })
+    await gemini.callStreamGenerate({ contents: [] })
+  }
+  assert.deepEqual(configs, [0, 0, undefined, undefined, 256, 256])
+})

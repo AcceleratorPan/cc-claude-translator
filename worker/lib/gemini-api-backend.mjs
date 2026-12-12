@@ -45,6 +45,9 @@ export class GeminiApiBackend {
     this.apiKey = String(config.geminiApiKey || process.env.GEMINI_API_KEY || '').trim()
     this.model = String(config.geminiModel || DEFAULT_MODEL).trim()
     this.baseUrl = String(config.geminiBaseUrl || DEFAULT_BASE_URL).trim().replace(/\/+$/, '')
+    this.thinkingBudget = Number.isFinite(config.geminiThinkingBudget) ? config.geminiThinkingBudget : 0
+    this.thinkingConfig = /^gemini-2\.5-pro/.test(this.model) && this.thinkingBudget === 0
+      ? undefined : { thinkingBudget: this.thinkingBudget }
     this.fetchImpl = config.fetchImpl ?? globalThis.fetch
     this.turns = 0
     this.lastLatencyMs = 0
@@ -93,6 +96,7 @@ export class GeminiApiBackend {
       contents,
       generationConfig: {
         temperature,
+        thinkingConfig: this.thinkingConfig,
         ...(responseSchema
           ? { responseMimeType: 'application/json', responseSchema }
           : {}),
@@ -147,7 +151,7 @@ export class GeminiApiBackend {
     const body = {
       systemInstruction: { parts: [{ text: SESSION_PRIMER }] },
       contents,
-      generationConfig: { temperature },
+      generationConfig: { temperature, thinkingConfig: this.thinkingConfig },
     }
 
     try {
