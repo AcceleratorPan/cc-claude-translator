@@ -50,3 +50,25 @@ test('rewind retains English prompts inside user rows with attachments', () => {
   ])
   assert.deepEqual([...store.inputs.keys()], ['kept'])
 })
+
+test('large snapshots stay within the host UTF-8 write limit and retain drafts and newest views', async () => {
+  const { saveBilingualStore } = await import('../hooks/core/store.ts')
+  const store = new BilingualStore()
+  store.sessionId = 's'
+  store.dataDirPromise = Promise.resolve('/mock')
+  store.setInput({ hash: 'draft', rawInput: '输入' })
+  for (let i = 0; i < 200; i++) {
+    store.setOutput({ hash: String(i), status: 'done', zh: '字'.repeat(8000) })
+  }
+  store.setOutput({ hash: 'skip', status: 'done', model: 'skip', zh: 'OK' })
+  let saved
+  await saveBilingualStore({ fs: {
+    write: async (_, text) => { saved = text },
+    rename: async () => {},
+  } }, store)
+  assert.ok(Buffer.byteLength(saved) <= 4 * 1024 * 1024)
+  const { inputs, outputs } = JSON.parse(saved)
+  assert.equal(inputs[0].rawInput, '输入')
+  assert.equal(outputs.at(-1).hash, '199')
+  assert.equal(store.outputs.size, 201)
+})

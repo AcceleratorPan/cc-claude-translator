@@ -2,6 +2,7 @@ import { hashTextCached } from './cjk'
 import type { $, ContextEntry, OutputRecord, PromptRecord, QuestionRecord } from './types'
 
 const MAX_RECORDS = 400
+const MAX_WRITE_BYTES = 4 * 1024 * 1024
 
 type SerializedStore = {
   version: 2
@@ -117,7 +118,7 @@ export class BilingualStore {
       opening: this.opening,
       summary: this.summary,
       inputs: [...this.inputs.values()],
-      outputs: [...this.outputs.values()].filter(o => o.status === 'done'),
+      outputs: [...this.outputs.values()].filter(o => o.status === 'done' && o.model !== 'skip'),
       questions: [...this.questions.values()].filter(q => q.status === 'done'),
     }
   }
@@ -145,13 +146,28 @@ export class BilingualStore {
   }
 }
 
+function encodeSnapshot(snapshot: SerializedStore) {
+  const json = JSON.stringify(snapshot)
+  if (json.length * 3 <= MAX_WRITE_BYTES) return json
+  const encoder = new TextEncoder()
+  let excess = encoder.encode(json).length - MAX_WRITE_BYTES
+  if (excess <= 0) return json
+  // Drop older views from the disk copy first, preserving original drafts where possible.
+  for (const records of [snapshot.outputs, snapshot.questions, snapshot.inputs]) {
+    while (excess > 0 && records.length) {
+      excess -= encoder.encode(JSON.stringify(records.shift())).length + (records.length ? 1 : 0)
+    }
+  }
+  return JSON.stringify(snapshot)
+}
+
 async function readSnapshot($: $, file: string): Promise<string | undefined> {
   try {
     return await $.fs.read(file)
   } catch {
     const chunkSize = 3 * 1024 * 1024
     const stat = await $.fs.stat(file).catch(() => undefined)
-    if (!stat || stat.size <= 4 * 1024 * 1024) return undefined
+    if (!stat || stat.size <= MAX_WRITE_BYTES) return undefined
     const bytes = new Uint8Array(stat.size)
     for (let offset = 0; offset < bytes.length; offset += chunkSize) {
       const { base64 } = await $.fs.read(file, { as: 'bytes', offset, length: chunkSize })
@@ -199,7 +215,7 @@ export function saveBilingualStore($: $, store: BilingualStore): Promise<void> {
     const file = `${dir}/sessions/${encodeURIComponent(sessionId)}.json`
     while (store.dirty) {
       store.dirty = false
-      await replaceFile($, file, JSON.stringify(store.serialize()))
+      await replaceFile($, file, encodeSnapshot(store.serialize()))
     }
   })().catch(() => {
     store.dirty = true
