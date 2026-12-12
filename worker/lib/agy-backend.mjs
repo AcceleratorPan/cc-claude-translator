@@ -153,16 +153,22 @@ export class AgyBackend {
   async applySessionConfig(client, sessionId, openRes) {
     let configOptions = openRes?.configOptions
     const currentModelId = openRes?.models?.currentModelId
-    const modelOption = findConfigOption(configOptions, 'model')
+    const cached = this.sessionConfig
+    const modelOption = findConfigOption(configOptions, 'model') ?? findConfigOption(configOptions, cached?.modelConfigId ?? 'model')
+    const modelConfigId = modelOption?.id ?? cached?.modelConfigId ?? 'model'
+    const effortOption = options => findConfigOption(options, 'thought_level') ??
+      findConfigOption(options, cached?.effortConfigId ?? 'thought_level')
     const currentBaseModel = modelOption?.currentValue
     let effectiveModel = currentModelId ?? currentBaseModel ?? null
-    let effectiveEffort = findConfigOption(configOptions, 'thought_level')?.currentValue ?? null
+    let effectiveEffort = effortOption(configOptions)?.currentValue ?? null
     let usedCompoundModel = false
 
     const requestedModel = assertCompliantAgyModel(this.requestedModel)
     if (requestedModel) {
       const availableModels = openRes?.models?.availableModels
-      const compound = Array.isArray(availableModels) && availableModels.some(m => m?.modelId === requestedModel)
+      const compound = Array.isArray(availableModels)
+        ? availableModels.some(m => m?.modelId === requestedModel)
+        : cached?.usedCompound ?? false
       const currentModel = compound ? currentModelId : currentBaseModel ?? currentModelId
       const compoundEffort = compound ? COMPOUND_EFFORT_RE.exec(requestedModel)?.[1]?.toLowerCase() : undefined
       if (requestedModel === currentModel && (!compoundEffort || !effectiveEffort || compoundEffort === effectiveEffort)) {
@@ -175,7 +181,7 @@ export class AgyBackend {
             ? await client.request('session/set_model', { sessionId, modelId: requestedModel }, 15_000)
             : await client.request(
                 'session/set_config_option',
-                { sessionId, configId: modelOption?.id ?? 'model', value: requestedModel },
+                { sessionId, configId: modelConfigId, value: requestedModel },
                 15_000,
               )
           usedCompoundModel = compound
@@ -183,7 +189,7 @@ export class AgyBackend {
           effectiveModel = usedCompoundModel
             ? requestedModel
             : findConfigOption(res?.configOptions, 'model')?.currentValue ?? requestedModel
-          effectiveEffort = findConfigOption(res?.configOptions, 'thought_level')?.currentValue ?? compoundEffort ?? null
+          effectiveEffort = effortOption(configOptions)?.currentValue ?? compoundEffort ?? null
         } catch (err) {
           const classified = classifyError(err, client.stderr, 'agy')
           if (classified.halt) throw Object.assign(new Error(classified.message), { classified, cause: err })
@@ -193,16 +199,16 @@ export class AgyBackend {
     }
 
     const explicitEffort = this.requestedEffort && this.requestedEffort !== 'inherit' ? this.requestedEffort : undefined
-    const thoughtOpt = findConfigOption(configOptions, 'thought_level')
+    const effortConfigId = effortOption(configOptions)?.id ?? cached?.effortConfigId ?? 'thought_level'
     if (explicitEffort && explicitEffort !== effectiveEffort) {
       try {
         const res = await client.request(
           'session/set_config_option',
-          { sessionId, configId: thoughtOpt?.id ?? 'thought_level', value: explicitEffort },
+          { sessionId, configId: effortConfigId, value: explicitEffort },
           15_000,
         )
         if (Array.isArray(res?.configOptions)) configOptions = res.configOptions
-        effectiveEffort = findConfigOption(res?.configOptions, 'thought_level')?.currentValue ?? explicitEffort
+        effectiveEffort = effortOption(res?.configOptions)?.currentValue ?? explicitEffort
       } catch (err) {
         const classified = classifyError(err, client.stderr, 'agy')
         if (classified.halt) throw Object.assign(new Error(classified.message), { classified, cause: err })
@@ -210,7 +216,7 @@ export class AgyBackend {
     }
 
     // Best-effort switch to plan mode (permission refusal already blocks all tool execution).
-    const modeOpt = findConfigOption(configOptions, 'mode')
+    const modeOpt = findConfigOption(configOptions, 'mode') ?? findConfigOption(openRes?.configOptions, 'mode')
     if (modeOpt?.currentValue !== 'plan') {
       try {
         await client.request('session/set_config_option', { sessionId, configId: modeOpt?.id ?? 'mode', value: 'plan' }, 10_000)
@@ -224,6 +230,9 @@ export class AgyBackend {
     }
 
     if (effectiveModel) assertCompliantAgyModel(effectiveModel)
+    if ((!requestedModel || requestedModel === effectiveModel) && (!explicitEffort || explicitEffort === effectiveEffort)) {
+      this.sessionConfig = { modelConfigId, effortConfigId, usedCompound: usedCompoundModel }
+    }
     this.effectiveModel = effectiveModel
     this.effectiveEffort = effectiveEffort
   }

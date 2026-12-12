@@ -69,3 +69,23 @@ test('Gemini rejects insecure remote URLs before transmitting the API key', asyn
     assert.ok(new GeminiApiBackend({ geminiBaseUrl, geminiApiKey: 'key' }).isConfigured())
   }
 })
+
+test('agy reuses option IDs and skips matching settings on rotated sessions', async () => {
+  const agyModel = 'gemini-2.5-flash'
+  const agy = new AgyBackend({ agyModel, agyEffort: 'low' })
+  const calls = []
+  const client = { request: async (_, { configId }) => calls.push(configId) }
+  const mode = { id: 'mode', currentValue: 'plan' }
+  await agy.applySessionConfig(client, 'one', { configOptions: [
+    { id: 'm', category: 'model' }, { id: 'e', category: 'thought_level' }, mode,
+  ] })
+  assert.deepEqual(calls, ['m', 'e'])
+  await agy.applySessionConfig(client, 'two', { configOptions: [
+    { id: 'm', currentValue: agyModel }, { id: 'e', currentValue: 'low' }, mode,
+  ] })
+  assert.deepEqual(calls, ['m', 'e'])
+  const blank = new AgyBackend({ agyModel: '' })
+  await blank.applySessionConfig(client, 'three', { models: { currentModelId: agyModel }, configOptions: [mode] })
+  assert.equal(blank.getStatus().model, agyModel)
+  assert.deepEqual(calls, ['m', 'e'])
+})
