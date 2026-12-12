@@ -60,7 +60,25 @@ export type TranslatorCtx = {
 }
 
 export function showLocalText($: $, text: string) {
-  for (const part of text.match(/[\s\S]{1,1000}/gu) ?? []) $.ui.log(part)
+  let part = ''
+  for (const line of text.split(/(?<=\n)/)) {
+    if (part && part.length + line.length > 1000) {
+      $.ui.log(part)
+      part = ''
+    }
+    if (line.length <= 1000) {
+      part += line
+      continue
+    }
+    for (const char of line) {
+      if (part.length + char.length > 1000) {
+        $.ui.log(part)
+        part = ''
+      }
+      part += char
+    }
+  }
+  if (part) $.ui.log(part)
 }
 
 export function displayMessage(error: unknown): string {

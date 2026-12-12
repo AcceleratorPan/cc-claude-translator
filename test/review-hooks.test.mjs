@@ -288,3 +288,14 @@ test('rendering an output error checks retry time without a host clock read', as
   const row = await call('ui.renderAssistantMessage', { props: { text: 'Try again' } })
   assert.match(row.children[1].children[0], /offline/)
 })
+
+test('local display groups full lines and does not split surrogate pairs in a long line', async () => {
+  const { showLocalText } = await import('../hooks/core/engine.ts')
+  const parts = []
+  const first = 'x'.repeat(880) + '\n'
+  const text = first + 'y'.repeat(200) + '\n' + 'z'.repeat(999) + '😀'
+  showLocalText({ ui: { log: part => parts.push(part) } }, text)
+  assert.equal(parts[0], first)
+  assert.equal(parts.join(''), text)
+  assert.ok(parts.every(part => part.length <= 1000 && part.isWellFormed()))
+})
