@@ -1,7 +1,43 @@
 import { once } from 'node:events'
 import fs from 'node:fs'
 import http from 'node:http'
+import net from 'node:net'
 import path from 'node:path'
+
+function socketActive(file) {
+  return new Promise(resolve => {
+    const socket = net.createConnection(file)
+    socket.once('connect', () => {
+      socket.destroy()
+      resolve(true)
+    })
+    socket.once('error', err => resolve(!['ENOENT', 'ECONNREFUSED'].includes(err.code)))
+  })
+}
+
+export async function cleanStaleDirectories(socketPath, agyCwd) {
+  const runtime = path.dirname(path.dirname(socketPath))
+  const work = agyCwd && path.dirname(agyCwd)
+  const cutoff = Date.now() - 24 * 60 * 60_000
+  for (const [root, name] of [[runtime, '.rt'], [work, 'w']]) {
+    if (!root || path.basename(root) !== name) continue
+    const entries = await fs.promises.readdir(root, { withFileTypes: true }).catch(() => [])
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !/^[a-f0-9]{8}(?:[a-f0-9]{4})?$/.test(entry.name)) continue
+      const dir = path.join(root, entry.name)
+      try {
+        if ((await fs.promises.stat(dir)).mtimeMs >= cutoff) continue
+        if (root === work && await socketActive(path.join(runtime, entry.name, 's'))) continue
+        const files = await fs.promises.readdir(dir, { withFileTypes: true })
+        const sockets = files.filter(file => file.isSocket())
+        if ((await Promise.all(sockets.map(file => socketActive(path.join(dir, file.name))))).some(Boolean)) continue
+        await fs.promises.rm(dir, { recursive: true, force: true })
+      } catch {
+        // Cleanup must not prevent a new daemon from starting.
+      }
+    }
+  }
+}
 
 export function listenUnixSocket(socketPath, token, onRequest) {
   const dir = path.dirname(socketPath)

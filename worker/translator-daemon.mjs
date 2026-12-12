@@ -5,7 +5,7 @@
 // and serves translation, streaming, incremental context, failover, and cancellation requests.
 
 import { TranslatorCoordinator } from './lib/daemon-core.mjs'
-import { listenUnixSocket } from './lib/socket-server.mjs'
+import { cleanStaleDirectories, listenUnixSocket } from './lib/socket-server.mjs'
 
 process.title = 'node'
 
@@ -39,6 +39,7 @@ async function main() {
     process.exit(2)
   }
 
+  void cleanStaleDirectories(socketPath, init.config?.agyCwd)
   const coordinator = new TranslatorCoordinator(init.config ?? {}, {
     onEvent: event => emit(event),
   })

@@ -117,7 +117,7 @@ async function daemonEnsureStarted($: $, daemon: DaemonState) {
         agyModel: daemon.options.agyModel,
         agyEffort: daemon.options.agyEffort,
         agyPath: daemon.options.agyPath,
-        agyCwd: hookEnv?.CLAUDE_PLUGIN_DATA ? `${hookEnv.CLAUDE_PLUGIN_DATA}/w/${randomName(8)}` : `${tempDir}/${randomName(12)}`,
+        agyCwd: hookEnv?.CLAUDE_PLUGIN_DATA ? `${hookEnv.CLAUDE_PLUGIN_DATA}/w/${socketPath.split('/').at(-2)}` : `${tempDir}/${randomName(12)}`,
         geminiApiKey: daemon.options.geminiApiKey || envApiKey || '',
         geminiModel: daemon.options.geminiModel,
         geminiBaseUrl: daemon.options.geminiBaseUrl,
