@@ -62,10 +62,6 @@ export type QuestionRecord = {
   ts: number
 }
 
-export type TimelineItem =
-  | { id: string; kind: 'user'; hash: string; ts: number }
-  | { id: string; kind: 'assistant'; hash: string; ts: number }
-
 export type UsageStats = {
   inputTokens: number
   cachedReadTokens: number

@@ -17,7 +17,7 @@ import {
   type ConversationRequest,
   type DaemonState,
 } from './daemon-client'
-import { BilingualStore, loadBilingualStore, saveBilingualStore } from './store'
+import { BilingualStore, loadBilingualStore, scheduleSave } from './store'
 import type {
   $,
   BackendName,
@@ -145,7 +145,7 @@ async function readPromptContext($: $, store: BilingualStore, snapshot?: Session
   if (!Array.isArray(rows)) return []
   if (store.opening.length < 2) {
     rememberOpening(store, rows)
-    void saveBilingualStore($, store)
+    scheduleSave($, store)
   }
   const opening = store.opening.map(row => ({ ...row, id: row.id ?? hashText(row.text), opening: true as const }))
   const summary = store.summary ? { id: 's:' + hashText(store.summary), role: 'summary' as const, text: store.summary } : undefined
@@ -268,7 +268,7 @@ export async function translateOutputBlock(
       if (!zh.trim()) throw new Error('The result was empty.')
       notifyFailover($, ctx, res.failover)
       store.setOutput({ ...record, zh, status: 'done', backend: res.backend, model: res.model })
-      void saveBilingualStore($, store)
+      scheduleSave($, store)
     } catch (err) {
       if (ctx.store !== store || epoch !== ctx.outputEpoch) return
       const msg = displayMessage(err)
@@ -349,7 +349,7 @@ export async function translateRounds($: $, ctx: TranslatorCtx, count: number | 
       if (current()) {
         for (const { id } of blocks) inFlightOutputs.delete(id)
         for (const id of pending.keys()) store.outputs.delete(id)
-        void saveBilingualStore($, store)
+        scheduleSave($, store)
         updateTranslationStatus($, ctx)
         $.ui.invalidate('ui.render')
       }
@@ -380,7 +380,7 @@ export function startQuestionTranslation($: $, ctx: TranslatorCtx, key: string, 
       if (outputEpoch !== ctx.outputEpoch) return
       notifyFailover($, ctx, res.failover)
       store.setQuestions({ hash: key, status: 'done', items: res.items, ts: Date.now() })
-      void saveBilingualStore($, store)
+      scheduleSave($, store)
     } catch (err) {
       if (outputEpoch !== ctx.outputEpoch) return
       const error = displayMessage(err)

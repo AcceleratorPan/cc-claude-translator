@@ -33,7 +33,7 @@ import {
   updateTranslationStatus,
   type TranslatorCtx,
 } from './engine'
-import { BilingualStore, saveBilingualStore } from './store'
+import { BilingualStore, saveBilingualStore, scheduleSave } from './store'
 import type {
   $,
   BackendName,
@@ -285,7 +285,7 @@ export const registerTranslator = (
           model: refined.model,
           ts: Date.now(),
         })
-        void saveBilingualStore($, store)
+        scheduleSave($, store)
         $.ui.invalidate('ui.render')
         return next({ ...e, text: finalText })
       } catch (err) {
@@ -341,7 +341,7 @@ export const registerTranslator = (
         store.cursor = undefined
         store.recent = []
         store.dirty = true
-        void saveBilingualStore($, store)
+        scheduleSave($, store)
       }
     }
     return result
@@ -443,7 +443,7 @@ export const registerTranslator = (
       if (Array.isArray(rows) && ctx.store === store) {
         store.pruneToMessages(rows)
         if (!store.summary) store.opening = []
-        void saveBilingualStore($, store)
+        scheduleSave($, store)
         $.ui.invalidate('ui.render')
       }
     }

@@ -1,16 +1,15 @@
 import { hashText } from './cjk'
-import type { $, ContextEntry, OutputRecord, PromptRecord, QuestionRecord, TimelineItem } from './types'
+import type { $, ContextEntry, OutputRecord, PromptRecord, QuestionRecord } from './types'
 
 const MAX_RECORDS = 400
 
 type SerializedStore = {
-  version: 1
+  version: 2
   opening?: ContextEntry[]
   summary?: string
   inputs: PromptRecord[]
   outputs: OutputRecord[]
   questions: QuestionRecord[]
-  timeline: TimelineItem[]
 }
 
 async function resolveDataDir($: $): Promise<string | undefined> {
@@ -38,7 +37,7 @@ export class BilingualStore {
   readonly inputs = new Map<string, PromptRecord>()
   readonly outputs = new Map<string, OutputRecord>()
   readonly questions = new Map<string, QuestionRecord>()
-  timeline: TimelineItem[] = []
+  saveGeneration = 0
   sessionId = ''
   cursor?: string
   recent: ContextEntry[] = []
@@ -50,7 +49,6 @@ export class BilingualStore {
 
   setInput(record: PromptRecord) {
     this.inputs.set(record.hash, record)
-    this.pushTimeline({ id: `u:${record.hash}`, kind: 'user', hash: record.hash, ts: record.ts })
     this.trim()
     this.dirty = true
   }
@@ -60,17 +58,10 @@ export class BilingualStore {
   }
 
   setOutput(record: OutputRecord) {
-    const existed = this.outputs.has(record.hash)
+    if (record.status === 'done') this.outputs.delete(record.hash)
     this.outputs.set(record.hash, record)
-    if (!existed) {
-      this.pushTimeline({ id: `a:${record.hash}`, kind: 'assistant', hash: record.hash, ts: record.ts })
-    }
     this.trim()
     if (record.status === 'done') this.dirty = true
-  }
-
-  getOutputByText(englishText: string): OutputRecord | undefined {
-    return this.outputs.get(hashText(englishText))
   }
 
   setQuestions(record: QuestionRecord) {
@@ -83,25 +74,17 @@ export class BilingualStore {
     return this.questions.get(key)
   }
 
-  private pushTimeline(item: TimelineItem) {
-    const idx = this.timeline.findIndex(existing => existing.id === item.id)
-    if (idx >= 0) this.timeline[idx] = item
-    else this.timeline.push(item)
-  }
-
   private trim() {
     while (this.inputs.size > MAX_RECORDS) {
       const oldest = this.inputs.keys().next().value
       if (oldest === undefined) break
       this.inputs.delete(oldest)
     }
+    while (this.outputs.size > MAX_RECORDS) this.outputs.delete(this.outputs.keys().next().value!)
     while (this.questions.size > 100) {
       const oldest = this.questions.keys().next().value
       if (oldest === undefined) break
       this.questions.delete(oldest)
-    }
-    if (this.timeline.length > MAX_RECORDS * 2) {
-      this.timeline = this.timeline.slice(-MAX_RECORDS * 2)
     }
   }
 
@@ -120,34 +103,27 @@ export class BilingualStore {
     for (const hash of [...this.outputs.keys()]) {
       if (!liveAssistantHashes.has(hash)) this.outputs.delete(hash)
     }
-    this.timeline = this.timeline.filter(item =>
-      item.kind === 'user' ? liveUserHashes.has(item.hash) : liveAssistantHashes.has(item.hash),
-    )
     this.dirty = true
   }
 
   serialize(): SerializedStore {
     return {
-      version: 1,
+      version: 2,
       opening: this.opening,
       summary: this.summary,
       inputs: [...this.inputs.values()],
       outputs: [...this.outputs.values()].filter(o => o.status === 'done'),
       questions: [...this.questions.values()].filter(q => q.status === 'done'),
-      timeline: this.timeline.filter(item =>
-        item.kind === 'user' ? this.inputs.has(item.hash) : this.outputs.get(item.hash)?.status === 'done',
-      ),
     }
   }
 
-  hydrate(data: SerializedStore | undefined) {
+  hydrate(data: (Omit<SerializedStore, 'version'> & { version: 1 | 2 }) | undefined) {
     this.inputs.clear()
     this.outputs.clear()
     this.questions.clear()
-    this.timeline = []
     this.opening = []
     this.summary = undefined
-    if (!data || data.version !== 1) return
+    if (!data || (data.version !== 1 && data.version !== 2)) return
     this.opening = data.opening ?? []
     this.summary = data.summary
     for (const rec of data.inputs ?? []) {
@@ -158,9 +134,6 @@ export class BilingualStore {
     }
     for (const rec of data.questions ?? []) {
       if (rec?.hash) this.questions.set(rec.hash, rec)
-    }
-    if (Array.isArray(data.timeline)) {
-      this.timeline = data.timeline
     }
     this.trim()
     this.dirty = false
@@ -202,7 +175,15 @@ export async function loadBilingualStore($: $, store: BilingualStore, sessionId:
   }
 }
 
+export function scheduleSave($: $, store: BilingualStore, delayMs = 800) {
+  const generation = ++store.saveGeneration
+  void $.clock.sleep(delayMs).then(() => {
+    if (generation === store.saveGeneration) return saveBilingualStore($, store)
+  }).catch(() => undefined)
+}
+
 export function saveBilingualStore($: $, store: BilingualStore): Promise<void> {
+  store.saveGeneration++
   if (store.saving) return store.saving
   if (!store.dirty || !store.sessionId) return Promise.resolve()
 
