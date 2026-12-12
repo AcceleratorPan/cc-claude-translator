@@ -4,6 +4,8 @@ import { ConversationContext } from './conversation.mjs'
 import { classifyError } from './errors.mjs'
 import { GeminiApiBackend } from './gemini-api-backend.mjs'
 
+const AGY_RETRY_MS = 15 * 60_000
+
 function cancellation() {
   return Object.assign(new Error('Translation cancelled'), { httpStatus: 499, errorCode: 'CANCELLED' })
 }
@@ -149,15 +151,28 @@ export class TranslatorCoordinator {
       reason,
       at: Date.now(),
     }
+    this.retryAgyAt = this.failoverInfo.at + AGY_RETRY_MS
     this.unreportedFailover = this.failoverInfo
     this.onEvent({ type: 'failover', ...this.failoverInfo })
     return this.failoverInfo
   }
 
   async executeWithFailover(lane, runOnBackend, signal, onFailover) {
-    const name = this.activeBackendName
+    const agyTurns = lane.agy.turns
+    let name = this.activeBackendName
+    const recovering = name === 'gemini-api' && this.config.backend === 'agy' && Date.now() > this.retryAgyAt
+    if (recovering) {
+      // Only the next fresh request probes agy, even when both lanes are busy.
+      this.retryAgyAt = Date.now() + AGY_RETRY_MS
+      name = 'agy'
+    }
     try {
       const result = await runOnBackend(name === 'agy' ? lane.agy : lane.gemini)
+      if (recovering) {
+        this.activeBackendName = 'agy'
+        this.failoverInfo = this.unreportedFailover = null
+        this.onEvent({ type: 'recovered' })
+      }
       const failover = name === 'gemini-api' ? this.unreportedFailover : null
       if (failover) this.unreportedFailover = null
       return { ...result, backend: name, failover }
@@ -167,6 +182,11 @@ export class TranslatorCoordinator {
       if (name === 'agy' && classified.kind === 'quota') {
         if (lane.gemini.isConfigured()) {
           if (!this.failoverInfo) this.activateFailover(classified.message)
+          else this.retryAgyAt = Date.now() + AGY_RETRY_MS
+          // A revision can hit quota after the original turn was already billed.
+          if (lane.agy.turns !== agyTurns) {
+            throw Object.assign(new Error(classified.message), { httpStatus: 429, errorCode: 'QUOTA_EXHAUSTED', classified })
+          }
           onFailover?.()
           return this.executeWithFailover(lane, runOnBackend, signal)
         }
