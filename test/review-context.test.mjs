@@ -57,3 +57,15 @@ test('Gemini request and stream honor the thinking budget including the Pro exce
   }
   assert.deepEqual(configs, [0, 0, undefined, undefined, 256, 256])
 })
+
+test('Gemini rejects insecure remote URLs before transmitting the API key', async () => {
+  for (const geminiBaseUrl of ['http://remote.test', 'http://localhost.example', 'not a URL']) {
+    const gemini = new GeminiApiBackend({ geminiBaseUrl, geminiApiKey: 'key', fetchImpl: () => assert.fail() })
+    assert.equal(gemini.isConfigured(), false)
+    assert.match(gemini.getStatus().lastError, /HTTPS/)
+    await assert.rejects(gemini.callGenerate({ contents: [] }), /HTTPS/)
+  }
+  for (const geminiBaseUrl of ['https://remote.test', 'http://localhost:8080', 'http://127.0.0.1']) {
+    assert.ok(new GeminiApiBackend({ geminiBaseUrl, geminiApiKey: 'key' }).isConfigured())
+  }
+})

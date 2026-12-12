@@ -53,6 +53,15 @@ export class GeminiApiBackend {
     this.turns = 0
     this.lastLatencyMs = 0
     this.lastError = null
+    let endpoint
+    try {
+      endpoint = new URL(this.baseUrl)
+    } catch {}
+    if (endpoint?.protocol !== 'https:' &&
+        !(endpoint?.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(endpoint.hostname))) {
+      this.apiKey = ''
+      this.lastError = { kind: 'config', message: 'Gemini API requires HTTPS except on localhost or 127.0.0.1' }
+    }
     this.usageTotals = { inputTokens: 0, cachedReadTokens: 0, outputTokens: 0 }
     this.activeAbort = null
     this.conversation = new ConversationContext(undefined, config)
@@ -71,6 +80,7 @@ export class GeminiApiBackend {
   }
 
   async ensureReady() {
+    if (this.lastError?.kind === 'config') throw new Error(this.lastError.message)
     if (!this.apiKey) {
       throw Object.assign(new Error('Gemini API key is not configured (set geminiApiKey in /config or GEMINI_API_KEY env var)'), {
         classified: { kind: 'auth', halt: true, message: 'Gemini API key is not configured' },
