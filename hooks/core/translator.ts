@@ -603,7 +603,6 @@ export const registerTranslator = (
   on('session.stop', async ($, e, next) => {
     ctx.inputStatus = undefined
     $.ui.status(undefined)
-    if (ctx.autoTranslate) void daemonCancel($, ctx.daemon, 'output')
     return next(e)
   }).catch(($, e, next) => next.called ? undefined : next(e))
 

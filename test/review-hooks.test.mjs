@@ -219,3 +219,21 @@ test('timeout and session changes cancel the exact in-flight input', async () =>
     assert.ok((await pending).drop)
   }
 })
+
+test('session.stop lets output finish after Esc', async () => {
+  const { $, call, auto, requests } = host({ displayMode: 'zh-only' })
+  const release = Promise.withResolvers()
+  $.http.stream = async function* () {
+    await release.promise
+    yield { text: '{"type":"done","zh":"已完成"}\n' }
+  }
+  await call('session.start')
+  await auto()
+  await step(call, ['Finished'])
+  await call('session.stop')
+  release.resolve()
+  await tick()
+  assert.ok(!requests.some(r => r.route === '/cancel'))
+  const view = await call('ui.renderAssistantMessage', { props: { text: 'Finished' } })
+  assert.equal(view.props.text, '已完成')
+})
