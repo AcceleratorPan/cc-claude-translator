@@ -189,9 +189,9 @@ lines.on('line', async line => {
         const completed = await pausePrompt(params.sessionId, scenario.batchDelay)
         if (!completed) return send({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } })
       }
-      const reply = [...text.matchAll(/<block id="([^"]+)">([\s\S]*?)<\/block>/g)]
+      const reply = [...text.matchAll(/<(b_[a-z0-9]{6}) id="(\d+)">[\s\S]*?<\/\1>/g)]
         .filter((_, index) => index !== scenario.omitBatchIndex)
-        .map(([, blockId]) => `<block id="${blockId}">中文块 ${blockId}</block>`).join('\n')
+        .map(([, tag, blockId]) => `<${tag} id="${blockId}">中文块 ${blockId}</${tag}>`).join('\n')
       send({
         jsonrpc: '2.0',
         method: 'session/update',

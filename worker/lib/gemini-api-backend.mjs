@@ -7,6 +7,7 @@ import {
   buildQuestionsTranslatePrompt,
   buildRedlineRejectionPrompt,
   INPUT_REFINE_SCHEMA,
+  makeNonce,
   MAX_REDLINE_RETRIES,
   parseInputRefineResponse,
   parseOutputBatchResponse,
@@ -293,13 +294,14 @@ export class GeminiApiBackend {
   }
 
   translateInput(req) {
-    return this.runTask(req, send => this.refineInput(req, send))
+    const nonce = makeNonce()
+    return this.runTask(req, send => this.refineInput(req, send, nonce))
   }
 
-  async refineInput({ text, kind = 'prompt', englishPolicy = 'polish' }, send) {
-    const taskPrompt = buildInputRefinePrompt({ text, kind, englishPolicy, format: 'json' })
+  async refineInput({ text, kind = 'prompt', englishPolicy = 'polish' }, send, nonce) {
+    const taskPrompt = buildInputRefinePrompt({ text, kind, englishPolicy, nonce, format: 'json' })
     const initial = await send(taskPrompt, { responseSchema: INPUT_REFINE_SCHEMA })
-    let parsed = parseInputRefineResponse(initial.text, { originalText: text, format: 'json' })
+    let parsed = parseInputRefineResponse(initial.text, { originalText: text, nonce, format: 'json' })
     let { usage, latencyMs } = initial
     let redlineRetries = 0
     const autoReplacedSymbols = [...parsed.autoReplacedSymbols]
@@ -308,6 +310,7 @@ export class GeminiApiBackend {
       redlineRetries = attempt
       const rejectionPrompt = buildRedlineRejectionPrompt({
         analysis: parsed.forbiddenAnalysis,
+        nonce,
         attempt,
         maxRetries: MAX_REDLINE_RETRIES,
         format: 'json',
@@ -315,7 +318,7 @@ export class GeminiApiBackend {
       const retry = await send(rejectionPrompt, { responseSchema: INPUT_REFINE_SCHEMA, temperature: 0 })
       latencyMs += retry.latencyMs
       if (retry.usage) usage = retry.usage
-      parsed = parseInputRefineResponse(retry.text, { originalText: text, format: 'json' })
+      parsed = parseInputRefineResponse(retry.text, { originalText: text, nonce, format: 'json' })
       if (parsed.autoReplacedSymbols.length) autoReplacedSymbols.push(...parsed.autoReplacedSymbols)
     }
 
@@ -345,18 +348,20 @@ export class GeminiApiBackend {
   }
 
   async translateOutput(req, onDelta) {
+    const nonce = makeNonce()
     const { text, usage, latencyMs } = await this.runTask(req, async send => ({
-      ...await send(buildOutputTranslatePrompt({ ...req, format: 'plain' }), { temperature: 0.2 }, onDelta),
+      ...await send(buildOutputTranslatePrompt({ ...req, nonce, format: 'plain' }), { temperature: 0.2 }, onDelta),
       translatedOutputs: [req.englishText],
     }))
     return { zh: text, usage, latencyMs, model: this.model }
   }
 
   async translateQuestions(req) {
+    const nonce = makeNonce()
     return this.runTask(req, async send => {
-      const prompt = buildQuestionsTranslatePrompt({ ...req, format: 'json' })
+      const prompt = buildQuestionsTranslatePrompt({ ...req, nonce, format: 'json' })
       const { text, usage, latencyMs } = await send(prompt, { responseSchema: QUESTIONS_TRANSLATE_SCHEMA })
-      const items = parseQuestionsTranslateResponse(text, { format: 'json' })
+      const items = parseQuestionsTranslateResponse(text, { nonce, format: 'json' })
       return { items, usage, latencyMs, model: this.model }
     })
   }
@@ -367,9 +372,10 @@ export class GeminiApiBackend {
   }
 
   async translateBatch(req) {
+    const nonce = makeNonce()
     return this.runTask(req, async send => {
-      const { text } = await send(buildOutputBatchPrompt(req.blocks))
-      const items = parseOutputBatchResponse(text)
+      const { text } = await send(buildOutputBatchPrompt(req.blocks, nonce))
+      const items = parseOutputBatchResponse(text, nonce)
       const translatedOutputs = req.blocks.filter(block => items.has(block.id)).map(block => block.englishText)
       return { items, translatedOutputs }
     })

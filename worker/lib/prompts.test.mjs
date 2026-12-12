@@ -68,7 +68,7 @@ test('analyzeForbiddenChinese and buildRedlineRejectionPrompt pinpoint offending
   assert.match(tagRejection, /\[TASK: INPUT_REFINE_REVISION \(Retry 1\/2\)\]/)
   assert.doesNotMatch(tagRejection, /ORIGINAL_USER_INPUT|REJECTED_ENGLISH_DRAFT|修一下登录/)
   assert.match(tagRejection, /U\+767B/)
-  assert.match(tagRejection, /<translated_prompt>/)
+  assert.match(tagRejection, /<en_[a-z0-9]{6}>/)
 
   const jsonRejection = buildRedlineRejectionPrompt({
     originalInput: '修一下登录',
@@ -185,9 +185,9 @@ test('parseOutputTranslateResponse and parseQuestionsTranslateResponse parse str
 
 test('task builders keep context separate and batch parsing preserves block IDs and Markdown', () => {
   const prompt = buildInputRefinePrompt({ text: 'Translate me', context: [{ text: 'Prior text' }] })
-  assert.match(prompt, /^<task>[\s\S]*Translate me[\s\S]*<\/task>$/)
+  assert.match(prompt, /^<task_([a-z0-9]{6})>[\s\S]*Translate me[\s\S]*<\/task_\1>$/)
   assert.doesNotMatch(prompt, /Prior text/)
   const batch = buildOutputBatchPrompt([{ id: '0', englishText: 'An example' }])
-  assert.match(batch, /<block id="0">\nAn example\n<\/block>/)
+  assert.match(batch, /<(b_[a-z0-9]{6}) id="0">\nAn example\n<\/\1>/)
   assert.deepEqual([...parseOutputBatchResponse('<block id="0">\n    例子\n<\/block><block id="1"> </block>')], [['0', '    例子']])
 })

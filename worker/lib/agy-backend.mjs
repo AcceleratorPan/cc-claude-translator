@@ -10,6 +10,7 @@ import {
   buildOutputTranslatePrompt,
   buildQuestionsTranslatePrompt,
   buildRedlineRejectionPrompt,
+  makeNonce,
   MAX_REDLINE_RETRIES,
   parseInputRefineResponse,
   parseOutputBatchResponse,
@@ -342,10 +343,11 @@ export class AgyBackend {
   }
 
   async translateInput(req) {
+    const nonce = makeNonce()
     const { text, signal } = req
-    const taskPrompt = buildInputRefinePrompt(req)
+    const taskPrompt = buildInputRefinePrompt({ ...req, nonce })
     let { rawText, usage, latencyMs } = await this.runTask(taskPrompt, req)
-    let parsed = parseInputRefineResponse(rawText, { originalText: text, format: 'tags' })
+    let parsed = parseInputRefineResponse(rawText, { originalText: text, nonce, format: 'tags' })
     let redlineRetries = 0
     const autoReplacedSymbols = [...parsed.autoReplacedSymbols]
 
@@ -353,6 +355,7 @@ export class AgyBackend {
       redlineRetries = attempt
       const rejectionPrompt = buildRedlineRejectionPrompt({
         analysis: parsed.forbiddenAnalysis,
+        nonce,
         attempt,
         maxRetries: MAX_REDLINE_RETRIES,
         format: 'tags',
@@ -360,7 +363,7 @@ export class AgyBackend {
       const retry = await this.runTurn([{ type: 'text', text: rejectionPrompt }], signal)
       latencyMs += retry.latencyMs
       if (retry.usage) usage = retry.usage
-      parsed = parseInputRefineResponse(retry.rawText, { originalText: text, format: 'tags' })
+      parsed = parseInputRefineResponse(retry.rawText, { originalText: text, nonce, format: 'tags' })
       if (parsed.autoReplacedSymbols.length) autoReplacedSymbols.push(...parsed.autoReplacedSymbols)
     }
 
@@ -391,8 +394,9 @@ export class AgyBackend {
   }
 
   async translateOutput(req, onDelta) {
-    const taskPrompt = buildOutputTranslatePrompt(req)
-    const extractor = onDelta ? new StreamingTagExtractor() : null
+    const nonce = makeNonce()
+    const taskPrompt = buildOutputTranslatePrompt({ ...req, nonce })
+    const extractor = onDelta ? new StreamingTagExtractor(nonce) : null
     const { rawText, usage, latencyMs } = await this.runTask(taskPrompt, req, chunk => {
       if (!extractor) return
       const piece = extractor.push(chunk)
@@ -404,7 +408,7 @@ export class AgyBackend {
       if (fin.tail) onDelta(fin.tail)
       zh = fin.full
     } else {
-      zh = parseOutputTranslateResponse(rawText, { format: 'tags' })
+      zh = parseOutputTranslateResponse(rawText, { nonce })
     }
     this.conversation.deliveredText('assistant', req.englishText)
     return {
@@ -416,9 +420,10 @@ export class AgyBackend {
   }
 
   async translateQuestions(req) {
-    const taskPrompt = buildQuestionsTranslatePrompt(req)
+    const nonce = makeNonce()
+    const taskPrompt = buildQuestionsTranslatePrompt({ ...req, nonce })
     const { rawText, usage, latencyMs } = await this.runTask(taskPrompt, req)
-    const items = parseQuestionsTranslateResponse(rawText, { format: 'tags' })
+    const items = parseQuestionsTranslateResponse(rawText, { nonce })
     return {
       items,
       usage,
@@ -432,8 +437,9 @@ export class AgyBackend {
   }
 
   async translateBatch(req) {
-    const { rawText } = await this.runTask(buildOutputBatchPrompt(req.blocks), req)
-    const items = parseOutputBatchResponse(rawText)
+    const nonce = makeNonce()
+    const { rawText } = await this.runTask(buildOutputBatchPrompt(req.blocks, nonce), req)
+    const items = parseOutputBatchResponse(rawText, nonce)
     for (const block of req.blocks) {
       if (items.has(block.id)) this.conversation.deliveredText('assistant', block.englishText)
     }
