@@ -172,7 +172,7 @@ function parseOptions(raw: Record<string, unknown> = {}): TranslatorOptions {
     displayMode,
     confirmMode,
     englishPolicy,
-    agyModel: typeof raw.agyModel === 'string' ? raw.agyModel : 'gemini-4-hydrogen-medium',
+    agyModel: typeof raw.agyModel === 'string' ? raw.agyModel.trim() : 'gemini-4-hydrogen-medium',
     agyEffort,
     agyPath: typeof raw.agyPath === 'string' && raw.agyPath.trim() ? raw.agyPath.trim() : 'agy',
     geminiApiKey: typeof raw.geminiApiKey === 'string' ? raw.geminiApiKey.trim() : '',

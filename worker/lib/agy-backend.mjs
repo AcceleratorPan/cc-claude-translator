@@ -157,7 +157,7 @@ export class AgyBackend {
     let effectiveEffort = findConfigOption(configOptions, 'thought_level')?.currentValue ?? null
     let usedCompoundModel = false
 
-    const requestedModel = assertCompliantAgyModel(this.requestedModel || 'gemini-4-hydrogen-medium')
+    const requestedModel = assertCompliantAgyModel(this.requestedModel)
     if (requestedModel) {
       const availableModels = openRes?.models?.availableModels
       const compound = Array.isArray(availableModels) && availableModels.some(m => m?.modelId === requestedModel)
