@@ -186,3 +186,12 @@ test('a burst of 100 deltas schedules only one delayed render', async () => {
   await tick()
   assert.ok(renders >= 1 && renders <= 5)
 })
+
+test('session start prewarms without a translation unless disabled or passthrough', async () => {
+  for (const options of [{}, { prewarm: 'off' }, { englishPolicy: 'passthrough' }]) {
+    const { call, requests } = host(options)
+    await call('session.start')
+    await tick()
+    assert.deepEqual(requests.map(r => r.route), Object.keys(options).length ? [] : ['/prime'])
+  }
+})

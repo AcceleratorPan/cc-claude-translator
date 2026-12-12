@@ -47,7 +47,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
         },
       }
     }) as Parameters<typeof register>[0],
-    rawOptions,
+    { prewarm: 'off', ...rawOptions },
   )
 
   let sessionId = 'sess-1'

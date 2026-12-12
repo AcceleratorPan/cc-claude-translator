@@ -14,6 +14,7 @@ export type TranslatorOptions = {
   confirmMode: ConfirmMode
   englishPolicy: EnglishPolicy
   polishMinWords: number
+  prewarm: 'on' | 'off'
   agyModel: string
   agyEffort: 'inherit' | 'low' | 'medium' | 'high' | 'xhigh'
   agyPath: string

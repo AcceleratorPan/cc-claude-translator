@@ -173,6 +173,7 @@ function parseOptions(raw: Record<string, unknown> = {}): TranslatorOptions {
     displayMode,
     confirmMode,
     englishPolicy,
+    prewarm: raw.prewarm === 'off' ? 'off' : 'on',
     polishMinWords: Number(raw.polishMinWords) || 0,
     agyModel: typeof raw.agyModel === 'string' ? raw.agyModel.trim() : 'gemini-4-hydrogen-medium',
     agyEffort,
@@ -224,7 +225,12 @@ export const registerTranslator = (
       }).catch(() => { commandRegistered = false })
     }
     const id = await $.session.id().catch(() => '')
-    if (id) await beginConversation($, ctx, id, { restore: true })
+    if (id) {
+      await beginConversation($, ctx, id, { restore: true })
+      if (options.prewarm === 'on' && (options.englishPolicy !== 'passthrough' || ctx.autoTranslate)) {
+        void daemonPrime($, ctx.daemon, { conversationId: id, generation: ctx.generation }).catch(() => undefined)
+      }
+    }
     return next(e)
   }).catch(($, e, next) => next.called ? undefined : next(e))
 

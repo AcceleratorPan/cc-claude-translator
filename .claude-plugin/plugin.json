@@ -41,6 +41,13 @@
       "description": "Set to 6 to skip short or mostly code inputs. Zero disables this shortcut.",
       "default": 0
     },
+    "prewarm": {
+      "type": "string",
+      "title": "Prewarm provider",
+      "description": "Start the provider when the session opens without sending a prompt.",
+      "options": ["on", "off"],
+      "default": "on"
+    },
     "agyModel": {
       "type": "string",
       "title": "Local model",
