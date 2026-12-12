@@ -87,7 +87,7 @@ test('AgyBackend runs in isolated empty sandbox, sets gemini-4-hydrogen-medium, 
 
     // Verify honest client identification (never spoofing Zed/JetBrains/Xcode)
     const initRpc = logs.find(l => l.type === 'rpc' && l.method === 'initialize')
-    assert.equal(initRpc.params.clientInfo.name, 'cc-gemini-translator')
+    assert.equal(initRpc.params.clientInfo.name, 'session-display')
 
     // Verify permission request was unconditionally rejected.
     const perm = logs.find(l => l.type === 'permission_result')

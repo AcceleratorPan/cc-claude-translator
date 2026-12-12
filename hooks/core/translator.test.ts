@@ -94,7 +94,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
   let stoppedDaemons = 0
 
   const host = {
-    plugin: { name: 'cc-gemini-translator', root: '/plugin-root' },
+    plugin: { name: 'session-display', root: '/plugin-root' },
     env: { get: async (name: string) => name === 'HOME' ? '/user-home' : undefined },
     command: {
       register: async (spec: any) => {
@@ -972,7 +972,7 @@ test('classic command rows discard model-bound echoes and print the translation 
   })
   const next = async (e: any) => e
   const echo = row('<command-name>/tr</command-name>\n<command-args>3</command-args>')
-  const output = row('<local-command-stdout>cc-gemini-translator: 中文译文</local-command-stdout>')
+  const output = row('<local-command-stdout>session-display: 中文译文</local-command-stdout>')
   const blocked = row('<command-name>/agy</command-name>\n<command-args>继续</command-args>')
   const other = row('<local-command-stdout>Other plugin output</local-command-stdout>')
   for (const event of [echo, output, blocked]) expect((await append(h.host, event, next)).message.content).toEqual([])

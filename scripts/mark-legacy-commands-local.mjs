@@ -15,8 +15,8 @@ const isCommand = row => row?.type === 'system' && row.subtype === 'local_comman
 const isTranslatorEcho = row => isCommand(row) &&
   /^<command-name>\/(?:tr|translator)<\/command-name>/.test(row.content ?? '')
 const isTranslatorOutput = row => isCommand(row) &&
-  (row.commandRun?.plugin === 'cc-gemini-translator' ||
-    (typeof row.content === 'string' && row.content.startsWith('<local-command-stdout>cc-gemini-translator:')))
+  (['cc-gemini-translator', 'session-display'].includes(row.commandRun?.plugin) ||
+    (typeof row.content === 'string' && /^<local-command-stdout>\s*(?:cc-gemini-translator|session-display):/.test(row.content)))
 const echoes = new Set(rows.filter(isTranslatorOutput).map(row => row.parentUuid))
 
 let changed = 0

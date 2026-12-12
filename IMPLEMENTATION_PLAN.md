@@ -21,7 +21,7 @@
 
 ## 1. 删除项（先做，降低后续改动面）
 
-1. **启动器** [scripts/claude-translator](file:///Users/mac/Downloads/Project/Translator-tailored-to-Claude/cc-claude-translator/scripts/claude-translator)：整个文件改为
+1. **启动器** [scripts/session-display](file:///Users/mac/Downloads/Project/Translator-tailored-to-Claude/cc-claude-translator/scripts/session-display)：整个文件改为
    ```sh
    #!/bin/sh
    set -eu
@@ -106,7 +106,7 @@ if (!commandRegistered) {
 1. §2.3 的 `isTextDisplayOnly`。**验证**：执行 `/tr status`（未知参数）和 `/tr off` 之后，在测试中挂一个 `session.append` 观察者，断言发往模型的行里不出现 `/tr` 或 `<command-name>`。如果仍然出现命令回显行，在 `session.append` 中找到该行（content 匹配 `^<command-name>/tr</command-name>`），尝试 `{ ...e, message: { ...e.message, isDisplayOnly: true } }`（可行性以类型定义为准）。
 2. daemon 进程：在 [translator-daemon.mjs](file:///Users/mac/Downloads/Project/Translator-tailored-to-Claude/cc-claude-translator/worker/translator-daemon.mjs) 第一行可执行代码处加 `process.title = 'node'`。
 3. socket 和 agy 工作目录改用中性名字，放在受保护的位置（§5.1）。
-4. ACP `clientInfo.name` 保持 `cc-gemini-translator`（agy 合规要求如实标识客户端身份，Claude 看不到这个名字）。
+4. ACP `clientInfo.name` 保持 `session-display`（agy 合规要求如实标识客户端身份，Claude 看不到这个名字）。
 5. README 说明剩余风险：`--plugin-dir` 路径和 `agy` 进程在 `ps` 中仍然可见。可选的规避方式是通过 marketplace 安装（`.claude-plugin/marketplace.json` 已存在），这样就不需要 `--plugin-dir`。
 
 ---

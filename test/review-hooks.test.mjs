@@ -248,3 +248,15 @@ test('raw and passthrough accept code and English words but still check paths an
   assert.ok((await submit('!raw open docs/说明.md')).drop)
   assert.ok((await submit('!raw fix，please')).drop)
 })
+
+test('display commands recognize current and legacy stdout prefixes', async () => {
+  const { $, call } = host()
+  const logs = []
+  $.ui.log = text => logs.push(text)
+  for (const name of ['session-display', ['cc', 'gemini', 'translator'].join('-')]) {
+    const text = `<local-command-stdout>${name}: local result</local-command-stdout>`
+    const row = await call('session.appendcommand', { message: { role: 'user', content: [{ type: 'text', text }] } })
+    assert.deepEqual(row.message.content, [])
+  }
+  assert.deepEqual(logs, ['local result', 'local result'])
+})

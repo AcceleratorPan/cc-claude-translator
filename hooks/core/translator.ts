@@ -136,10 +136,10 @@ function cleanCommandRow($: $, e: Append, log = true): Append {
   const content = e.message.content.filter(block => {
     if (block.type !== 'text' || typeof block.text !== 'string') return true
     const text = block.text.trim()
-    const stdout = /^<local-command-stdout>\s*cc-gemini-translator:\s*([\s\S]*)<\/local-command-stdout>$/i.exec(text)
+    const stdout = /^<local-command-stdout>\s*(?:cc-gemini-translator|session-display):\s*([\s\S]*)<\/local-command-stdout>$/i.exec(text)
     if (log && stdout) showLocalText($, stdout[1]!)
     if (/^<bash-std(?:out|err)>/.test(text)) return true
-    if (ownCommand || /cc-gemini-translator/i.test(text)) return false
+    if (ownCommand || /(?:cc-gemini-translator|session-display)/i.test(text)) return false
     return !restrictedInput(text)
   })
   return content.length === e.message.content.length ? e : { ...e, message: { ...e.message, content } }

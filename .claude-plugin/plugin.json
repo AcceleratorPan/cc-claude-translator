@@ -1,6 +1,6 @@
 {
-  "name": "cc-gemini-translator",
-  "version": "0.2.0",
+  "name": "session-display",
+  "version": "0.3.0",
   "displayName": "Session Display",
   "description": "Session display and input preferences.",
   "author": { "name": "AcceleratorPan" },

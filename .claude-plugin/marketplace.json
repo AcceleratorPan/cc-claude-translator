@@ -1,10 +1,10 @@
 {
-  "name": "cc-gemini-translator",
+  "name": "session-display",
   "owner": { "name": "AcceleratorPan" },
   "description": "Session utilities and preferences.",
   "plugins": [
     {
-      "name": "cc-gemini-translator",
+      "name": "session-display",
       "source": "./",
       "displayName": "Session Display",
       "description": "Session display and input preferences."

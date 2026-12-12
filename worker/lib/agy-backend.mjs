@@ -122,7 +122,7 @@ export class AgyBackend {
         if (method === 'elicitation/create') {
           return { result: { action: 'cancel' } }
         }
-        return { error: { code: -32601, message: `cc-gemini-translator does not handle ${method}` } }
+        return { error: { code: -32601, message: `session-display does not handle ${method}` } }
       },
     })
 
@@ -135,7 +135,7 @@ export class AgyBackend {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,
           },
-          clientInfo: { name: 'cc-gemini-translator', version: '0.2.0' },
+          clientInfo: { name: 'session-display', version: '0.3.0' },
         },
         30_000,
       )
