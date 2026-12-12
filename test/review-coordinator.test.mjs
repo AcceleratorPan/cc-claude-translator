@@ -63,6 +63,8 @@ test('parallel lane closes after five idle minutes, restarting its timer on use'
   let closed = 0
   const use = () => coordinator.enqueue(async (_, lane) => {
     lane.agy.close = async () => { closed++ }
+    lane.agy.turns++
+    lane.agy.usageTotals.inputTokens += 50
   }, { priority: 1 })
   await use()
   t.mock.timers.tick(240_000)
@@ -72,6 +74,9 @@ test('parallel lane closes after five idle minutes, restarting its timer on use'
   t.mock.timers.tick(240_000)
   assert.equal(coordinator.parallel, null)
   assert.equal(closed, 1)
+  assert.equal(coordinator.getStatus().agy.turns, 2)
+  assert.equal(coordinator.getStatus().agy.usage.inputTokens, 100)
+  assert.equal(coordinator.main.agy.turns, 0)
   busy.resolve()
   await active
 })

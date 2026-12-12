@@ -18,6 +18,14 @@ function createLane(config, agy = new AgyBackend(config), gemini = new GeminiApi
   return { agy, gemini, queue: [], running: false, active: null, pendingClose: false, lastUsedAt: Date.now(), idleTimer: null }
 }
 
+function addUsage(status, other) {
+  if (!other) return
+  status.turns += other.turns
+  for (const name in status.usage) status.usage[name] += other.usage[name]
+  const { inputTokens, cachedReadTokens } = status.usage
+  status.cacheHitPercent = inputTokens ? Math.round(100 * cachedReadTokens / inputTokens) : 0
+}
+
 export class TranslatorCoordinator {
   constructor(config = {}, { agyBackend, geminiBackend, onEvent } = {}) {
     this.config = {
@@ -37,6 +45,7 @@ export class TranslatorCoordinator {
     this.onEvent = onEvent ?? (() => {})
     this.main = createLane(this.config, agyBackend, geminiBackend)
     this.parallel = null
+    this.retired = {}
     this.activeBackendName = this.config.backend
     this.failoverInfo = null
     this.unreportedFailover = null
@@ -149,6 +158,11 @@ export class TranslatorCoordinator {
         clearTimeout(lane.idleTimer)
         lane.idleTimer = setTimeout(async () => {
           if (lane !== this.parallel || lane.running || lane.queue.length) return
+          for (const key of ['agy', 'gemini']) {
+            const totals = lane[key].getStatus()
+            addUsage(totals, this.retired[key])
+            this.retired[key] = totals
+          }
           this.parallel = null
           await Promise.allSettled([lane.agy.close(), lane.gemini.close()])
         }, 5 * 60_000).unref()
@@ -338,13 +352,10 @@ export class TranslatorCoordinator {
   getStatus() {
     const status = key => {
       const main = this.main[key].getStatus()
-      if (!this.parallel) return main
-      const other = this.parallel[key].getStatus()
-      main.turns += other.turns
-      main.ready ||= other.ready
-      for (const name in main.usage) main.usage[name] += other.usage[name]
-      const { inputTokens, cachedReadTokens } = main.usage
-      main.cacheHitPercent = inputTokens ? Math.round(100 * cachedReadTokens / inputTokens) : 0
+      addUsage(main, this.retired[key])
+      const other = this.parallel?.[key].getStatus()
+      addUsage(main, other)
+      if (other) main.ready ||= other.ready
       return main
     }
     return {
