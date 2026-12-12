@@ -167,3 +167,22 @@ test('English shortcuts respect policy, opt-in threshold and restricted text', a
   await polish.submit('one two three four five six')
   assert.equal(polish.requests.length, 2)
 })
+
+test('a burst of 100 deltas schedules only one delayed render', async () => {
+  const { $, call, auto } = host()
+  await call('session.start')
+  await auto()
+  const delayed = []
+  let renders = 0
+  $.ui.invalidate = () => renders++
+  $.clock.sleep = ms => new Promise(resolve => { if (ms === 80) delayed.push(resolve) })
+  $.http.stream = async function* () {
+    for (let i = 0; i < 100; i++) yield { text: '{"type":"delta","text":"字"}\n' }
+    yield { text: '{"type":"done"}\n' }
+  }
+  await step(call, ['First response'])
+  assert.equal(delayed.length, 1)
+  delayed[0]()
+  await tick()
+  assert.ok(renders >= 1 && renders <= 5)
+})

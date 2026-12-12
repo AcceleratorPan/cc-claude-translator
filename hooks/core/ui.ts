@@ -1,5 +1,5 @@
 import type { BuiltinToolInputs, RenderInput } from 'claude-code'
-import { containsForbiddenChinese, findForbiddenChinese, formatForbiddenSummary, hashText } from './cjk'
+import { containsForbiddenChinese, findForbiddenChinese, formatForbiddenSummary, hashTextCached } from './cjk'
 import {
   cancelPreview,
   confirmPreview,
@@ -68,7 +68,7 @@ export async function renderAssistantMessage(
   const rawText = e.props.text
   if (!rawText || !rawText.trim()) return next(e)
 
-  const hash = hashText(rawText)
+  const hash = hashTextCached(rawText)
   let record = ctx.store.outputs.get(hash)
 
   const isClassic = e.surface === 'terminal' && e.viewport?.isFullscreen === false
@@ -158,7 +158,7 @@ export async function renderAssistantMessage(
 type Questions = BuiltinToolInputs['AskUserQuestion']['questions']
 
 export function questionKey(questions: Questions) {
-  return hashText(`multiline:${JSON.stringify(questions)}`)
+  return hashTextCached(`multiline:${JSON.stringify(questions)}`)
 }
 
 export function localizeQuestions(questions: Questions, record: QuestionRecord, terminal: boolean): Questions {

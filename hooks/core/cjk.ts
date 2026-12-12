@@ -116,6 +116,16 @@ export function hashText(text: string): string {
   return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`
 }
 
+const hashes = new Map<string, string>()
+
+export function hashTextCached(text: string): string {
+  const hash = hashes.get(text) ?? hashText(text)
+  hashes.delete(text)
+  hashes.set(text, hash)
+  if (hashes.size > 512) hashes.delete(hashes.keys().next().value!)
+  return hash
+}
+
 /** Purely local Claude Code slash commands whose arguments never go to the model as natural-language prompts. */
 const LOCAL_NON_PROMPT_COMMANDS = new Set([
   'tr',

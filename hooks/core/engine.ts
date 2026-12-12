@@ -2,7 +2,7 @@ import type { SessionMessage } from 'claude-code'
 import {
   findForbiddenChinese,
   formatForbiddenSummary,
-  hashText,
+  hashTextCached,
   needsOutputTranslation,
   normalizeEnglishAsciiTypography,
   restrictedInput,
@@ -44,6 +44,7 @@ export type TranslatorCtx = {
   outputEpoch: number
   outputQueue: { hash: string; text: string; isSummary?: boolean }[]
   outputPumpRunning: boolean
+  invalidatePending?: boolean
   activeOutputStep?: { epoch: number }
   autoTranslate: boolean
   submitChain: Promise<unknown>
@@ -131,7 +132,7 @@ export function rememberOpening(store: BilingualStore, rows: readonly { role: st
     if (opening.length >= 2) break
     if (row.role !== 'user' || row.toolResults?.length || !row.text?.trim() || contextExcerpt(row.text, 2_000) === store.summary) continue
     const text = contextExcerpt(row.text, 1_200)
-    if (!opening.some(entry => entry.text === text)) opening.push({ id: hashText(row.text), role: 'user', text })
+    if (!opening.some(entry => entry.text === text)) opening.push({ id: hashTextCached(row.text), role: 'user', text })
   }
   if (opening.length > store.opening.length) {
     store.opening = opening
@@ -152,10 +153,10 @@ async function readPromptContext($: $, store: BilingualStore, snapshot?: Session
     rememberOpening(store, rows)
     scheduleSave($, store)
   }
-  const opening = store.opening.map(row => ({ ...row, id: row.id ?? hashText(row.text), opening: true as const }))
-  const summary = store.summary ? { id: 's:' + hashText(store.summary), role: 'summary' as const, text: store.summary } : undefined
+  const opening = store.opening.map(row => ({ ...row, id: row.id ?? hashTextCached(row.text), opening: true as const }))
+  const summary = store.summary ? { id: 's:' + hashTextCached(store.summary), role: 'summary' as const, text: store.summary } : undefined
   const recent = rows.filter(hasContextText).slice(-8).flatMap(({ role, text }) => {
-    const id = hashText(text)
+    const id = hashTextCached(text)
     if (opening.some(entry => entry.id === id || entry.text === contextExcerpt(text, 1_200))) return []
     if (summary && contextExcerpt(text, 2_000) === summary.text) return []
     return [{ id, role, text: contextExcerpt(text, 1_500) }]
@@ -234,8 +235,16 @@ export async function translateToStrictEnglish(
   }
 }
 
+function invalidateThrottled($: $, ctx: TranslatorCtx) {
+  if (ctx.invalidatePending) return
+  ctx.invalidatePending = true
+  void $.clock.sleep(80).then(() => $.ui.invalidate('ui.render')).finally(() => {
+    ctx.invalidatePending = false
+  }).catch(() => undefined)
+}
+
 export function enqueueOutput($: $, ctx: TranslatorCtx, text: string, isSummary?: boolean) {
-  const hash = hashText(text)
+  const hash = hashTextCached(text)
   if (!needsOutputTranslation(text)) {
     ctx.store.setOutput({ hash, english: text, isSummary, zh: text, status: 'done', backend: 'local', model: 'skip', ts: Date.now() })
     scheduleSave($, ctx.store)
@@ -279,7 +288,7 @@ export async function translateOutputBlock(
 ): Promise<void> {
   const { epoch } = opts
   if (!englishText.trim() || epoch !== ctx.outputEpoch) return
-  const hash = hashText(englishText)
+  const hash = hashTextCached(englishText)
   const { store, inFlightOutputs } = ctx
   const existing = store.outputs.get(hash)
   if (existing?.status === 'done') return
@@ -303,7 +312,7 @@ export async function translateOutputBlock(
             if (ctx.store !== store || epoch !== ctx.outputEpoch) return
             streamed = chunk === null ? '' : streamed + chunk
             store.setOutput({ ...record, zh: streamed, status: streamed ? 'streaming' : 'pending' })
-            $.ui.invalidate('ui.render')
+            invalidateThrottled($, ctx)
           })
       if (ctx.store !== store || epoch !== ctx.outputEpoch) return
       const zh = res.zh || streamed
@@ -357,7 +366,7 @@ export async function translateRounds($: $, ctx: TranslatorCtx, count: number | 
   for (const row of rows) {
     if (!row.text.trim()) continue
     if (row.role === 'user' && !row.toolResults?.length) rounds.push([])
-    else if (row.role === 'assistant') rounds.at(-1)?.push({ id: hashText(row.text), englishText: row.text })
+    else if (row.role === 'assistant') rounds.at(-1)?.push({ id: hashTextCached(row.text), englishText: row.text })
   }
 
   const selected = (count === 'all' ? rounds : rounds.slice(-count)).flat()

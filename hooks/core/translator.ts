@@ -1,7 +1,7 @@
 import type { Args, Register, RenderInput, TurnStepChunk } from 'claude-code'
 import {
   extractUserRejectionFeedback,
-  hashText,
+  hashTextCached,
   isLocalNonPromptCommand,
   isUserRejection,
   mostlyCodeOrCommands,
@@ -151,7 +151,7 @@ function setInputStatus($: $, ctx: TranslatorCtx, text?: string) {
 }
 
 function trackLiveBlock(ctx: TranslatorCtx, text: string) {
-  const hash = hashText(text)
+  const hash = hashTextCached(text)
   ctx.liveBlockHashes.add(hash)
   if (ctx.liveBlockHashes.size > 400) ctx.liveBlockHashes.delete(ctx.liveBlockHashes.values().next().value!)
   return hash
@@ -283,7 +283,7 @@ export const registerTranslator = (
           finalText = assertZeroChineseOrThrow(decision.text)
         }
 
-        const hash = hashText(finalText)
+        const hash = hashTextCached(finalText)
         if (gen !== ctx.generation) throw new StaleError()
         if (finalText !== rawText) store.setInput({
           hash,

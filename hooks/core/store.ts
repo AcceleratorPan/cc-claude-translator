@@ -1,4 +1,4 @@
-import { hashText } from './cjk'
+import { hashTextCached } from './cjk'
 import type { $, ContextEntry, OutputRecord, PromptRecord, QuestionRecord } from './types'
 
 const MAX_RECORDS = 400
@@ -54,7 +54,7 @@ export class BilingualStore {
   }
 
   getInputByText(englishText: string): PromptRecord | undefined {
-    return this.inputs.get(hashText(englishText))
+    return this.inputs.get(hashTextCached(englishText))
   }
 
   setOutput(record: OutputRecord) {
@@ -93,7 +93,7 @@ export class BilingualStore {
     const liveAssistantHashes = new Set<string>()
     for (const msg of messages) {
       if (!msg.text?.trim()) continue
-      const h = hashText(msg.text)
+      const h = hashTextCached(msg.text)
       if (msg.role === 'user') liveUserHashes.add(h)
       else if (msg.role === 'assistant') liveAssistantHashes.add(h)
     }
