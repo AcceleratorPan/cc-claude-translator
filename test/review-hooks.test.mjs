@@ -366,3 +366,27 @@ test('failover during prime or batch is visible immediately and reported only on
   await submit('继续')
   assert.equal(toasts.length, 1)
 })
+
+test('single and batch requests exclude upcoming blocks from assistant context', async () => {
+  const { $, call, auto } = host()
+  const release = Promise.withResolvers()
+  const texts = ['first', 'second', 'three', 'four'.repeat(3000)]
+  const calls = []
+  $.session.messages = async () => {
+    await release.promise
+    return texts.map(text => ({ role: 'assistant', text }))
+  }
+  $.http.stream = async function* (_, { body }) {
+    const req = JSON.parse(body)
+    calls.push(req)
+    for (const { id } of req.blocks ?? []) yield { text: JSON.stringify({ type: 'item', id, zh: '译' }) + '\n' }
+    yield { text: '{"type":"done","zh":"译"}\n' }
+  }
+  await call('session.start')
+  await auto()
+  await step(call, texts)
+  release.resolve()
+  await tick()
+  assert.equal(calls[1].blocks.length, 2)
+  for (const req of calls.slice(0, 2)) assert.ok(!req.context.some(row => row.text.startsWith('four')))
+})

@@ -310,6 +310,14 @@ async function pumpOutputs($: $, ctx: TranslatorCtx) {
   }
 }
 
+async function outputRequest($: $, ctx: TranslatorCtx, rows?: SessionMessage[]) {
+  const request = await conversationRequest($, ctx, rows)
+  const queued = new Set(ctx.outputQueue.map(block => block.hash))
+  request.context = request.context?.filter(row => row.role !== 'assistant' || !row.id ||
+    (!ctx.inFlightOutputs.has(row.id) && !queued.has(row.id)))
+  return request
+}
+
 export async function translateOutputBlock(
   $: $,
   ctx: TranslatorCtx,
@@ -331,11 +339,9 @@ export async function translateOutputBlock(
   const job = (async () => {
     try {
       let streamed = ''
-      const conversation = await conversationRequest($, ctx)
+      const conversation = await outputRequest($, ctx)
       if (epoch !== ctx.outputEpoch) return
-      // Other queued blocks will arrive as their own tasks.
-      const context = conversation.context?.filter(row => !row.id || !inFlightOutputs.has(row.id))
-      const request = { ...conversation, context, englishText, isSummary: opts.isSummary }
+      const request = { ...conversation, englishText, isSummary: opts.isSummary }
       const res = opts.classicSync
         ? await daemonTranslateOutput($, ctx.daemon, request)
         : await daemonTranslateOutputStream($, ctx.daemon, request, chunk => {
@@ -434,7 +440,7 @@ function translateBatch(
   const blocks = [...pending.values()]
   const job = (async () => {
     try {
-      const request = await conversationRequest($, ctx, rows)
+      const request = await outputRequest($, ctx, rows)
       if (!current()) return
       await daemonTranslateOutputBatch($, ctx.daemon, { ...request, blocks }, (id, zh) => {
         const block = pending.get(id)
