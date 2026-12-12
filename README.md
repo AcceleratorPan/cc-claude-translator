@@ -7,9 +7,20 @@ Session display and input refinement for [Claude Code](https://code.claude.com).
 - **Input processing** covers typed and queued prompts, prompt-bearing slash command arguments (including `/compact`), custom answers, annotations, and feedback when an action is declined. File contents and ordinary tool results pass through unchanged.
 - **Input checks** cover CJK and fullwidth characters in prose and paths. Fenced code blocks and inline code are exempt. No English words are blocked. The provider can revise a draft twice. The checks apply to edited previews, pass-through mode and `!raw` too. An exact path or command containing restricted text may be blocked.
 - **Model context** receives the prepared prompt. The configured provider processes the source text. The plugin stores the original draft in its local display cache and registers no model tools, skills, or subagents.
-- **Provider context** draws from two opening prompts, the latest summary and eight recent text messages. Each Antigravity session starts with up to four recent excerpts and receives only new context after that. The Gemini API keeps the initial context and the last six processing tasks.
-- **Concurrent input** starts in a second provider session when a reply is still being processed. Each session needs its own initial context. The reply keeps streaming without cancellation or replay. `/tr on` warms up the provider without sending a model prompt.
+- **Provider context** draws from two opening prompts, the latest summary and eight recent text messages. Each Antigravity session starts with up to four recent excerpts and receives only new context after that. The Gemini API replays up to 12,000 characters of input and question excerpts. It starts a fresh history when the budget is exceeded. Output translations stay out of that history.
+- **Concurrent input** starts in a second provider session when a reply is still being processed. Each session needs its own initial context. The reply keeps streaming without cancellation or replay. The provider can prewarm on session start or `/tr on` without sending a model prompt. Set `prewarm` to `off` to disable startup prewarming.
 - **Resume** restores original drafts and completed views from `CLAUDE_PLUGIN_DATA/sessions`. Automatic display starts off in each new or resumed conversation.
+
+Set `polishMinWords` to `6` to skip short English prompts and mostly code or command input under `polish`. The default of `0` keeps standard refinement enabled. The `minimal` policy skips English prompts of up to 12 words.
+
+### Content that reaches Claude unchanged
+
+The input checks leave these sources intact, including any CJK text they contain.
+
+- Tool results such as files read by Claude, Bash output and Git commit messages
+- Standard output and errors from `!` shell commands
+- Attachments other than queued commands, including IDE selections, `@file` references, `CLAUDE.md` and context supplied by other plugins
+- Memory written to `CLAUDE.md` through `#` on hosts that support it
 
 ## Google Antigravity (`agy`) Compliance & 1x Billing Guardrails
 
@@ -18,7 +29,7 @@ All `agy` invocations strictly follow [Google Antigravity Terms of Service](http
 - **Unmodified Official ACP Interface**: Launches only the unmodified `agy` binary with officially documented flags `['acp', '--stdio', '--sandbox']` (`assertCompliantAgyArgs` rejects `--agent`/`-agent`, `--override_user_agent_name`, `--cloud_code_endpoint`, `--dangerously-skip-permissions`, and undocumented runtime overrides).
 - **1x Standard Single-Model Gemini Tier**: Never passes `--agent` or loads `.agents/agents/*` profiles (avoiding custom-agent billing multipliers), defaults to standalone `gemini-4-hydrogen-medium` (available on all plans), rejects multi-model `orchestrator` slugs and third-party partner models on the `agy` backend (`assertCompliantAgyModel`), and forbids tool/subagent/swarm/workflow execution while processing input.
 - **Honest Client Identity & Zero Credential Extraction**: Identifies itself as `cc-gemini-translator` (never spoofing Zed/JetBrains/Xcode), never reads `~/.gemini/antigravity-cli/` or extracts OAuth tokens, never calls ACP `authenticate`, and listens only on a per-window authenticated `0600` Unix socket inside an owner-only directory.
-- **Zero-Retry Quota Halt & Official API Failover**: On `429` / `RESOURCE_EXHAUSTED`, immediately halts `agy` with zero retries and fails over to the official Gemini Developer API (`generativelanguage.googleapis.com` via your own `GEMINI_API_KEY`) if configured. Tip: keep `useG1Credits: false` ("AI Credit Overages = Never") in `agy /config` if you want automatic failover to `gemini-api` rather than consuming paid Google One AI Credits after baseline quota runs out. For high-volume automated or enterprise confidential workloads, switch to direct `gemini-api` in the plugin settings or configure `agy` with Google Cloud Pay-As-You-Go / Enterprise.
+- **Zero-Retry Quota Halt & Official API Failover**: On `429` / `RESOURCE_EXHAUSTED`, stops using `agy` for 15 minutes, tries it again on a new request after that interval, and falls back to the official Gemini Developer API (`generativelanguage.googleapis.com` via your own `GEMINI_API_KEY`) if configured. Tip: keep `useG1Credits: false` ("AI Credit Overages = Never") in `agy /config` if you want automatic failover to `gemini-api` rather than consuming paid Google One AI Credits after baseline quota runs out. For high-volume automated or enterprise confidential workloads, switch to direct `gemini-api` in the plugin settings or configure `agy` with Google Cloud Pay-As-You-Go / Enterprise.
 
 ## Requirements
 
