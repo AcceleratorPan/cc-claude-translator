@@ -5,7 +5,7 @@ Session display and input refinement for [Claude Code](https://code.claude.com).
 ## Input and session behavior
 
 - **Input processing** covers typed and queued prompts, prompt-bearing slash command arguments (including `/compact`), custom answers, annotations, and feedback when an action is declined. File contents and ordinary tool results pass through unchanged.
-- **Input checks** cover CJK, fullwidth forms and the case-insensitive strings `Chinese` and `translat`, including inside identifiers. The provider can revise a draft twice. The checks apply to edited previews, pass-through mode and `!raw` too. An exact path or command containing restricted text may be blocked.
+- **Input checks** cover CJK and fullwidth characters in prose and paths. Fenced code blocks and inline code are exempt. No English words are blocked. The provider can revise a draft twice. The checks apply to edited previews, pass-through mode and `!raw` too. An exact path or command containing restricted text may be blocked.
 - **Model context** receives the prepared prompt. The configured provider processes the source text. The plugin stores the original draft in its local display cache and registers no model tools, skills, or subagents.
 - **Provider context** draws from two opening prompts, the latest summary and eight recent text messages. Each Antigravity session starts with up to four recent excerpts and receives only new context after that. The Gemini API keeps the initial context and the last six processing tasks.
 - **Concurrent input** starts in a second provider session when a reply is still being processed. Each session needs its own initial context. The reply keeps streaming without cancellation or replay. `/tr on` warms up the provider without sending a model prompt.
@@ -84,7 +84,7 @@ The command registers as `/tr` with the description `Display controls`. Plugin m
 
 For sessions with legacy `/tr` or `/translator` transcript entries, close the session and run `node scripts/mark-legacy-commands-local.mjs /path/to/session.jsonl` before resuming. The script marks those entries as display-only and saves a backup beside the transcript.
 
-Prefix a pure ASCII English prompt with `!raw ` to bypass polishing when the text is submitted as a prompt.
+Prefix a prompt with `!raw ` to bypass polishing. CJK and fullwidth characters are allowed inside code, but still block submission in prose or paths.
 
 ## Validation & Tests
 

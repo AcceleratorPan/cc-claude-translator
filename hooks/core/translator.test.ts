@@ -389,8 +389,7 @@ test('prompt.submit translates Chinese to pure English, enforces strict red-line
     },
   }))
   const r5b = await submit('帮我排查超时，然后修复')
-  expect(r5b.drop).toContain('processing blocked after 2 retries.')
-  expect(r5b.drop).not.toMatch(/chinese|translat/i)
+  expect(r5b.drop).toContain('Translation blocked after 2 retries. Chinese characters remain')
   expect(r5b.drop).toContain('U+FF0C')
   expect(submitted.length).toBe(2)
 
@@ -981,7 +980,7 @@ test('classic command rows discard model-bound echoes and print the translation 
   expect(h.logs).toEqual(['中文译文'])
 })
 
-test('restricted wording cannot pass through raw, fallback, preview, commands, or queued input', async () => {
+test('only CJK and fullwidth prose is restricted in raw, preview, commands and queued input', async () => {
   const h = createHarness({ englishPolicy: 'passthrough' })
   await h.start()
   const next = async (e: any) => e
@@ -992,12 +991,12 @@ test('restricted wording cannot pass through raw, fallback, preview, commands, o
   for (const origin of [{ kind: 'unclassified' }, { kind: 'plugin', asUser: true }, { kind: 'scheduled-trigger' }, { kind: 'channel' }]) {
     expect((await submit('中文Ａ', { origin })).text).toBe(answer)
   }
-  expect((await submit('Translate Chinese labels')).text).toBe(answer)
-  expect((await submit('!raw Chinese')).drop).toBeTruthy()
+  expect((await submit('Translate Chinese labels')).text).toBe('Translate Chinese labels')
+  expect((await submit('!raw Chinese')).text).toBe('Chinese')
   expect((await submit('　')).drop).toBeTruthy()
   expect((await submit('继续', { isMeta: true })).drop).toBeTruthy()
   expect((await submit('/plan 继续', { command: { name: 'plan', args: '继续' } })).drop).toBeTruthy()
-  expect((await h.handlers.get('command.run')!.fn(h.host, { command: 'plan', args: 'TRANSLATE' }, next)).args).toBe(answer)
+  expect((await h.handlers.get('command.run')!.fn(h.host, { command: 'plan', args: 'TRANSLATE' }, next)).args).toBe('TRANSLATE')
 
   const append = h.handlers.get('session.append:prompt')!
   const row = { door: 'prompt', origin: { kind: 'composer' }, message: { role: 'user',
@@ -1011,11 +1010,11 @@ test('restricted wording cannot pass through raw, fallback, preview, commands, o
   expect((await attachment.fn(h.host, queued, next)).message.content[1].text).toBe(answer)
 
   h.setTranslateInput(() => ({ status: 200, body: { english: 'Here is the Chinese translation.' } }))
-  expect((await submit('Translate it')).drop).toBeTruthy()
+  expect((await submit('翻译')).text).toBe('Here is the Chinese translation.')
   const preview = createHarness({ confirmMode: 'preview' })
   await preview.start()
   preview.setOpenReturn({ isPlaced: true, value: { action: 'send', text: 'Chinese' } })
-  expect((await preview.handlers.get('prompt.submit')!.fn(preview.host, { origin: { kind: 'sdk' }, text: 'Check it.' }, next)).drop).toBeTruthy()
+  expect((await preview.handlers.get('prompt.submit')!.fn(preview.host, { origin: { kind: 'sdk' }, text: '检查' }, next)).text).toBe('Chinese')
 })
 
 test('dialog replies drop original host references and nested rejection feedback stays out of tool results', async () => {

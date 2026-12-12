@@ -141,56 +141,63 @@ function getAsciiHint(ch) {
  * with their standard ASCII equivalents (with natural English spacing).
  * Never strips or guesses Han/CJK words, Katakana/Hangul, or currency symbols.
  */
-export function replaceSimpleForbiddenSymbols(text) {
+export function replaceSimpleForbiddenSymbols(text, { skipCode = true } = {}) {
   if (typeof text !== 'string' || !text || !FORBIDDEN_CHINESE_RE.test(text)) {
     return { text: typeof text === 'string' ? text : '', replacedCount: 0, replacements: [] }
   }
 
-  const chars = Array.from(text)
   const recordMap = new Map()
   let replacedCount = 0
   let out = ''
 
-  for (let i = 0; i < chars.length; i++) {
-    const ch = chars[i]
-    const spec = getSimpleSymbolSpec(ch)
-    if (!spec) {
-      out += ch
+  const segments = skipCode ? splitCodeSegments(text) : [{ text, isCode: false }]
+  for (const part of segments) {
+    if (part.isCode) {
+      out += part.text
       continue
     }
+    const chars = Array.from(part.text)
+    for (let i = 0; i < chars.length; i++) {
+      const ch = chars[i]
+      const spec = getSimpleSymbolSpec(ch)
+      if (!spec) {
+        out += ch
+        continue
+      }
 
-    const prevOut = out.length > 0 ? out[out.length - 1] : ''
-    const rawNext = i + 1 < chars.length ? chars[i + 1] : ''
-    const nextResolved = rawNext ? getSimpleSymbolSpec(rawNext)?.ascii?.[0] ?? rawNext : ''
+      const prevOut = out.length > 0 ? out[out.length - 1] : ''
+      const rawNext = i + 1 < chars.length ? chars[i + 1] : ''
+      const nextResolved = rawNext ? getSimpleSymbolSpec(rawNext)?.ascii?.[0] ?? rawNext : ''
 
-    let piece = spec.ascii
-    if (spec.space === 'open') {
-      if (prevOut && ASCII_WORD_RE.test(prevOut)) piece = ` ${piece}`
-    } else if (spec.space === 'close') {
-      if (nextResolved && ASCII_WORD_RE.test(nextResolved)) piece = `${piece} `
-    } else if (spec.space === 'comma') {
-      const numericPair = prevOut && nextResolved && ASCII_DIGIT_RE.test(prevOut) && ASCII_DIGIT_RE.test(nextResolved)
-      if (!numericPair && nextResolved && ASCII_ALNUM_OR_TICK_RE.test(nextResolved)) piece = `${piece} `
-    } else if (spec.space === 'period') {
-      const numericPair = prevOut && nextResolved && ASCII_DIGIT_RE.test(prevOut) && ASCII_DIGIT_RE.test(nextResolved)
-      if (!numericPair && nextResolved && ASCII_ALPHA_OR_TICK_RE.test(nextResolved)) piece = `${piece} `
-    } else if (spec.space === 'colon' || spec.space === 'trail') {
-      if (nextResolved && ASCII_ALPHA_OR_TICK_RE.test(nextResolved)) piece = `${piece} `
-    }
+      let piece = spec.ascii
+      if (spec.space === 'open') {
+        if (prevOut && ASCII_WORD_RE.test(prevOut)) piece = ` ${piece}`
+      } else if (spec.space === 'close') {
+        if (nextResolved && ASCII_WORD_RE.test(nextResolved)) piece = `${piece} `
+      } else if (spec.space === 'comma') {
+        const numericPair = prevOut && nextResolved && ASCII_DIGIT_RE.test(prevOut) && ASCII_DIGIT_RE.test(nextResolved)
+        if (!numericPair && nextResolved && ASCII_ALNUM_OR_TICK_RE.test(nextResolved)) piece = `${piece} `
+      } else if (spec.space === 'period') {
+        const numericPair = prevOut && nextResolved && ASCII_DIGIT_RE.test(prevOut) && ASCII_DIGIT_RE.test(nextResolved)
+        if (!numericPair && nextResolved && ASCII_ALPHA_OR_TICK_RE.test(nextResolved)) piece = `${piece} `
+      } else if (spec.space === 'colon' || spec.space === 'trail') {
+        if (nextResolved && ASCII_ALPHA_OR_TICK_RE.test(nextResolved)) piece = `${piece} `
+      }
 
-    out += piece
-    replacedCount++
+      out += piece
+      replacedCount++
 
-    const existing = recordMap.get(ch)
-    if (existing) {
-      existing.count++
-    } else {
-      recordMap.set(ch, {
-        char: ch,
-        codePoint: formatCodePoint(ch),
-        replacement: spec.ascii,
-        count: 1,
-      })
+      const existing = recordMap.get(ch)
+      if (existing) {
+        existing.count++
+      } else {
+        recordMap.set(ch, {
+          char: ch,
+          codePoint: formatCodePoint(ch),
+          replacement: spec.ascii,
+          count: 1,
+        })
+      }
     }
   }
 
@@ -216,16 +223,48 @@ export function containsForbiddenChinese(text) {
   return typeof text === 'string' && FORBIDDEN_CHINESE_RE.test(text)
 }
 
-export function restrictedInput(text) {
-  return containsForbiddenChinese(text) || /chinese|translat/i.test(text)
+const fencedCode = /^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$/gm
+
+export function splitCodeSegments(text) {
+  const segments = []
+  let start = 0
+  function append(end, isCode) {
+    if (end > start) segments.push({ isCode, text: text.slice(start, end), start, end })
+    start = end
+  }
+  function inline(end) {
+    const offset = start
+    for (const match of text.slice(start, end).matchAll(/(`+)(?!`)([^\n]*?[^`\n])\1(?!`)/g)) {
+      const index = offset + match.index
+      if (text[index - 1] === '`') continue
+      append(index, false)
+      append(index + match[0].length, true)
+    }
+    append(end, false)
+  }
+  for (const match of text.matchAll(fencedCode)) {
+    inline(match.index)
+    append(match.index + match[0].length, true)
+  }
+  inline(text.length)
+  return segments
 }
 
-export function findForbiddenChinese(text, limit = 16) {
+export function maskCodeForGuard(text) {
+  return splitCodeSegments(text).map(part => part.isCode ? part.text.replace(/[^\n]/g, ' ') : part.text).join('')
+}
+
+export function restrictedInput(text) {
+  return containsForbiddenChinese(maskCodeForGuard(text))
+}
+
+export function findForbiddenChinese(text, limit = 8, { skipCode = true } = {}) {
   if (typeof text !== 'string' || !text) return []
   const matches = []
+  const target = skipCode ? maskCodeForGuard(text) : text
   FORBIDDEN_CHINESE_GLOBAL_RE.lastIndex = 0
   let m
-  while ((m = FORBIDDEN_CHINESE_GLOBAL_RE.exec(text)) !== null) {
+  while ((m = FORBIDDEN_CHINESE_GLOBAL_RE.exec(target)) !== null) {
     const ch = m[0]
     matches.push({
       char: ch,
@@ -245,7 +284,7 @@ export function findForbiddenChinese(text, limit = 16) {
  * returns exact counts, deduplicated codepoint inventory, and grouped contiguous spans
  * with context snippets so a rejection prompt can pinpoint every violation cleanly.
  */
-export function analyzeForbiddenChinese(text, { charLimit = 16, spanLimit = 8 } = {}) {
+export function analyzeForbiddenChinese(text, { charLimit = 16, spanLimit = 8, skipCode = true } = {}) {
   if (typeof text !== 'string' || !text) {
     return { totalCount: 0, matches: [], uniqueChars: [], spans: [], summary: '' }
   }
@@ -255,9 +294,10 @@ export function analyzeForbiddenChinese(text, { charLimit = 16, spanLimit = 8 } 
   let totalCount = 0
   let activeSpan = null
 
+  const target = skipCode ? maskCodeForGuard(text) : text
   FORBIDDEN_CHINESE_GLOBAL_RE.lastIndex = 0
   let m
-  while ((m = FORBIDDEN_CHINESE_GLOBAL_RE.exec(text)) !== null) {
+  while ((m = FORBIDDEN_CHINESE_GLOBAL_RE.exec(target)) !== null) {
     const ch = m[0]
     const start = m.index
     const end = start + ch.length
@@ -352,14 +392,14 @@ export function formatForbiddenDiagnostics(analysis) {
  */
 export function normalizeEnglishAsciiTypography(text) {
   if (typeof text !== 'string') return ''
-  return text
+  return splitCodeSegments(text).map(part => part.isCode ? part.text : part.text
     .replace(/[\u2018\u2019\u201A\u201B]/g, "'")
     .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
     .replace(/\u2026/g, '...')
     .replace(/[\u2013\u2014]/g, ' - ')
     .replace(/\u00A0/g, ' ')
     .replace(/\r\n/g, '\n')
-    .trim()
+  ).join('').trim()
 }
 
 /**

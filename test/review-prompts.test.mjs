@@ -95,3 +95,17 @@ test('plain drafts use the same action and redline checks as tagged drafts', () 
   assert.equal(parseInputRefineResponse(english, { originalText: english }).action, 'unchanged')
   assert.ok(parseInputRefineResponse('修复 foo.ts').needsRevision)
 })
+
+import { replaceSimpleForbiddenSymbols, analyzeForbiddenChinese } from '../worker/lib/cjk-guard.mjs'
+
+test('symbol repair and diagnostics preserve code and offsets', () => {
+  assert.equal(replaceSimpleForbiddenSymbols('Fix，keep `a，b`').text, 'Fix, keep `a，b`')
+  const text = '`😀，中` now 错误'
+  const analysis = analyzeForbiddenChinese(text)
+  assert.equal(analysis.totalCount, 2)
+  assert.equal(analysis.spans[0].start, text.indexOf('错'))
+  assert.ok(analysis.spans[0].snippet.includes('😀，中'))
+  assert.equal(analyzeForbiddenChinese(text, { skipCode: false }).totalCount, 4)
+  assert.equal(parseInputRefineResponse('Keep `“标题”，`').english, 'Keep `“标题”，`')
+  assert.equal(parseInputRefineResponse('Keep `“标题”，`').needsRevision, false)
+})

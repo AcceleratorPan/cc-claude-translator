@@ -330,7 +330,7 @@ export class GeminiApiBackend {
     if (parsed.needsRevision) {
       throw Object.assign(
         new Error(
-          `Translation blocked after ${MAX_REDLINE_RETRIES} retries. The result still contains restricted content (${parsed.forbiddenSummary || 'wording'}).`,
+          `Translation blocked after ${MAX_REDLINE_RETRIES} retries. The result still contains restricted content (${parsed.forbiddenSummary}).`,
         ),
         {
           errorCode: 'RED_LINE_CJK_REMAINING',

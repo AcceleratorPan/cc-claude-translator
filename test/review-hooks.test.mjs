@@ -237,3 +237,14 @@ test('session.stop lets output finish after Esc', async () => {
   const view = await call('ui.renderAssistantMessage', { props: { text: 'Finished' } })
   assert.equal(view.props.text, '已完成')
 })
+
+test('raw and passthrough accept code and English words but still check paths and prose', async () => {
+  const { submit, requests } = host({ englishPolicy: 'passthrough' })
+  for (const text of ['Chinese locale translations/', '```js\n// 注释\n```', 'keep `"标题"`']) {
+    assert.equal((await submit('!raw ' + text)).text, text)
+    assert.equal((await submit(text)).text, text)
+  }
+  assert.equal(requests.length, 0)
+  assert.ok((await submit('!raw open docs/说明.md')).drop)
+  assert.ok((await submit('!raw fix，please')).drop)
+})

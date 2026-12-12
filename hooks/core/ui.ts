@@ -1,5 +1,5 @@
 import type { BuiltinToolInputs, RenderInput } from 'claude-code'
-import { containsForbiddenChinese, findForbiddenChinese, formatForbiddenSummary, hashTextCached } from './cjk'
+import { restrictedInput, findForbiddenChinese, formatForbiddenSummary, hashTextCached } from './cjk'
 import {
   cancelPreview,
   confirmPreview,
@@ -218,8 +218,8 @@ export async function renderPreviewPane($: $, ctx: TranslatorCtx, e: RenderInput
     return Text({ dimColor: true, children: ['No prompt is awaiting confirmation.'] })
   }
 
-  const draftForbidden = containsForbiddenChinese(preview.draft)
-    ? formatForbiddenSummary(findForbiddenChinese(preview.draft))
+  const draftForbidden = restrictedInput(preview.draft)
+    ? formatForbiddenSummary(findForbiddenChinese(preview.draft, 8, { skipCode: true }))
     : ''
 
   return Box({

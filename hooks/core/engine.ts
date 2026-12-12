@@ -64,9 +64,7 @@ export function showLocalText($: $, text: string) {
 }
 
 export function displayMessage(error: unknown): string {
-  return (error instanceof Error ? error.message : String(error))
-    .replace(/chinese/gi, 'restricted')
-    .replace(/translat[a-z]*/gi, 'processing')
+  return error instanceof Error ? error.message : String(error)
 }
 
 export function updateTranslationStatus($: $, ctx: TranslatorCtx) {
@@ -184,11 +182,10 @@ export function assertZeroChineseOrThrow(text: string): string {
   const clean = normalizeEnglishAsciiTypography(text)
     .replace(/^(?:here(?: is|'s) (?:the |your )?)?(?:english |chinese )?(?:translation|translated (?:prompt|text)):\s*/i, '')
   if (!clean) throw new Error('The prepared prompt was empty. Sending was blocked.')
-  const forbidden = findForbiddenChinese(clean)
+  const forbidden = findForbiddenChinese(clean, 8, { skipCode: true })
   if (forbidden.length > 0) {
     throw new Error(`The prepared prompt still contains restricted characters (${formatForbiddenSummary(forbidden)}).`)
   }
-  if (restrictedInput(clean)) throw new Error('The prepared prompt still contains restricted wording.')
   return clean
 }
 
@@ -495,7 +492,7 @@ export async function confirmPreview($: $, ctx: TranslatorCtx) {
     return
   }
   if (restrictedInput(candidate)) {
-    preview.error = 'Remove restricted characters or wording before sending.'
+    preview.error = 'Remove restricted characters before sending.'
     $.ui.invalidate('ui.render')
     return
   }

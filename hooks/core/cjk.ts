@@ -56,15 +56,16 @@ export function needsOutputTranslation(text: string) {
 }
 
 export function restrictedInput(text: string) {
-  return containsForbiddenChinese(text) || /chinese|translat/i.test(text)
+  return containsForbiddenChinese(maskCodeForGuard(text))
 }
 
-export function findForbiddenChinese(text: string, limit = 8): ForbiddenMatch[] {
+export function findForbiddenChinese(text: string, limit = 8, { skipCode = true } = {}): ForbiddenMatch[] {
   if (typeof text !== 'string' || !text) return []
   const matches: ForbiddenMatch[] = []
+  const target = skipCode ? maskCodeForGuard(text) : text
   FORBIDDEN_CHINESE_GLOBAL_RE.lastIndex = 0
   let match: RegExpExecArray | null
-  while ((match = FORBIDDEN_CHINESE_GLOBAL_RE.exec(text)) !== null) {
+  while ((match = FORBIDDEN_CHINESE_GLOBAL_RE.exec(target)) !== null) {
     const char = match[0]!
     const cp = char.codePointAt(0)!
     matches.push({
@@ -82,14 +83,14 @@ export function formatForbiddenSummary(matches: readonly ForbiddenMatch[]): stri
 }
 
 export function normalizeEnglishAsciiTypography(text: string): string {
-  return text
+  return splitCodeSegments(text).map(part => part.isCode ? part.text : part.text
     .replace(/[\u2018\u2019\u201A\u201B]/g, "'")
     .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
     .replace(/\u2026/g, '...')
     .replace(/[\u2013\u2014]/g, ' - ')
     .replace(/\u00A0/g, ' ')
     .replace(/\r\n/g, '\n')
-    .trim()
+  ).join('').trim()
 }
 
 export function parseRawPrefix(text: string): { isRaw: boolean; body: string } {

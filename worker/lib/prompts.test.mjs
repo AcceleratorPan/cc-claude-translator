@@ -126,7 +126,7 @@ test('parseInputRefineResponse handles XML tags, JSON, unchanged verbatim, auto 
   assert.equal(preamble.english, 'Check auth.')
   for (const wording of ['CHINESE', 'translated', 'translator', 'Translation', 'Ｔｒａｎｓｌａｔｅ']) {
     const parsed = parseInputRefineResponse(JSON.stringify({ action: 'unchanged', english: wording }), { format: 'json' })
-    assert.equal(parsed.needsRevision, true)
+    assert.equal(parsed.needsRevision, false)
   }
 
   const unchanged = parseInputRefineResponse(

@@ -1,7 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import {
   analyzeForbiddenChinese,
-  containsForbiddenChinese,
   formatForbiddenDiagnostics,
   normalizeEnglishAsciiTypography,
   replaceSimpleForbiddenSymbols,
@@ -18,7 +17,7 @@ Developer to Claude (English output):
 - Use the earlier conversation to resolve vague references and to stay consistent with names and terms already in use, but never add details the developer did not imply.
 - Keep code, commands, file paths, identifiers, flags, URLs, error messages and quoted literals exactly as written, and keep any Markdown structure.
 - When the input mentions a UI label, menu item or other on-screen text that is not in English, refer to it by its meaning instead of copying it.
-- The result must read as if it had been written in English from the start: plain ASCII text with no CJK characters, fullwidth punctuation, preamble or commentary. Never use the word "Chinese" or any word containing "translat"; rephrase instead (for example "Mandarin", "zh-CN", "the original wording", "convert", "render in English").
+- The result must read as if it had been written in English from the start: plain ASCII text with no CJK characters or fullwidth punctuation outside code blocks and inline code, and no preamble or commentary.
 
 Claude to developer (Chinese output):
 - Write natural, idiomatic Simplified Chinese, the way an experienced Chinese engineer would explain it. Keep English technical terms that Chinese developers normally use as is (API, commit, token and the like).
@@ -81,7 +80,7 @@ const POLICY_GUIDANCE = {
   passthrough: 'If the input is already entirely in English, return it verbatim (action "unchanged").',
 }
 
-const MIXED_INPUT_GUIDANCE = 'If the input contains any Chinese, render all of it in English (action "translated").'
+const MIXED_INPUT_GUIDANCE = 'If the input contains Chinese outside fenced or inline code, render the prose in English and leave code untouched (action "translated").'
 
 export function makeNonce() {
   return (randomBytes(4).readUInt32BE() % 36 ** 6).toString(36).padStart(6, '0')
@@ -117,7 +116,7 @@ export function buildRedlineRejectionPrompt({ analysis, attempt, maxRetries = MA
   // Both providers already have the source and previous answer in this turn's history.
   return task(nonce, [
     `[TASK: INPUT_REFINE_REVISION (Retry ${attempt}/${maxRetries})]`,
-    'Your previous English draft still contains characters or wording that are not allowed. Revise that draft only: keep its meaning and every part that is already fine, and change just what is flagged. Replace CJK and fullwidth characters with ASCII punctuation or plain English, and reword any use of "Chinese" or of words containing "translat".',
+    'Your previous English draft still contains characters that are not allowed. Revise that draft only: keep its meaning and every part that is already fine, and change just what is flagged. Replace CJK and fullwidth characters with ASCII punctuation or plain English. Text inside fenced code blocks and inline code is exempt; leave it untouched.',
     formatForbiddenDiagnostics(analysis),
     inputFormat(format, nonce),
   ].filter(Boolean).join('\n'))
@@ -257,7 +256,7 @@ export function parseInputRefineResponse(rawText, { originalText = '', format = 
 
   // Stage 1: Scan -> mechanically replace simple fullwidth/halfwidth/CJK symbols -> re-scan.
   let autoReplacedSymbols = []
-  if (containsForbiddenChinese(english)) {
+  if (restrictedInput(english)) {
     const fixed = replaceSimpleForbiddenSymbols(english)
     if (fixed.replacedCount > 0) {
       english = fixed.text.trim()
