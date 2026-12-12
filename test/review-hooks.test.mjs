@@ -276,3 +276,15 @@ test('the prompt budget includes time spent reading the conversation', async t =
   await submit('继续')
   assert.equal(remaining, 93_750)
 })
+
+test('rendering an output error checks retry time without a host clock read', async () => {
+  const { $, call, auto } = host()
+  $.http.stream = async function* () { throw new Error('offline') }
+  $.ui.resolve = () => ({ Box: props => props, Text: props => props })
+  await call('session.start')
+  await auto()
+  await step(call, ['Try again'])
+  $.clock.now = () => assert.fail('render read host clock')
+  const row = await call('ui.renderAssistantMessage', { props: { text: 'Try again' } })
+  assert.match(row.children[1].children[0], /offline/)
+})

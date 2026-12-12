@@ -75,8 +75,7 @@ export async function renderAssistantMessage(
   if (ctx.autoTranslate && ctx.liveBlockHashes.has(hash)) {
     const epoch = ctx.outputEpoch
     const retry = record?.status === 'error' && (record.attempts ?? 0) < 3 &&
-      await $.clock.now().catch(() => Date.now()) > (record.retryAt ?? 0)
-    if (epoch !== ctx.outputEpoch) return next(e)
+      Date.now() > (record.retryAt ?? 0)
     const job = !record || retry
       ? translateOutputBlock($, ctx, rawText, {
           isSummary: e.props.isSummary, classicSync: isClassic, epoch,

@@ -89,7 +89,6 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
   const storeMap = new Map<string, unknown>()
   const spawnConfigs: any[] = []
   const timeouts: number[] = []
-  let now = Date.now()
   let stallDaemon = false
   let stoppedDaemons = 0
 
@@ -163,7 +162,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
       }),
     },
     clock: {
-      now: async () => now,
+      now: async () => Date.now(),
       sleep: (ms: number, options?: { signal?: AbortSignal }) => {
         timeouts.push(ms)
         if (stallDaemon && ms === 15_000) return Promise.resolve()
@@ -291,7 +290,6 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
     stallDaemon: (stall: boolean) => { stallDaemon = stall },
     messageReads,
     getInvalidations: () => invalidations,
-    advanceClock: (ms: number) => { now += ms },
     setSessionId: (id: string) => {
       sessionId = id
     },
@@ -907,18 +905,17 @@ test('automatic output errors retry after 30 seconds up to three attempts', asyn
     surface: 'terminal', viewport: { isFullscreen: true }, props: { text },
   }, async () => ({ type: 'engine', ref: 2 }))
   const settle = () => new Promise<void>(resolve => setTimeout(resolve, 5))
+  // Set the recorded failures in the past so Date.now() sees an expired retry.
+  h.host.clock.now = async () => Date.now() - 30_001
   await h.output(text)
   await settle()
-  expect(JSON.stringify(await render())).toContain('Temporary failure')
   expect(count()).toBe(1)
   for (let attempt = 2; attempt <= 3; attempt++) {
-    h.advanceClock(30_001)
-    await render()
+    expect(JSON.stringify(await render())).toContain('Preparing alternate view')
     await settle()
     expect(count()).toBe(attempt)
   }
-  h.advanceClock(30_001)
-  await render()
+  expect(JSON.stringify(await render())).toContain('Temporary failure')
   await settle()
   expect(count()).toBe(3)
 })
