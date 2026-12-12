@@ -16,6 +16,7 @@ import {
   daemonCloseConversation,
   daemonPrime,
   daemonShutdown,
+  notifyFailover,
 } from './daemon-client'
 import {
   assertZeroChineseOrThrow,
@@ -23,7 +24,6 @@ import {
   contextExcerpt,
   displayMessage,
   forceStopOutputs,
-  notifyFailover,
   PREVIEW_PANE_ID,
   rememberOpening,
   runPreviewDialog,
@@ -210,10 +210,9 @@ export const registerTranslator = (
     autoTranslate: false,
     submitChain: Promise.resolve(),
     inputAbort: new AbortController(),
-    daemon: createDaemonState(options, ($, info) => notifyFailover($, ctx, info)),
+    daemon: createDaemonState(options),
     inFlightOutputs: new Map(),
     inFlightQuestions: new Set(),
-    failoverNotifiedAt: 0,
   }
 
   on('session.start', async ($, e, next) => {
@@ -397,7 +396,7 @@ export const registerTranslator = (
           ctx.autoTranslate = true
           const { outputEpoch, conversationId, generation } = ctx
           void daemonPrime($, ctx.daemon, { conversationId, generation }, ctx.outputAbort.signal).then(result => {
-            if (outputEpoch === ctx.outputEpoch) notifyFailover($, ctx, result.failover)
+            if (outputEpoch === ctx.outputEpoch) notifyFailover($, ctx.daemon, result.failover)
           }).catch(() => undefined)
           updateTranslationStatus($, ctx)
           $.ui.invalidate('ui.render')

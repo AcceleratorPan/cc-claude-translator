@@ -58,6 +58,8 @@ test('AgyBackend runs in isolated empty sandbox, sets gemini-4-hydrogen-medium, 
   process.env.FAKE_AGY_SCENARIO = JSON.stringify({ logFile, attemptPermissionOnTurn: 1 })
   const backend = new AgyBackend({ agyPath: FAKE_AGY, agyModel: 'gemini-4-hydrogen-medium', agyEffort: 'inherit' })
   try {
+    await backend.prime({})
+    assert.deepEqual(readLogs(logFile).filter(e => e.type === 'rpc').map(e => e.method), ['initialize'])
     const opening = { role: 'user', text: 'Earlier prompt', opening: true }
     const res = await backend.translateInput({ text: '帮我修复登录超时', context: [opening] })
     assert.equal(res.action, 'translated')

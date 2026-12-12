@@ -323,10 +323,14 @@ export class AgyBackend {
     }
     signal?.addEventListener('abort', abort, { once: true })
     try {
+      // An agy session left idle before its first prompt can stall on that prompt.
+      if (!promptBlocks) {
+        await this.ensureClient(signal)
+        return { ok: true }
+      }
       const session = await this.ensureSession(signal)
       client = session.client
       signal?.throwIfAborted()
-      if (!promptBlocks) return { ok: true }
       const startedAt = performance.now()
       let rawText = ''
       this.inFlight = true

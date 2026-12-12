@@ -52,15 +52,22 @@ export class DaemonRequestError extends Error {
 
 export type DaemonState = {
   options: TranslatorOptions
-  onFailover: ($: $, info: FailoverInfo) => void
+  failoverNotifiedAt: number
   socket?: { path: string; authorization: string }
   readyPromise?: Promise<NonNullable<DaemonState['socket']>>
   stream?: ReturnType<$['process']['spawn']>
   stopped: boolean
 }
 
-export function createDaemonState(options: TranslatorOptions, onFailover: DaemonState['onFailover']): DaemonState {
-  return { options, onFailover, stopped: false }
+export function createDaemonState(options: TranslatorOptions): DaemonState {
+  return { options, failoverNotifiedAt: 0, stopped: false }
+}
+
+export function notifyFailover($: $, daemon: DaemonState, info: FailoverInfo | null | undefined) {
+  if (!info || info.at === daemon.failoverNotifiedAt) return
+  daemon.failoverNotifiedAt = info.at
+  $.ui.toast('AGY quota exhausted. Automatically switched to Gemini API.', { timeoutMs: 6_000 })
+  $.ui.invalidate('ui.render')
 }
 
 export type ConversationRequest = {
@@ -173,7 +180,7 @@ async function daemonEnsureStarted($: $, daemon: DaemonState) {
             if (ev.type === 'ready') {
               settleOk()
             } else if (ev.type === 'failover' && daemon.stream === proc) {
-              daemon.onFailover($, ev as FailoverInfo)
+              notifyFailover($, daemon, ev as FailoverInfo)
             } else if (ev.type === 'error') {
               settleErr(new DaemonRequestError(String(ev.message ?? 'translator daemon failed to start'), 500, 'DAEMON_START_FAILED'))
             }

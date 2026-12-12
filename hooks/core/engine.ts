@@ -14,6 +14,7 @@ import {
   daemonTranslateOutputBatch,
   daemonTranslateOutputStream,
   daemonTranslateQuestions,
+  notifyFailover,
   type BatchBlock,
   type ConversationRequest,
   type DaemonState,
@@ -25,7 +26,6 @@ import type {
   ConfirmMode,
   ContextEntry,
   DisplayMode,
-  FailoverInfo,
   InputKind,
   PreviewSession,
   TranslatorOptions,
@@ -60,7 +60,6 @@ export type TranslatorCtx = {
   inFlightOutputs: Map<string, Promise<void>>
   inFlightQuestions: Set<string>
   inputStatus?: string
-  failoverNotifiedAt: number
 }
 
 export function showLocalText($: $, text: string) {
@@ -237,13 +236,6 @@ export function assertZeroChineseOrThrow(clean: string): string {
   return clean
 }
 
-export function notifyFailover($: $, ctx: TranslatorCtx, info: FailoverInfo | null | undefined) {
-  if (!info || info.at === ctx.failoverNotifiedAt) return
-  ctx.failoverNotifiedAt = info.at
-  $.ui.toast('AGY quota exhausted. Automatically switched to Gemini API.', { timeoutMs: 6_000 })
-  $.ui.invalidate('ui.render')
-}
-
 export async function translateToStrictEnglish(
   $: $,
   ctx: TranslatorCtx,
@@ -273,7 +265,7 @@ export async function translateToStrictEnglish(
   }, remaining, signal)
   signal.throwIfAborted()
   if (request.generation !== ctx.generation) throw new StaleError()
-  notifyFailover($, ctx, res.failover)
+  notifyFailover($, ctx.daemon, res.failover)
   const preamble = /^here(?: is|'s) (?:the |your )?(?:english |chinese )?(?:translation|translated (?:prompt|text)):\s*/i
   if (typeof res.english !== 'string' || !res.english.trim()) throw new Error('The prepared prompt was empty.')
   const draft = res.action === 'unchanged' && !restrictedInput(text) ? text : res.english
@@ -418,7 +410,7 @@ function startOutputs(
                 invalidateThrottled($, ctx)
               })
           if (signal.aborted) return
-          notifyFailover($, ctx, result.failover)
+          notifyFailover($, ctx.daemon, result.failover)
           complete(id, result.zh, result)
         } else {
           await daemonTranslateOutputBatch($, ctx.daemon, { ...request, blocks: group }, signal, complete)
@@ -545,7 +537,7 @@ export function startQuestionTranslation($: $, ctx: TranslatorCtx, key: string, 
       if (outputEpoch !== ctx.outputEpoch) return
       const res = await daemonTranslateQuestions($, ctx.daemon, { ...request, questions }, ctx.outputAbort.signal)
       if (outputEpoch !== ctx.outputEpoch) return
-      notifyFailover($, ctx, res.failover)
+      notifyFailover($, ctx.daemon, res.failover)
       if (res.items.length !== questions.length) throw new Error('Incomplete question list')
       if (res.items.some((item, i) => !item.questionZh || item.optionsZh.length !== (questions[i]?.options?.length ?? 0))) {
         store.setQuestions({ hash: key, status: 'error', instance, items: res.items, ts: Date.now() })
