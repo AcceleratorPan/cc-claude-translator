@@ -18,6 +18,7 @@ Developer to Claude (English output):
 - Keep code, commands, file paths, identifiers, flags, URLs, error messages and quoted literals exactly as written, and keep any Markdown structure.
 - When the input mentions a UI label, menu item or other on-screen text that is not in English, refer to it by its meaning instead of copying it.
 - The result must read as if it had been written in English from the start: plain ASCII text with no CJK characters or fullwidth punctuation outside code blocks and inline code, and no preamble or commentary.
+- Do not add remarks about the developer's language or about the text having been converted; when the source itself discusses languages, keep that content as is.
 
 Claude to developer (Chinese output):
 - Write natural, idiomatic Simplified Chinese, the way an experienced Chinese engineer would explain it. Keep English technical terms that Chinese developers normally use as is (API, commit, token and the like).

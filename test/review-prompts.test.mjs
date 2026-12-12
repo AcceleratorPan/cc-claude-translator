@@ -109,3 +109,13 @@ test('symbol repair and diagnostics preserve code and offsets', () => {
   assert.equal(parseInputRefineResponse('Keep `“标题”，`').english, 'Keep `“标题”，`')
   assert.equal(parseInputRefineResponse('Keep `“标题”，`').needsRevision, false)
 })
+
+import { TRANSLATOR_SYSTEM_PROMPT, buildRedlineRejectionPrompt } from '../worker/lib/prompts.mjs'
+
+test('input guidance preserves language discussions without requiring English word substitutions', () => {
+  const retry = buildRedlineRejectionPrompt({ attempt: 1 })
+  assert.doesNotMatch(TRANSLATOR_SYSTEM_PROMPT + retry, /"Chinese"|"translat"|Mandarin|zh-CN/)
+  assert.match(TRANSLATOR_SYSTEM_PROMPT, /no CJK characters or fullwidth punctuation outside code blocks and inline code/)
+  assert.match(TRANSLATOR_SYSTEM_PROMPT, /when the source itself discusses languages, keep that content as is/)
+  assert.match(retry, /inline code is exempt/)
+})
