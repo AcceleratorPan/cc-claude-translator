@@ -415,7 +415,9 @@ export async function translateRounds($: $, ctx: TranslatorCtx, count: number | 
   }
   const translated = new Map<string, string>()
   const classic = ctx.knownFullscreen === false
-  const job = translateBatch($, ctx, pending, rows, translated)
+  // A full recent window may start halfway through the conversation.
+  const snapshot = last < 4096 && rows.length === last && store.opening.length < 2 ? undefined : rows
+  const job = translateBatch($, ctx, pending, snapshot, translated)
   if (!classic) {
     $.ui.toast(`Preparing ${blocks.length} blocks…`, { timeoutMs: 3_000 })
     return
@@ -446,7 +448,7 @@ function translateBatch(
       if (current() && !(err instanceof DaemonRequestError && ['CANCELLED', 'STALE_CONVERSATION'].includes(err.errorCode))) {
         const error = displayMessage(err)
         $.ui.toast(`Could not prepare the alternate view. ${error}`, { timeoutMs: 6_000 })
-        if (!rows) {
+        if (!translated) {
           const ts = Date.now()
           for (const { id, englishText } of pending.values()) {
             store.setOutput({ hash: id, english: englishText, zh: '', status: 'error', error, ts, retryAt: ts + 30_000, attempts: 1 })
@@ -459,7 +461,7 @@ function translateBatch(
         for (const { id } of blocks) inFlightOutputs.delete(id)
         for (const id of pending.keys()) {
           store.outputs.delete(id)
-          if (!rows) ctx.liveBlockHashes.delete(id)
+          if (!translated) ctx.liveBlockHashes.delete(id)
         }
         scheduleSave($, store)
         updateTranslationStatus($, ctx)

@@ -308,3 +308,15 @@ test('dialog code exemption stays inside each answer and preserves multiline fen
   assert.deepEqual(result.result.answers, { ...answers, b: 'Fix it.' })
   assert.deepEqual(requests.map(r => r.text), ['修改'])
 })
+
+test('manual translation of a recent turn cannot replace the conversation opening', async () => {
+  const { $, call, submit, requests } = host({ prewarm: 'off' })
+  const rows = Array.from({ length: 100 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', text: 'row ' + i, uuid: String(i) }))
+  $.session.messages = async ({ last }) => last ? rows.slice(-last) : []
+  $.http.stream = async function* () { yield { text: '{"type":"done"}\n' } }
+  await call('session.start')
+  await call('command.run', { command: 'tr', args: '1', origin: composer })
+  await tick()
+  await submit('继续')
+  assert.deepEqual(requests[0].context.filter(row => row.opening).map(row => row.text), ['row 0', 'row 2'])
+})
