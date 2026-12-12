@@ -244,7 +244,8 @@ lines.on('line', async line => {
     }
 
     if (text.includes('[TASK: OUTPUT_TRANSLATE]')) {
-      const chunks = ['<zh_tr', 'anslation>\n', '已定位到登录超时问题，', '正在修复 `auth.ts`。', '\n</zh_', 'translation>']
+      const nonce = /<\/task_([a-z0-9]{6})>$/.exec(text)?.[1] ?? 'translation'
+      const chunks = ['<zh_', nonce + '>\n', '已定位到登录超时问题，', '正在修复 `auth.ts`。', '\n</zh_', nonce + '>']
       for (const [index, piece] of chunks.entries()) {
         send({
           jsonrpc: '2.0',
