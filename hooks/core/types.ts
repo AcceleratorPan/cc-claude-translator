@@ -13,6 +13,7 @@ export type TranslatorOptions = {
   displayMode: DisplayMode
   confirmMode: ConfirmMode
   englishPolicy: EnglishPolicy
+  polishMinWords: number
   agyModel: string
   agyEffort: 'inherit' | 'low' | 'medium' | 'high' | 'xhigh'
   agyPath: string

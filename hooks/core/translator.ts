@@ -4,6 +4,7 @@ import {
   hashText,
   isLocalNonPromptCommand,
   isUserRejection,
+  mostlyCodeOrCommands,
   parseRawPrefix,
   restrictedInput,
 } from './cjk'
@@ -172,6 +173,7 @@ function parseOptions(raw: Record<string, unknown> = {}): TranslatorOptions {
     displayMode,
     confirmMode,
     englishPolicy,
+    polishMinWords: Number(raw.polishMinWords) || 0,
     agyModel: typeof raw.agyModel === 'string' ? raw.agyModel.trim() : 'gemini-4-hydrogen-medium',
     agyEffort,
     agyPath: typeof raw.agyPath === 'string' && raw.agyPath.trim() ? raw.agyPath.trim() : 'agy',
@@ -250,8 +252,14 @@ export const registerTranslator = (
       }
 
       const hasForbidden = restrictedInput(rawText)
-      if (!hasForbidden && ctx.options.englishPolicy === 'passthrough') {
-        return next(e)
+      if (!hasForbidden) {
+        const { englishPolicy, polishMinWords } = ctx.options
+        if (englishPolicy === 'passthrough') return next(e)
+        if (englishPolicy === 'minimal' || polishMinWords > 0) {
+          const words = rawText.trim().split(/\s+/).length
+          if (rawText.length < 8 || (englishPolicy === 'minimal' ? words <= 12 : words < polishMinWords) ||
+              mostlyCodeOrCommands(rawText)) return next(e)
+        }
       }
 
       setInputStatus($, ctx, 'Preparing the prompt…')

@@ -46,6 +46,11 @@ export function maskCodeForGuard(text: string) {
   return splitCodeSegments(text).map(part => part.isCode ? part.text.replace(/[^\n]/g, ' ') : part.text).join('')
 }
 
+export function mostlyCodeOrCommands(text: string) {
+  const lines = text.replace(fencedCode, block => block.replace(/^/gm, '> ')).split('\n')
+  return lines.filter(line => /^[$>] /.test(line)).length >= lines.length * 0.6
+}
+
 export function needsOutputTranslation(text: string) {
   return !containsForbiddenChinese(text) && /[a-z][^a-z]*[a-z][^a-z]*[a-z]/i.test(maskCodeForGuard(text))
 }

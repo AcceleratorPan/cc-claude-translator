@@ -151,3 +151,19 @@ test('automatic output skips short, code-only and CJK blocks without duplicate q
   }
   assert.equal(streams, 0)
 })
+
+test('English shortcuts respect policy, opt-in threshold and restricted text', async () => {
+  const normal = host()
+  await normal.submit('yes')
+  assert.equal(normal.requests.length, 1)
+  const minimal = host({ englishPolicy: 'minimal' })
+  assert.equal((await minimal.submit('one two three four five six seven eight nine ten eleven twelve')).text.split(' ').length, 12)
+  const polish = host({ polishMinWords: 6 })
+  for (const text of ['yes', 'continue', 'go on', '$ run this command with many arguments now', '```sh\none two three four five six\n```\nHello\nWorld']) {
+    assert.equal((await polish.submit(text)).text, text)
+  }
+  assert.equal(polish.requests.length, 0)
+  await polish.submit('修复')
+  await polish.submit('one two three four five six')
+  assert.equal(polish.requests.length, 2)
+})

@@ -35,6 +35,12 @@
       "options": ["polish", "minimal", "passthrough"],
       "default": "polish"
     },
+    "polishMinWords": {
+      "type": "number",
+      "title": "Minimum words for standard refinement",
+      "description": "Set to 6 to skip short or mostly code inputs. Zero disables this shortcut.",
+      "default": 0
+    },
     "agyModel": {
       "type": "string",
       "title": "Local model",
