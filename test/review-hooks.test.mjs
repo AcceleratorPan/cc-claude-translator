@@ -59,3 +59,14 @@ test('logout followed by start can spawn a new daemon', async () => {
   assert.equal((await submit('继续')).text, 'Fix it.')
   assert.equal(starts.length, 2)
 })
+
+test('failed hooks delegate to the host, including session start and exit', async () => {
+  const { $, handlers, call } = host()
+  $.session.id = () => { throw new Error('failure') }
+  const event = {}
+  const next = e => e
+  const result = await call('session.start', event, next).catch(() => handlers['session.start'].catch($, event, next))
+  assert.equal(result, event)
+  for (const handler of Object.values(handlers)) assert.equal(typeof handler.catch, 'function')
+  assert.equal(handlers['session.end'].catch($, event, next), event)
+})

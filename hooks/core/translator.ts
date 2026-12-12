@@ -222,7 +222,7 @@ export const registerTranslator = (
     const id = await $.session.id().catch(() => '')
     if (id) await beginConversation($, ctx, id, { restore: true })
     return next(e)
-  })
+  }).catch(($, e, next) => next.called ? undefined : next(e))
 
   on('prompt.submit', async ($, e, next) => {
     // The host pins command lines and idle meta prompts. A text rewrite there is ignored.
@@ -449,7 +449,7 @@ export const registerTranslator = (
       }
     }
     return loaded
-  })
+  }).catch(($, e, next) => next.called ? undefined : next(e))
 
   on('tool.call', { tool: ['AskUserQuestion', 'ExitPlanMode'] }, async ($, e, next) => {
     const { generation, store } = ctx
@@ -530,7 +530,7 @@ export const registerTranslator = (
       }
     }
     return next(e)
-  })
+  }).catch(($, e, next) => next.called ? undefined : next(e))
 
   on('turn.step', async function* ($, e, next) {
     if (e.agentId || !ctx.autoTranslate) return yield* next(e)
@@ -572,6 +572,8 @@ export const registerTranslator = (
     } finally {
       if (ctx.activeOutputStep === active) ctx.activeOutputStep = undefined
     }
+  }).catch(async function* ($, e, next) {
+    return yield* next(e)
   })
 
   on('turn.complete', async ($, e, next) => {
@@ -579,14 +581,14 @@ export const registerTranslator = (
       void saveBilingualStore($, ctx.store)
     }
     return next(e)
-  })
+  }).catch(($, e, next) => next.called ? undefined : next(e))
 
   on('session.stop', async ($, e, next) => {
     ctx.inputStatus = undefined
     $.ui.status(undefined)
     if (ctx.autoTranslate) void daemonCancel($, ctx.daemon, 'output')
     return next(e)
-  })
+  }).catch(($, e, next) => next.called ? undefined : next(e))
 
   on('session.end', async ($, e, next) => {
     const permanent = !['clear', 'resume'].includes(String(e.reason))
@@ -606,24 +608,24 @@ export const registerTranslator = (
     if (permanent) await daemonShutdown($, ctx.daemon, budget * 0.5).catch(() => undefined)
     else if (conversationId) void daemonCloseConversation($, ctx.daemon, conversationId, generation)
     return next(e)
-  })
+  }).catch(($, e, next) => next(e))
 
   on('ui.render', { component: 'UserMessage' }, ($, e, next) =>
     renderUserMessage($, ctx, e as RenderInput<'UserMessage'>, next as never) as never,
-  )
+  ).catch(($, e, next) => next.called ? undefined : next(e))
 
   on('ui.render', { component: 'AssistantMessage' }, ($, e, next) =>
     renderAssistantMessage($, ctx, e as RenderInput<'AssistantMessage'>, next as never) as never,
-  )
+  ).catch(($, e, next) => next.called ? undefined : next(e))
 
   on('ui.render', { component: 'AskUserQuestion' }, ($, e, next) =>
     renderAskUserQuestion($, ctx, e as RenderInput<'AskUserQuestion'>, next as never) as never,
-  )
+  ).catch(($, e, next) => next.called ? undefined : next(e))
 
   on('ui.render', { component: 'Pane' }, ($, e, next) => {
     if (e.requestId === PREVIEW_PANE_ID) {
       return renderPreviewPane($, ctx, e as RenderInput<'Pane'>) as never
     }
     return next(e)
-  })
+  }).catch(($, e, next) => next.called ? undefined : next(e))
 }
