@@ -68,7 +68,7 @@ claude plugin uninstall session-display@session-display
 The new plugin ID changes `CLAUDE_PLUGIN_DATA`. Claude Code will not automatically carry over your bilingual session cache. From this checkout, update the marketplace and install the new ID, then copy the cache.
 
 ```sh
-claude plugin uninstall cc-gemini-translator@cc-gemini-translator
+claude plugin uninstall --keep-data cc-gemini-translator@cc-gemini-translator
 claude plugin marketplace add AcceleratorPan/cc-claude-translator
 claude plugin install session-display@session-display
 node scripts/migrate-plugin-data.mjs --dry-run
