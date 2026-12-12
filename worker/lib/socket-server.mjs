@@ -27,11 +27,17 @@ export async function cleanStaleDirectories(socketPath, agyCwd) {
       const dir = path.join(root, entry.name)
       try {
         if ((await fs.promises.stat(dir)).mtimeMs >= cutoff) continue
-        if (root === work && await socketActive(path.join(runtime, entry.name, 's'))) continue
+        const link = root === work && entry.name.length === 12 ? dir + '.socket' : undefined
+        if (root === work) {
+          if (!link && path.basename(runtime) !== '.rt') continue
+          const paired = link ? await fs.promises.readlink(link) : path.join(runtime, entry.name, 's')
+          if (!paired.endsWith('/' + entry.name + '/s') || await socketActive(paired)) continue
+        }
         const files = await fs.promises.readdir(dir, { withFileTypes: true })
         const sockets = files.filter(file => file.isSocket())
         if ((await Promise.all(sockets.map(file => socketActive(path.join(dir, file.name))))).some(Boolean)) continue
         await fs.promises.rm(dir, { recursive: true, force: true })
+        if (link) await fs.promises.unlink(link)
       } catch {
         // Cleanup must not prevent a new daemon from starting.
       }

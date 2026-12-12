@@ -35,6 +35,7 @@ export class TranslatorCoordinator {
       agyEffort: config.agyEffort ?? 'inherit',
       agyPath: config.agyPath || 'agy',
       agyCwd: config.agyCwd,
+      socketPath: config.socketPath,
       rotateChars: config.rotateChars,
       rotateInputTokens: Number(process.env.CC_SD_ROTATE_TOKENS) || config.rotateInputTokens,
       geminiApiKey: config.geminiApiKey || '',

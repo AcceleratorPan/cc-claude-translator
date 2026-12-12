@@ -62,6 +62,7 @@ export class AgyBackend {
     this.effectiveModel = this.requestedModel || null
     this.effectiveEffort = this.requestedEffort === 'inherit' ? null : this.requestedEffort
     this.agyCwd = config.agyCwd
+    this.socketPath = config.socketPath
     this.sandboxDir = null
     this.client = null
     this.sessionId = null
@@ -82,6 +83,14 @@ export class AgyBackend {
       fs.mkdirSync(path.dirname(this.agyCwd), { recursive: true, mode: 0o700 })
       fs.mkdirSync(this.agyCwd, { mode: 0o700 })
       this.sandboxDir = this.agyCwd
+      // A fallback socket can be under a different TMPDIR in each window.
+      if (this.socketPath && /^[a-f0-9]{12}$/.test(path.basename(this.agyCwd)) &&
+          path.basename(path.dirname(this.agyCwd)) === 'w') {
+        try {
+          fs.symlinkSync(this.socketPath, this.agyCwd + '.socket')
+          this.socketLink = this.agyCwd + '.socket'
+        } catch {}
+      }
     } else {
       this.sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), '.session-'))
     }
@@ -499,6 +508,7 @@ export class AgyBackend {
     if (this.sandboxDir) {
       try {
         fs.rmSync(this.sandboxDir, { recursive: true, force: true })
+        if (this.socketLink) fs.unlinkSync(this.socketLink)
       } catch {}
       this.sandboxDir = null
     }

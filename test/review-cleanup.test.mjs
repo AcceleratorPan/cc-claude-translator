@@ -29,3 +29,28 @@ test('cleanup preserves live sockets, paired workspaces and recent directories',
     assert.ok(existsSync(join(root, parent, 'cccccccc')))
   }
 })
+
+test('fallback cleanup checks the owning window socket even across different temp roots', async t => {
+  const { AgyBackend } = await import('../worker/lib/agy-backend.mjs')
+  const root = mkdtempSync(join(tmpdir(), 'sd-'))
+  const socketPath = join(root, 'tmp1/12345678abcd/s')
+  const agyCwd = join(root, 'w/12345678abcd')
+  const server = listenUnixSocket(socketPath, 'token', () => {})
+  const backend = new AgyBackend({ agyCwd, socketPath })
+  t.after(async () => {
+    await backend.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+  await server.ready
+  const cleanup = () => cleanStaleDirectories(join(root, 'tmp2/98765432dcba/s'), join(root, 'w/98765432dcba'))
+  try {
+    backend.ensureSandboxDir()
+    utimesSync(agyCwd, 1, 1)
+    await cleanup()
+    assert.ok(existsSync(agyCwd))
+  } finally {
+    await server.close()
+  }
+  await cleanup()
+  assert.ok(!existsSync(agyCwd))
+})

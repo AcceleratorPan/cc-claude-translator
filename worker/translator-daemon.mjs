@@ -40,7 +40,7 @@ async function main() {
   }
 
   void cleanStaleDirectories(socketPath, init.config?.agyCwd)
-  const coordinator = new TranslatorCoordinator(init.config ?? {}, {
+  const coordinator = new TranslatorCoordinator({ ...init.config, socketPath }, {
     onEvent: event => emit(event),
   })
 
