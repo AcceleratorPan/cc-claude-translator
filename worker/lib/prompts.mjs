@@ -94,7 +94,7 @@ function escapeRe(text) {
 function tagged(text, nonce, name, legacy) {
   for (const tag of nonce ? [`${name}_${nonce}`, legacy] : [legacy]) {
     const match = new RegExp(escapeRe(`<${tag}>`) + '([\\s\\S]*)' + escapeRe(`</${tag}>`), 'i').exec(text)
-    if (match) return match[1]
+    if (match) return { body: match[1], after: text.slice(match.index + match[0].length) }
   }
 }
 
@@ -219,6 +219,9 @@ export function parseInputRefineResponse(rawText, { originalText = '', format = 
     try {
       parsed = JSON.parse(cleaned)
     } catch {
+      if (/^\{\s*"(?:action|english|notes)"\s*:|^<(?:en_[a-z0-9]{6}|translated_prompt|meta(?:_[a-z0-9]{6})?)>/i.test(cleaned)) {
+        throw new Error('Incomplete input refinement response')
+      }
       parsed = { english: cleaned }
     }
     if (!parsed || typeof parsed.english !== 'string') {
@@ -229,12 +232,9 @@ export function parseInputRefineResponse(rawText, { originalText = '', format = 
     notes = typeof parsed.notes === 'string' ? parsed.notes.trim() : ''
   } else {
     const promptMatch = tagged(rawText, nonce, 'en', 'translated_prompt')
-    const metaMatch = tagged(rawText, nonce, 'meta', 'meta')
-    if (promptMatch !== undefined) {
-      english = promptMatch.trim()
-    } else {
-      return parseInputRefineResponse(rawText, { originalText, format: 'json', nonce })
-    }
+    if (!promptMatch) return parseInputRefineResponse(rawText, { originalText, format: 'json', nonce })
+    english = promptMatch.body.trim()
+    const metaMatch = tagged(promptMatch.after, nonce, 'meta', 'meta')?.body
     if (metaMatch) {
       try {
         const meta = JSON.parse(stripOuterFence(metaMatch))
@@ -266,7 +266,8 @@ export function parseInputRefineResponse(rawText, { originalText = '', format = 
     }
   }
 
-  english = english.replace(/^(?:here(?: is|'s) (?:the |your )?)?(?:english |chinese )?(?:translation|translated (?:prompt|text)):\s*/i, '')
+  const preamble = /^(?:here(?: is|'s) (?:the |your )?)?(?:english |chinese )?(?:translation|translated (?:prompt|text)):\s*/i
+  if (action !== 'unchanged' && !preamble.test(originalText.trimStart())) english = english.replace(preamble, '')
   if (!english.trim()) throw new Error('Translator returned an empty English prompt')
   const forbiddenAnalysis = analyzeForbiddenChinese(english)
   return {
@@ -289,7 +290,7 @@ export function parseOutputTranslateResponse(rawText, { format = 'tags', nonce }
   const text = String(rawText ?? '')
   if (format === 'plain') return text
   const match = tagged(text, nonce, 'zh', 'zh_translation')
-  if (match !== undefined) return stripTagLineBreaks(match)
+  if (match) return stripTagLineBreaks(match.body)
   const open = nonce && text.includes(`<zh_${nonce}>`) ? `<zh_${nonce}>` : '<zh_translation>'
   const index = text.toLowerCase().indexOf(open)
   return index < 0 ? text : stripTagLineBreaks(text.slice(index + open.length))
@@ -297,7 +298,8 @@ export function parseOutputTranslateResponse(rawText, { format = 'tags', nonce }
 
 export class StreamingTagExtractor {
   constructor(nonce) {
-    this.tags = nonce ? [`zh_${nonce}`, 'zh_translation'] : ['zh_translation']
+    this.nonce = nonce
+    this.tag = nonce ? `zh_${nonce}` : 'zh_translation'
     this.buffer = ''
     this.emitted = ''
     this.close = undefined
@@ -305,23 +307,16 @@ export class StreamingTagExtractor {
 
   push(chunk) {
     this.buffer += chunk
-    const lower = this.buffer.toLowerCase()
-    if (this.close === undefined) {
-      const tag = this.tags.find(name => lower.includes(`<${name}>`))
-      if (tag) {
-        this.buffer = this.buffer.slice(lower.indexOf(`<${tag}>`) + tag.length + 2)
-        this.close = `</${tag}>`
-      } else {
-        if (this.buffer.trimStart().startsWith('<') || this.buffer.trimStart().length <= 16) return ''
-        this.close = ''
-      }
+    if (!this.close) {
+      const open = `<${this.tag}>`
+      const index = this.buffer.toLowerCase().indexOf(open)
+      if (index < 0) return ''
+      this.buffer = this.buffer.slice(index + open.length)
+      this.close = `</${this.tag}>`
     }
     // Hold a possible closing tag until we know whether another follows it.
-    let end = this.buffer.length
-    if (this.close) {
-      const index = this.buffer.toLowerCase().lastIndexOf(this.close)
-      end = index >= 0 ? index : Math.max(0, end - this.close.length + 1)
-    }
+    const index = this.buffer.toLowerCase().lastIndexOf(this.close)
+    const end = index >= 0 ? index : Math.max(0, this.buffer.length - this.close.length + 1)
     const piece = this.buffer.slice(0, end)
     this.buffer = this.buffer.slice(end)
     this.emitted += piece
@@ -329,16 +324,20 @@ export class StreamingTagExtractor {
   }
 
   finish() {
-    const end = this.close ? this.buffer.toLowerCase().lastIndexOf(this.close) : -1
+    if (!this.close) {
+      const full = parseOutputTranslateResponse(this.buffer, { nonce: this.nonce })
+      return { tail: full, full }
+    }
+    const end = this.buffer.toLowerCase().lastIndexOf(this.close)
     const tail = end < 0 ? this.buffer : this.buffer.slice(0, end)
     const full = this.emitted + tail
-    return { tail, full: this.close ? stripTagLineBreaks(full) : full }
+    return { tail, full: stripTagLineBreaks(full) }
   }
 }
 
 export function parseQuestionsTranslateResponse(rawText, { format = 'tags', nonce } = {}) {
   let body = String(rawText ?? '').trim()
-  if (format !== 'json') body = tagged(body, nonce, 'q', 'questions_zh') ?? body
+  if (format !== 'json') body = tagged(body, nonce, 'q', 'questions_zh')?.body ?? body
   const parsed = JSON.parse(stripOuterFence(body))
   if (!parsed || !Array.isArray(parsed.items)) {
     throw new Error('Translator returned invalid questions translation payload')

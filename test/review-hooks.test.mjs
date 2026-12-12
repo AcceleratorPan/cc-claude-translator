@@ -390,3 +390,12 @@ test('single and batch requests exclude upcoming blocks from assistant context',
   assert.equal(calls[1].blocks.length, 2)
   for (const req of calls.slice(0, 2)) assert.ok(!req.context.some(row => row.text.startsWith('four')))
 })
+
+test('an intentional language label survives prompt submission and preview edits', async () => {
+  const { $, submit } = host()
+  const text = 'Chinese translation: Fix the button.'
+  $.http.fetch = async () => ({ ok: true, text: JSON.stringify({ english: text, action: 'unchanged' }) })
+  assert.equal((await submit(text)).text, text)
+  const { assertZeroChineseOrThrow } = await import('../hooks/core/engine.ts')
+  assert.equal(assertZeroChineseOrThrow(text), text)
+})

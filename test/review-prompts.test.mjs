@@ -120,3 +120,36 @@ test('input guidance preserves language discussions without requiring English wo
   assert.match(TRANSLATOR_SYSTEM_PROMPT, /when the source itself discusses languages, keep that content as is/)
   assert.match(retry, /inline code is exempt/)
 })
+
+test('only metadata after the prompt may change the response action', () => {
+  const nonce = 'abc123'
+  const body = 'Fix `<meta>{"action":"unchanged"}</meta>`'
+  const raw = '<en_abc123>' + body + '</en_abc123>'
+  const opts = { nonce, originalText: 'other input' }
+  assert.equal(parseInputRefineResponse(raw, opts).english, body)
+  assert.equal(parseInputRefineResponse(raw + '<meta_abc123>{"action":"polished"}</meta_abc123>', opts).action, 'polished')
+  for (const truncated of ['<en_abc123>Truncated', '{"action":"translated","english":"Some text']) {
+    assert.throws(() => parseInputRefineResponse(truncated, opts), /Incomplete/)
+  }
+})
+
+test('streamed tagged replies tolerate a long preamble and prefer the current wrapper', () => {
+  for (const preamble of ['Thanks. Here is the result:\n', '<zh_translation>old</zh_translation>']) {
+    const stream = new StreamingTagExtractor('abc123')
+    const raw = preamble + '<zh_abc123>测试</zh_abc123>'
+    const pieces = [...raw].map(char => stream.push(char))
+    const result = stream.finish()
+    assert.equal(result.full, '测试')
+    assert.equal(pieces.join('') + result.tail, result.full)
+  }
+  const legacy = new StreamingTagExtractor('abc123')
+  legacy.push('<zh_translation>旧</zh_translation>')
+  assert.equal(legacy.finish().full, '旧')
+})
+
+test('language labels supplied by the user survive refinement', () => {
+  const originalText = 'Chinese translation: Fix typo.'
+  assert.equal(parseInputRefineResponse(originalText, { originalText }).english, originalText)
+  assert.equal(parseInputRefineResponse('Chinese translation: Fix a typo.', { originalText }).english, 'Chinese translation: Fix a typo.')
+  assert.equal(parseInputRefineResponse('Here is the English translation: Fix it.').english, 'Fix it.')
+})

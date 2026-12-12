@@ -196,9 +196,10 @@ async function conversationRequest($: $, ctx: TranslatorCtx, snapshot?: SessionM
   return { conversationId, generation, context, summaryId: context.find(entry => entry.role === 'summary')?.id }
 }
 
-export function assertZeroChineseOrThrow(text: string): string {
-  const clean = normalizeEnglishAsciiTypography(text)
-    .replace(/^(?:here(?: is|'s) (?:the |your )?)?(?:english |chinese )?(?:translation|translated (?:prompt|text)):\s*/i, '')
+export function assertZeroChineseOrThrow(text: string, originalText = text): string {
+  let clean = normalizeEnglishAsciiTypography(text)
+  const preamble = /^here(?: is|'s) (?:the |your )?(?:english |chinese )?(?:translation|translated (?:prompt|text)):\s*/i
+  if (!preamble.test(originalText.trimStart())) clean = clean.replace(preamble, '')
   if (!clean) throw new Error('The prepared prompt was empty. Sending was blocked.')
   const forbidden = findForbiddenChinese(clean, 8, { skipCode: true })
   if (forbidden.length > 0) {
@@ -255,7 +256,7 @@ export async function translateToStrictEnglish(
   signal.throwIfAborted()
   if (gen !== ctx.generation) throw new StaleError()
   notifyFailover($, ctx, res.failover)
-  const english = assertZeroChineseOrThrow(res.english)
+  const english = assertZeroChineseOrThrow(res.english, text)
   return {
     english,
     action: res.action,
