@@ -12,7 +12,9 @@ function contextBlock(kind, entries, omitted = 0) {
 }
 
 export class ConversationContext {
-  constructor(id) {
+  constructor(id, { rotateChars = 60_000, rotateInputTokens = 24_000 } = {}) {
+    this.rotateChars = rotateChars
+    this.rotateInputTokens = rotateInputTokens
     this.id = id
     this.closed = false
     this.ring = []
@@ -86,7 +88,7 @@ export class ConversationContext {
 
   account(prompt, response, usage) {
     this.sessionChars += prompt.length + response.length
-    this.rotate ||= this.sessionChars > 300_000 || usage?.inputTokens > 120_000
+    this.rotate ||= this.sessionChars > this.rotateChars || (usage?.inputTokens ?? 0) > this.rotateInputTokens
   }
 
   delivered(ids) {

@@ -25,6 +25,8 @@ export class TranslatorCoordinator {
       agyEffort: config.agyEffort ?? 'inherit',
       agyPath: config.agyPath || 'agy',
       agyCwd: config.agyCwd,
+      rotateChars: config.rotateChars,
+      rotateInputTokens: Number(process.env.CC_SD_ROTATE_TOKENS) || config.rotateInputTokens,
       geminiApiKey: config.geminiApiKey || '',
       geminiModel: config.geminiModel || 'gemini-2.5-flash',
       geminiBaseUrl: config.geminiBaseUrl || 'https://generativelanguage.googleapis.com',
@@ -59,7 +61,7 @@ export class TranslatorCoordinator {
     if (this.conversation?.id === conversationId && this.conversation.generation === generation) return this.conversation
     if (this.conversation) this.closeConversation(this.conversation.id, this.conversation.generation)
     this.latestGeneration = generation
-    this.conversation = new ConversationContext(conversationId)
+    this.conversation = new ConversationContext(conversationId, this.config)
     this.conversation.generation = generation
     return this.conversation
   }
@@ -86,7 +88,7 @@ export class TranslatorCoordinator {
     // Keep a single warm session until an input overlaps an output. Never replay a paid turn.
     if (priority && (lane.active?.priority === false || this.parallel?.active || this.parallel?.queue.length)) {
       lane = this.parallel ??= createLane({ ...this.config, agyCwd: undefined })
-      if (conversation) conversation = conversation.parallel ??= new ConversationContext(conversation.id)
+      if (conversation) conversation = conversation.parallel ??= new ConversationContext(conversation.id, this.config)
     }
     return new Promise((resolve, reject) => {
       const item = { task, resolve, reject, priority, signal, conversation }

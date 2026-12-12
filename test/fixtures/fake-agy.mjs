@@ -238,7 +238,7 @@ lines.on('line', async line => {
         id,
         result: {
           stopReason: 'end_turn',
-          usage: { inputTokens: promptCount === 1 ? 30000 : 200, cachedReadTokens: promptCount === 1 ? 0 : 29800, outputTokens: 25 },
+          usage: { inputTokens: promptCount === 1 ? 20000 : 200, cachedReadTokens: promptCount === 1 ? 0 : 19800, outputTokens: 25 },
         },
       })
     }
@@ -263,7 +263,7 @@ lines.on('line', async line => {
         id,
         result: {
           stopReason: 'end_turn',
-          usage: { inputTokens: 150, cachedReadTokens: 30000, outputTokens: 30 },
+          usage: { inputTokens: 150, cachedReadTokens: 20000, outputTokens: 30 },
         },
       })
     }

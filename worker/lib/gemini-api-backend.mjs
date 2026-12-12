@@ -51,7 +51,7 @@ export class GeminiApiBackend {
     this.lastError = null
     this.usageTotals = { inputTokens: 0, cachedReadTokens: 0, outputTokens: 0 }
     this.activeAbort = null
-    this.conversation = new ConversationContext()
+    this.conversation = new ConversationContext(undefined, config)
     this.resetHistory()
   }
 

@@ -65,7 +65,7 @@ export class AgyBackend {
     this.client = null
     this.sessionId = null
     this.canCloseSession = false
-    this.conversation = new ConversationContext()
+    this.conversation = new ConversationContext(undefined, config)
     this.activeChunkHandler = null
     this.turns = 0
     this.lastError = null
