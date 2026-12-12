@@ -136,3 +136,18 @@ test('a busy stream coalesces the remaining four text blocks into one batch', as
   await tick()
   assert.deepEqual(calls, [['/translate-output', undefined], ['/translate-output-batch', 4]])
 })
+
+test('automatic output skips short, code-only and CJK blocks without duplicate quotes', async () => {
+  const { $, call, auto } = host()
+  const texts = ['OK', '`longIdentifier`', '```js\nreturn true\n```', '中文 with English']
+  let streams = 0
+  $.http.stream = () => { streams++ }
+  await call('session.start')
+  await auto()
+  await step(call, texts)
+  for (const text of texts) {
+    const row = { props: { text } }
+    assert.equal(await call('ui.renderAssistantMessage', row), row)
+  }
+  assert.equal(streams, 0)
+})

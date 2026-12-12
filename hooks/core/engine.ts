@@ -3,6 +3,7 @@ import {
   findForbiddenChinese,
   formatForbiddenSummary,
   hashText,
+  needsOutputTranslation,
   normalizeEnglishAsciiTypography,
   restrictedInput,
 } from './cjk'
@@ -235,6 +236,11 @@ export async function translateToStrictEnglish(
 
 export function enqueueOutput($: $, ctx: TranslatorCtx, text: string, isSummary?: boolean) {
   const hash = hashText(text)
+  if (!needsOutputTranslation(text)) {
+    ctx.store.setOutput({ hash, english: text, isSummary, zh: text, status: 'done', backend: 'local', model: 'skip', ts: Date.now() })
+    scheduleSave($, ctx.store)
+    return
+  }
   ctx.store.setOutput({ hash, english: text, isSummary, zh: '', status: 'pending', ts: Date.now() })
   ctx.outputQueue.push({ hash, text, isSummary })
   if (!ctx.outputPumpRunning) void pumpOutputs($, ctx)

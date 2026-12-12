@@ -95,7 +95,7 @@ export async function renderAssistantMessage(
     record = ctx.store.outputs.get(hash)
   }
 
-  if (!record) return next(e)
+  if (!record || record.model === 'skip') return next(e)
 
   if (mode === 'zh-only') {
     if ((record.status === 'done' || record.status === 'streaming') && record.zh) {

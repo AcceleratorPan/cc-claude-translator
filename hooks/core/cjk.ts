@@ -15,6 +15,41 @@ export function containsForbiddenChinese(text: string): boolean {
   return typeof text === 'string' && FORBIDDEN_CHINESE_RE.test(text)
 }
 
+const fencedCode = /^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$/gm
+
+export function splitCodeSegments(text: string) {
+  const segments: { isCode: boolean; text: string; start: number; end: number }[] = []
+  let start = 0
+  function append(end: number, isCode: boolean) {
+    if (end > start) segments.push({ isCode, text: text.slice(start, end), start, end })
+    start = end
+  }
+  function inline(end: number) {
+    const offset = start
+    for (const match of text.slice(start, end).matchAll(/(`+)(?!`)([^\n]*?[^`\n])\1(?!`)/g)) {
+      const index = offset + match.index
+      if (text[index - 1] === '`') continue
+      append(index, false)
+      append(index + match[0].length, true)
+    }
+    append(end, false)
+  }
+  for (const match of text.matchAll(fencedCode)) {
+    inline(match.index)
+    append(match.index + match[0].length, true)
+  }
+  inline(text.length)
+  return segments
+}
+
+export function maskCodeForGuard(text: string) {
+  return splitCodeSegments(text).map(part => part.isCode ? part.text.replace(/[^\n]/g, ' ') : part.text).join('')
+}
+
+export function needsOutputTranslation(text: string) {
+  return !containsForbiddenChinese(text) && /[a-z][^a-z]*[a-z][^a-z]*[a-z]/i.test(maskCodeForGuard(text))
+}
+
 export function restrictedInput(text: string) {
   return containsForbiddenChinese(text) || /chinese|translat/i.test(text)
 }
