@@ -202,7 +202,7 @@ export async function translateToStrictEnglish(
   text: string,
   kind: InputKind,
   snapshot?: ConversationRequest,
-  timeout?: AbortSignal,
+  timeout?: { signal: AbortSignal; remaining: () => number },
 ): Promise<{
   english: string
   action: 'translated' | 'polished' | 'unchanged'
@@ -211,12 +211,11 @@ export async function translateToStrictEnglish(
   model: string
 }> {
   const gen = ctx.generation
-  const signal = timeout ? AbortSignal.any([ctx.inputAbort.signal, timeout]) : ctx.inputAbort.signal
-  const deadline = Date.now() + 95_000
+  const signal = timeout ? AbortSignal.any([ctx.inputAbort.signal, timeout.signal]) : ctx.inputAbort.signal
   const request = snapshot ?? await conversationRequest($, ctx)
   if (request.generation !== ctx.generation) throw new StaleError()
-  const remaining = deadline - Date.now()
-  if (remaining <= 0) throw new DaemonRequestError('Input translation timed out', 504, 'TRANSLATION_TIMEOUT')
+  const remaining = timeout?.remaining()
+  if (remaining !== undefined && remaining <= 0) throw new DaemonRequestError('Input translation timed out', 504, 'TRANSLATION_TIMEOUT')
   let requestId: string | undefined
   const cancel = () => {
     if (requestId) void daemonCancelRequest($, ctx.daemon, requestId)

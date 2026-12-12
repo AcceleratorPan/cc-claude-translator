@@ -260,3 +260,19 @@ test('display commands recognize current and legacy stdout prefixes', async () =
   }
   assert.deepEqual(logs, ['local result', 'local result'])
 })
+
+test('the prompt budget includes time spent reading the conversation', async t => {
+  const { $, call, submit } = host({ prewarm: 'off' })
+  await call('session.start')
+  let now = 0
+  t.mock.method(Date, 'now', () => now)
+  $.session.messages = async () => { now += 1250; return [] }
+  let remaining
+  const fetch = $.http.fetch
+  $.http.fetch = (url, options) => {
+    remaining = options.timeoutMs
+    return fetch(url, options)
+  }
+  await submit('继续')
+  assert.equal(remaining, 93_750)
+})

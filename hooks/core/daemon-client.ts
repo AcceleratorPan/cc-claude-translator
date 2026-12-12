@@ -262,10 +262,10 @@ export function daemonTranslateInput(
     kind: InputKind
     englishPolicy: EnglishPolicy
   },
-  timeoutMs = 95_000,
+  remaining: number | undefined,
   onRequest?: (requestId: string) => void,
 ): Promise<TranslateInputResponse> {
-  return daemonRequestJson<TranslateInputResponse>($, daemon, 'POST', '/translate-input', params, timeoutMs, onRequest)
+  return daemonRequestJson<TranslateInputResponse>($, daemon, 'POST', '/translate-input', params, remaining, onRequest)
 }
 
 export function daemonTranslateOutput(
