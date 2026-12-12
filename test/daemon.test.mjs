@@ -220,7 +220,7 @@ function readEvents(file) {
 
 const readBatch = response => response.text.trim().split('\n').map(line => JSON.parse(line))
 
-test('daemon primes, streams batch items, preempts on input, and switches conversations during output', async () => {
+test('daemon warms up without a prompt, overlaps input with batch and streaming output, and switches conversations', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-tr-session-'))
   const socketPath = path.join(dir, '.rt', 'one', 's')
   const agyCwd = path.join(dir, 'w', 'one')
@@ -247,6 +247,7 @@ test('daemon primes, streams batch items, preempts on input, and switches conver
     assert.equal((await rpc('/prime', { ...old, context: [{ role: 'assistant', text: 'Reference only' }] })).status, 200)
     assert.equal(fs.statSync(agyCwd).mode & 0o777, 0o700)
 
+    assert.equal(readEvents(logFile).some(event => event.method === 'session/prompt'), false)
     const first = batch()
     await until(() => batchCount() === 1)
     const input = await rpc('/translate-input', { ...old, text: '继续' })
@@ -254,20 +255,31 @@ test('daemon primes, streams batch items, preempts on input, and switches conver
     assert.equal(JSON.parse(input.text).english, 'Investigate and fix the login timeout issue cleanly.')
     assert.deepEqual(readBatch(await first).map(event => event.id ?? event.type), ['a', 'b', 'done'])
     const prompts = readEvents(logFile).filter(event => event.method === 'session/prompt').map(event => event.params.prompt[0].text)
-    assert.deepEqual(prompts.slice(0, 4).map(prompt => /\[TASK: (\w+)\]/.exec(prompt)[1]), ['PRIME', 'OUTPUT_BATCH', 'INPUT_REFINE', 'OUTPUT_BATCH'])
+    assert.deepEqual(prompts.map(prompt => /\[TASK: (\w+)\]/.exec(prompt)[1]), ['OUTPUT_BATCH', 'INPUT_REFINE', 'OUTPUT_TRANSLATE'])
+    assert.doesNotMatch(prompts[1], /Reference only/)
+    assert.equal(readEvents(logFile).some(event => event.method === 'session/cancel'), false)
+    assert.equal(readEvents(logFile).filter(event => event.type === 'spawn').length, 2)
 
     const streamCount = () => readEvents(logFile).filter(event => event.type === 'output_streaming').length
     const previousStreams = streamCount()
     const streaming = rpc('/translate-output', { ...old, englishText: 'Streaming output', stream: true })
     await until(() => streamCount() > previousStreams)
+    const overlap = await rpc('/translate-input', { ...old, text: '继续', context: [{ role: 'assistant', text: 'Latest reply' }] })
+    assert.equal(overlap.status, 200)
+    const completed = readBatch(await streaming)
+    assert.equal(completed.at(-1).type, 'done')
+    assert.equal(completed.some(event => event.type === 'reset'), false)
+    assert.equal(completed.filter(event => event.type === 'delta').map(event => event.text).join('').trim(), completed.at(-1).zh)
+    const again = rpc('/translate-output', { ...old, englishText: 'Another reply', stream: true })
+    await until(() => streamCount() > previousStreams + 1)
     await rpc('/cancel', { scope: 'output' })
-    const events = readBatch(await streaming)
+    const events = readBatch(await again)
     assert.ok(events.some(event => event.type === 'delta'))
     assert.equal(events.at(-1).errorCode, 'CANCELLED')
-    assert.equal(readEvents(logFile).filter(event => event.method === 'session/cancel').length, 2)
+    assert.equal(readEvents(logFile).filter(event => event.method === 'session/cancel').length, 1)
 
     const cancelled = batch()
-    await until(() => batchCount() === 3)
+    await until(() => batchCount() === 2)
     const started = Date.now()
     await rpc('/conversation/close', old)
     assert.equal((await rpc('/translate-input', { ...fresh, text: '你好' })).status, 200)
@@ -275,7 +287,8 @@ test('daemon primes, streams batch items, preempts on input, and switches conver
     assert.equal(readBatch(await cancelled).at(-1).errorCode, 'CANCELLED')
     assert.equal((await rpc('/translate-output-batch', { ...old, blocks: [] })).status, 409)
     const lifecycle = readEvents(logFile).filter(event => ['session/new', 'session/close'].includes(event.method))
-    assert.deepEqual(lifecycle.map(event => event.method), ['session/new', 'session/close', 'session/new'])
+    assert.equal(lifecycle.filter(event => event.method === 'session/new').length, 3)
+    assert.equal(lifecycle.filter(event => event.method === 'session/close').length, 2)
 
     const resumed = { ...old, generation: 5 }
     assert.equal((await rpc('/translate-input', { ...resumed, text: '继续' })).status, 200)

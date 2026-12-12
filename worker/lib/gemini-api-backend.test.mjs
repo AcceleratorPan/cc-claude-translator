@@ -176,14 +176,14 @@ test('GeminiApiBackend replaces simple symbols directly, retries up to 2 times f
     assert.match(retry1Text, /'登' \(U\+767B/)
     assert.match(retry1Text, /'设' \(U\+8BBE/)
     assert.doesNotMatch(retry1Text, /U\+FF0C/)
-    assert.match(retry1Text, /Fix the 登录 bug, please check \[设置\]\./)
+    assert.doesNotMatch(retry1Text, /REJECTED_ENGLISH_DRAFT|ORIGINAL_USER_INPUT/)
     assert.equal(mock.requests[startIdx + 1].body.generationConfig.temperature, 0)
 
     const retry2Text = mock.requests[startIdx + 2].body.contents.at(-1).parts[0].text
     assert.match(retry2Text, /\[TASK: INPUT_REFINE_REVISION \(Retry 2\/2\)\]/)
     assert.match(retry2Text, /'设' \(U\+8BBE/)
     assert.doesNotMatch(retry2Text, /U\+FF0C/)
-    assert.match(retry2Text, /Fix the login bug for 设置, please\./)
+    assert.doesNotMatch(retry2Text, /REJECTED_ENGLISH_DRAFT|ORIGINAL_USER_INPUT/)
     assert.equal(mock.requests[startIdx + 1].body.contents.length, 6)
     assert.equal(mock.requests[startIdx + 2].body.contents.length, 8)
 

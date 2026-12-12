@@ -1,10 +1,11 @@
-import type { Register, RenderInput, TurnStepChunk } from 'claude-code'
+import type { Args, Register, RenderInput, TurnStepChunk } from 'claude-code'
 import {
-  containsForbiddenChinese,
   extractUserRejectionFeedback,
   hashText,
   isLocalNonPromptCommand,
+  isUserRejection,
   parseRawPrefix,
+  restrictedInput,
 } from './cjk'
 import {
   createDaemonState,
@@ -17,13 +18,13 @@ import {
   assertZeroChineseOrThrow,
   beginConversation,
   contextExcerpt,
-  conversationRequest,
   displayMessage,
   forceStopOutputs,
   notifyFailover,
   PREVIEW_PANE_ID,
   rememberOpening,
   runPreviewDialog,
+  showLocalText,
   StaleError,
   translateOutputBlock,
   translateRounds,
@@ -51,7 +52,97 @@ import {
   renderUserMessage,
 } from './ui'
 
-let commandRegistered = false
+function userSource(origin: { kind: string; asUser?: boolean }) {
+  return ['composer', 'bridge', 'sdk', 'unclassified', 'scheduled-trigger', 'slack-ping', 'channel',
+    'projects-relay', 'auto-continuation'].includes(origin.kind) || origin.asUser === true
+}
+
+function blockedCommand({ command, text }: Args<'prompt.submit'>) {
+  return command && (command.name === 'tr' || restrictedInput(command.name) || restrictedInput(command.args) || restrictedInput(text))
+}
+
+type Append = Args<'session.append'>
+
+async function prepareUserRow($: $, e: Append, ctx?: TranslatorCtx): Promise<Append> {
+  const { message, origin, door } = e
+  const tool = origin?.kind === 'tool' ? origin.tool : ''
+  const dialog = tool === 'AskUserQuestion' || tool === 'ExitPlanMode'
+  if (door === 'attachment' && message.name !== 'queued_command') return e
+  if ((door === 'delivery' || door === 'note' || door === 'queue') && !userSource(origin)) return e
+  if (message.role === 'assistant') return e
+
+  const generation = ctx?.generation
+  async function prepare(text: string, kind: InputKind) {
+    if (!restrictedInput(text)) return text
+    if (ctx && generation === ctx.generation) {
+      try {
+        return (await translateToStrictEnglish($, ctx, text, kind)).english
+      } catch (err) {
+        $.ui.toast(`Could not prepare the response. ${displayMessage(err)}`, { timeoutMs: 5_000 })
+      }
+    }
+    return kind === 'rejection' ? 'The user declined this action.' : 'Please ask the user to resend their response.'
+  }
+
+  let changed = false
+  const content = []
+  for (const block of message.content) {
+    if (block.type === 'text' && typeof block.text === 'string') {
+      const toolMessage = door === 'tool-result' || door === 'tool-message'
+      if (toolMessage && !dialog && !isUserRejection(block.text)) {
+        content.push(block)
+        continue
+      }
+      const text = await prepare(block.text, dialog ? 'answer' : toolMessage ? 'rejection' : 'prompt')
+      changed ||= text !== block.text
+      content.push({ ...block, text })
+    } else if (block.type === 'tool_result' && (dialog || block.is_error === true)) {
+      // A rejection can span several text blocks beside images. Leave ordinary tool bytes alone.
+      const feedback = async (text: string) => {
+        if (dialog) return prepare(text, block.is_error ? 'rejection' : 'answer')
+        const match = extractUserRejectionFeedback(text)
+        return match ? match.prefix + await prepare(match.feedback, 'rejection') : text
+      }
+      let value = block.content
+      if (typeof value === 'string') {
+        value = await feedback(value)
+        changed ||= value !== block.content
+      } else if (Array.isArray(value)) {
+        const parts = []
+        let rejection = false
+        for (const part of value) {
+          if (part?.type !== 'text' || typeof part.text !== 'string') {
+            parts.push(part)
+            continue
+          }
+          const text = rejection ? await prepare(part.text, 'rejection') : await feedback(part.text)
+          rejection ||= block.is_error === true && isUserRejection(part.text)
+          changed ||= text !== part.text
+          parts.push({ ...part, text })
+        }
+        value = parts
+      }
+      content.push({ ...block, content: value })
+    } else content.push(block)
+  }
+  return changed ? { ...e, message: { ...message, content } } : e
+}
+
+function cleanCommandRow($: $, e: Append, log = true): Append {
+  if (e.message.role !== 'user') return e
+  const ownCommand = e.message.content.some(block => block.type === 'text' && typeof block.text === 'string'
+    && /<command-name>\s*\/?(?:tr|translator)\s*<\/command-name>/i.test(block.text))
+  const content = e.message.content.filter(block => {
+    if (block.type !== 'text' || typeof block.text !== 'string') return true
+    const text = block.text.trim()
+    const stdout = /^<local-command-stdout>\s*cc-gemini-translator:\s*([\s\S]*)<\/local-command-stdout>$/i.exec(text)
+    if (log && stdout) showLocalText($, stdout[1]!)
+    if (/^<bash-std(?:out|err)>/.test(text)) return true
+    if (ownCommand || /cc-gemini-translator/i.test(text)) return false
+    return !restrictedInput(text)
+  })
+  return content.length === e.message.content.length ? e : { ...e, message: { ...e.message, content } }
+}
 
 function setInputStatus($: $, ctx: TranslatorCtx, text?: string) {
   ctx.inputStatus = text
@@ -97,6 +188,7 @@ export const registerTranslator = (
   on: Parameters<Register>[0],
   rawOptions: Record<string, unknown>,
 ): void => {
+  let commandRegistered = false
   const options = parseOptions(rawOptions)
   const ctx: TranslatorCtx = {
     options,
@@ -132,24 +224,29 @@ export const registerTranslator = (
   })
 
   on('prompt.submit', async ($, e, next) => {
-    if (e.command || e.isMeta) return next(e)
-    if (e.origin.kind !== 'composer' && e.origin.kind !== 'bridge' && e.origin.kind !== 'sdk') return next(e)
+    // The host pins command lines and idle meta prompts. A text rewrite there is ignored.
+    if (e.command) return blockedCommand(e) ? { drop: 'This command cannot be sent.' } : next(e)
+    if (!userSource(e.origin)) return next(e)
+    if (e.isMeta && !e.turnId) {
+      return restrictedInput(e.text) ? { drop: 'This prompt cannot be sent.' } : next(e)
+    }
+    if (e.origin.kind !== 'composer' && e.origin.kind !== 'bridge' && e.origin.kind !== 'sdk' && !restrictedInput(e.text)) return next(e)
     const gen = ctx.generation
     const run = ctx.submitChain.then(async () => {
       if (gen !== ctx.generation) return { drop: 'The session changed. Send the prompt again.' }
       const rawText = e.text
-      if (!rawText.trim()) return next(e)
+      if (!rawText.trim()) return restrictedInput(rawText) ? { drop: 'Enter a prompt to send.' } : next(e)
 
       const { isRaw, body } = parseRawPrefix(rawText)
       if (isRaw) {
-        if (containsForbiddenChinese(body)) {
+        if (restrictedInput(body)) {
           $.ui.toast('Prompt blocked. The !raw prefix requires supported characters.', { timeoutMs: 5_000 })
           return { drop: 'Prompt blocked. Remove restricted characters or remove !raw to enable input processing.' }
         }
         return body.trim() ? next({ ...e, text: body }) : { drop: 'Enter an English prompt to send.' }
       }
 
-      const hasForbidden = containsForbiddenChinese(rawText)
+      const hasForbidden = restrictedInput(rawText)
       if (!hasForbidden && ctx.options.englishPolicy === 'passthrough') {
         return next(e)
       }
@@ -195,8 +292,9 @@ export const registerTranslator = (
         if (err instanceof StaleError || gen !== ctx.generation) return { drop: 'The session changed. Send the prompt again.' }
         setInputStatus($, ctx)
         const msg = displayMessage(err)
-        if (hasForbidden) {
+        if (hasForbidden || ctx.confirmMode === 'preview') {
           $.ui.toast(`Prompt blocked. ${msg}`, { timeoutMs: 7_000 })
+          if (!hasForbidden) return { drop: 'Prompt review failed. Nothing was sent.' }
           return { drop: `Prompt blocked because it contains restricted characters. ${msg}` }
         }
         $.ui.toast(`English refinement failed. The original English prompt was sent. ${msg}`, { timeoutMs: 5_000 })
@@ -208,7 +306,8 @@ export const registerTranslator = (
   }).catch(($, e, next) => {
     setInputStatus($, ctx)
     if (next.called) return next(e)
-    if (containsForbiddenChinese(e.text)) {
+    if (e.command) return blockedCommand(e) ? { drop: 'This command cannot be sent.' } : next(e)
+    if (restrictedInput(e.text) || ctx.confirmMode === 'preview') {
       const reason = displayMessage(next.error?.message || next.error?.kind || 'hook error')
       $.ui.toast(`Prompt blocked because input processing failed. ${reason}`, { timeoutMs: 7_000 })
       return { drop: `Prompt blocked because input processing failed. ${reason}` }
@@ -217,34 +316,30 @@ export const registerTranslator = (
   })
 
   on('session.compact', async ($, e, next) => {
-    if (e.agentId) return next(e)
-
     const { generation, store } = ctx
     let nextEvent = e
-    if (e.instructions && (containsForbiddenChinese(e.instructions) || ctx.options.englishPolicy !== 'passthrough')) {
-      const hasForbidden = containsForbiddenChinese(e.instructions)
+    if (e.instructions && restrictedInput(e.instructions)) {
       setInputStatus($, ctx, 'Preparing /compact instructions…')
       try {
         const refined = await translateToStrictEnglish($, ctx, e.instructions, 'compact')
         nextEvent = { ...e, instructions: refined.english }
       } catch (err) {
         if (err instanceof StaleError) return { skip: err.message }
-        if (hasForbidden) {
-          const msg = displayMessage(err)
-          $.ui.toast(`/compact blocked. ${msg}`, { timeoutMs: 7_000 })
-          return { skip: `/compact blocked because instruction processing failed. ${msg}` }
-        }
+        $.ui.toast(`/compact blocked. ${displayMessage(err)}`, { timeoutMs: 7_000 })
+        return { skip: 'Could not prepare the instructions.' }
       } finally {
         if (generation === ctx.generation) setInputStatus($, ctx)
       }
     }
 
     const result = await next(nextEvent)
-    if (generation === ctx.generation && e.trigger !== 'precompute' && !result.skip && Array.isArray(result.messages)) {
+    if (!e.agentId && generation === ctx.generation && e.trigger !== 'precompute' && !result.skip && Array.isArray(result.messages)) {
       const summary = result.messages[0]?.text
       if (summary?.trim()) {
         rememberOpening(store, e.messages)
         store.summary = contextExcerpt(summary, 2_000)
+        store.cursor = undefined
+        store.recent = []
         store.dirty = true
         void saveBilingualStore($, store)
       }
@@ -253,8 +348,8 @@ export const registerTranslator = (
   }).catch(($, e, next) => {
     setInputStatus($, ctx)
     if (next.called) return next(e)
-    if (e.instructions && containsForbiddenChinese(e.instructions)) {
-      return { skip: `/compact blocked because instruction processing failed. ${displayMessage(next.error?.message || next.error?.kind || 'error')}` }
+    if (e.instructions && restrictedInput(e.instructions)) {
+      return { skip: 'Could not prepare the instructions.' }
     }
     return next(e)
   })
@@ -268,20 +363,17 @@ export const registerTranslator = (
         if (ctx.autoTranslate) {
           $.ui.toast('Automatic display is already on.', { timeoutMs: 3_000 })
         } else {
-          forceStopOutputs(ctx)
           ctx.autoTranslate = true
-          const epoch = ctx.outputEpoch
-          void conversationRequest($, ctx).then(async request => {
-            if (epoch !== ctx.outputEpoch) return
-            const result = await daemonPrime($, ctx.daemon, request)
-            if (epoch === ctx.outputEpoch) notifyFailover($, ctx, result.failover)
+          const { outputEpoch, conversationId, generation } = ctx
+          void daemonPrime($, ctx.daemon, { conversationId, generation }).then(result => {
+            if (outputEpoch === ctx.outputEpoch) notifyFailover($, ctx, result.failover)
           }).catch(() => undefined)
           updateTranslationStatus($, ctx)
           $.ui.invalidate('ui.render')
           $.ui.toast('Automatic display on.', { timeoutMs: 3_000 })
         }
       } else if (arg === 'off') {
-        if (!ctx.autoTranslate) {
+        if (!ctx.autoTranslate && !ctx.inFlightOutputs.size) {
           $.ui.toast('Automatic display is already off.', { timeoutMs: 3_000 })
         } else {
           forceStopOutputs(ctx)
@@ -294,7 +386,7 @@ export const registerTranslator = (
         if (ctx.autoTranslate) $.ui.toast('Automatic display is on.', { timeoutMs: 3_000 })
         else {
           const text = await translateRounds($, ctx, arg === 'all' ? arg : Number(arg || 1))
-          if (text) return { ...displayOnly, text }
+          if (text) showLocalText($, text)
         }
       } else {
         $.ui.toast('Usage: /tr [on|off|all|N]', { timeoutMs: 6_000 })
@@ -302,16 +394,20 @@ export const registerTranslator = (
       return displayOnly
     }
 
-    if (e.command !== 'compact' && !isLocalNonPromptCommand(e.command) && e.args.trim() && containsForbiddenChinese(e.args)) {
+    if (restrictedInput(e.command)) {
+      $.ui.toast('Unsupported command name.', { timeoutMs: 5_000 })
+      return { isTextDisplayOnly: true }
+    }
+    if (!isLocalNonPromptCommand(e.command) && restrictedInput(e.args)) {
       setInputStatus($, ctx, `Preparing /${e.command} arguments…`)
       try {
-        const refined = await translateToStrictEnglish($, ctx, e.args, 'command')
+        const refined = await translateToStrictEnglish($, ctx, e.args, e.command === 'compact' ? 'compact' : 'command')
         setInputStatus($, ctx)
         return next({ ...e, args: refined.english })
       } catch (err) {
         setInputStatus($, ctx)
-        const msg = displayMessage(err)
-        return { text: `/${e.command} blocked: ${msg}`, isTextDisplayOnly: true }
+        $.ui.toast(`/${e.command} blocked. ${displayMessage(err)}`, { timeoutMs: 6_000 })
+        return { isTextDisplayOnly: true }
       }
     }
 
@@ -324,8 +420,10 @@ export const registerTranslator = (
     }
     setInputStatus($, ctx)
     if (next.called) return next(e)
-    if (e.command !== 'compact' && !isLocalNonPromptCommand(e.command) && containsForbiddenChinese(e.args)) {
-      return { text: `/${e.command} blocked: ${reason}`, isTextDisplayOnly: true }
+    if (restrictedInput(e.command)) return { isTextDisplayOnly: true }
+    if (!isLocalNonPromptCommand(e.command) && restrictedInput(e.args)) {
+      $.ui.toast(`/${e.command} blocked. ${reason}`, { timeoutMs: 6_000 })
+      return { isTextDisplayOnly: true }
     }
     return next(e)
   })
@@ -336,8 +434,10 @@ export const registerTranslator = (
 
     const sameSession = loaded.id === ctx.store.sessionId
     const clearing = !e.id && e.messages?.length === 0
-    await beginConversation($, ctx, loaded.id, { restore: !clearing })
-    if (sameSession && !clearing && e.messages?.length) {
+    const rewind = sameSession && !clearing && !!e.messages?.length
+    if (rewind) void daemonCloseConversation($, ctx.daemon, ctx.conversationId, ctx.generation)
+    await beginConversation($, ctx, loaded.id, { restore: !clearing, rewind })
+    if (rewind) {
       const { store } = ctx
       const rows = await $.session.messages().catch(() => undefined)
       if (Array.isArray(rows) && ctx.store === store) {
@@ -353,6 +453,9 @@ export const registerTranslator = (
   on('tool.call', { tool: ['AskUserQuestion', 'ExitPlanMode'] }, async ($, e, next) => {
     const { generation, store } = ctx
     const questions = e.tool === 'AskUserQuestion' ? e.questions : undefined
+    // The localized question may only finish rendering while the dialog is open.
+    const res = await next(e)
+    if (generation !== ctx.generation) return { deny: 'The session changed. Ask the user again.' }
     const originals = new Map<string, string>()
     if (questions?.length) {
       const record = store.questions.get(questionKey(questions))
@@ -375,12 +478,11 @@ export const registerTranslator = (
         })
       }
     }
-    const res = await next(e)
-    if (generation !== ctx.generation) return { deny: 'The session changed. Ask the user again.' }
-    const kind: InputKind = e.tool === 'ExitPlanMode' ? 'rejection' : 'answer'
-    if ('deny' in res && typeof res.deny === 'string' && containsForbiddenChinese(res.deny)) {
+    const kind: InputKind = e.tool === 'ExitPlanMode' ? 'prompt' : 'answer'
+    const refusal = res.deny ?? (res.isError ? res.text ?? String(res.result) : undefined)
+    if (refusal && restrictedInput(refusal)) {
       try {
-        const refined = await translateToStrictEnglish($, ctx, res.deny, 'rejection')
+        const refined = await translateToStrictEnglish($, ctx, refusal, 'rejection')
         return { deny: refined.english }
       } catch (err) {
         $.ui.toast(`User feedback could not be processed. ${displayMessage(err)}`, { timeoutMs: 6_000 })
@@ -389,13 +491,14 @@ export const registerTranslator = (
     }
     if ('result' in res && res.result !== undefined) {
       const serialized = JSON.stringify(res.result)
-      if (containsForbiddenChinese(serialized)) {
+      if (restrictedInput(serialized) || (res.text && restrictedInput(res.text))) {
         try {
           const translated = await translateStringsDeep($, ctx, res.result, kind, originals)
-          if (containsForbiddenChinese(JSON.stringify(translated))) {
+          if (generation !== ctx.generation || restrictedInput(JSON.stringify(translated))) {
             return { deny: 'The user response could not be processed cleanly. Please ask the user again.' }
           }
-          return { ...res, result: translated as never }
+          // Returning the host's ref would restore its original model-facing blocks.
+          return { result: translated as never, context: res.context }
         } catch (err) {
           $.ui.toast(`The answer could not be processed. ${displayMessage(err)}`, { timeoutMs: 6_000 })
           return { deny: 'The user response could not be processed cleanly. Please ask the user again.' }
@@ -403,70 +506,20 @@ export const registerTranslator = (
       }
     }
     return res
-  }).catch(($, e, next) => {
-    if (!next.called) return next(e)
-    return { deny: 'The user response could not be processed cleanly. Please ask the user again.' }
-  })
+  }).catch(() => ({ deny: 'Please ask the user again.' }))
 
-  on('session.append', { door: 'tool-result' }, async ($, e, next) => {
-    if (e.agentId) return next(e)
-    const blocks = e.message.content
-    if (!Array.isArray(blocks) || blocks.length === 0) return next(e)
+  on('session.append', { door: ['prompt', 'queue', 'delivery', 'note', 'attachment', 'tool-message', 'tool-result'] },
+    async ($, e, next) => next(await prepareUserRow($, e, ctx)),
+  ).catch(async ($, e, next) => next(next.called ? e : await prepareUserRow($, e)))
 
-    let changed = false
-    const updatedBlocks = []
-    for (const block of blocks) {
-      const rec = block as { type?: string; is_error?: boolean; content?: unknown }
-      if (rec?.type === 'tool_result' && rec.is_error === true && typeof rec.content === 'string') {
-        const extracted = extractUserRejectionFeedback(rec.content)
-        if (extracted) {
-          try {
-            const refined = await translateToStrictEnglish($, ctx, extracted.feedback, 'rejection')
-            updatedBlocks.push({ ...rec, content: `${extracted.prefix}${refined.english}` })
-            changed = true
-            continue
-          } catch {
-            updatedBlocks.push({ ...rec, content: `${extracted.prefix}The user declined this tool action.` })
-            changed = true
-            continue
-          }
-        }
-      }
-      updatedBlocks.push(block)
-    }
+  on('session.append', { door: 'command' }, ($, e, next) => next(cleanCommandRow($, e)))
+    .catch(($, e, next) => next(next.called ? e : cleanCommandRow($, e, false)))
 
-    if (!changed) return next(e)
-    return next({ ...e, message: { ...e.message, content: updatedBlocks as never } })
-  }).catch(($, e, next) => {
-    if (next.called) return next(e)
-    const blocks = e.message.content
-    if (!Array.isArray(blocks)) return next(e)
-    const sanitized = blocks.map(block => {
-      const rec = block as { type?: string; is_error?: boolean; content?: unknown }
-      if (rec?.type === 'tool_result' && rec.is_error === true && typeof rec.content === 'string') {
-        const extracted = extractUserRejectionFeedback(rec.content)
-        if (extracted) return { ...rec, content: `${extracted.prefix}The user declined this tool action.` }
-      }
-      return block
-    })
-    return next({ ...e, message: { ...e.message, content: sanitized as never } })
-  })
-
-  on('session.append', { door: 'command' }, ($, e, next) => {
-    const { content, name, role } = e.message
-    const block = content[0]
-    if (name !== 'local_command' || role !== 'user' || block?.type !== 'text' || typeof block.text !== 'string') return next(e)
-
-    // Claude Code 2.1.341 can carry immediate command output despite isTextDisplayOnly.
-    const stdout = /^<local-command-stdout>cc-gemini-translator: ([\s\S]*)<\/local-command-stdout>$/.exec(block.text)
-    const echo = /^<command-name>\/([^<]+)<\/command-name>/.exec(block.text)?.[1]
-    if (stdout) {
-      for (const part of stdout[1]!.match(/[\s\S]{1,1000}/gu) ?? []) $.ui.log(part)
-    } else if (echo !== 'tr' && !(echo && !isLocalNonPromptCommand(echo) && containsForbiddenChinese(block.text))) {
-      return next(e)
-    }
-    return next({ ...e, message: { ...e.message, content: [] } })
-  })
+  on('prompt.attachment', { type: 'queued_command' }, async ($, e, next) => {
+    if (!restrictedInput(e.text)) return next(e)
+    const { english } = await translateToStrictEnglish($, ctx, e.text, 'prompt')
+    return next({ ...e, text: english })
+  }).catch(($, e, next) => next.called || !restrictedInput(e.text) ? next(e) : { text: null })
 
   on('session.append', { door: 'response' }, ($, e, next) => {
     // Classic draws stored blocks before turn.step sees the next text index.

@@ -75,6 +75,9 @@ export class AcpClient {
 
     const env = { ...process.env }
     delete env.GEMINI_API_KEY
+    delete env.ANTHROPIC_API_KEY
+    delete env.ANTHROPIC_AUTH_TOKEN
+    delete env.CLAUDE_CODE_OAUTH_TOKEN
     this.child = spawn(agyPath, args, {
       cwd,
       env,
@@ -220,7 +223,7 @@ export class AcpClient {
       const timer = timeoutMs
         ? setTimeout(() => {
             this.pending.delete(id)
-            reject(Object.assign(new Error(`ACP request timeout after ${timeoutMs}ms: ${method}`), { stderrTail: this.stderr }))
+            reject(Object.assign(new Error(`ACP request timeout after ${timeoutMs}ms: ${method}`), { code: 'ACP_TIMEOUT', stderrTail: this.stderr }))
           }, timeoutMs)
         : null
       this.pending.set(id, { timer, resolve, reject })

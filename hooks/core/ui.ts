@@ -5,6 +5,7 @@ import {
   confirmPreview,
   displayMessage,
   retranslatePreview,
+  showLocalText,
   startQuestionTranslation,
   translateOutputBlock,
   type TranslatorCtx,
@@ -81,7 +82,16 @@ export async function renderAssistantMessage(
           isSummary: e.props.isSummary, classicSync: isClassic, epoch,
         })
       : ctx.inFlightOutputs.get(hash)
-    if (isClassic && job) await waitForClassic($, job)
+    if (isClassic && job) {
+      await waitForClassic($, job)
+      // Classic cannot redraw a row after its render deadline. Only the starting render prints late results.
+      if ((!record || retry) && ctx.inFlightOutputs.get(hash) === job) {
+        void job.then(() => {
+          const result = ctx.store.outputs.get(hash)
+          if (ctx.outputEpoch === epoch && result?.status === 'done') showLocalText($, result.zh)
+        })
+      }
+    }
     record = ctx.store.outputs.get(hash)
   }
 

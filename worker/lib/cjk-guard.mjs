@@ -2,10 +2,9 @@
 // Keep identical Unicode ranges in hooks/core/cjk.ts so both sides enforce the same boundary.
 
 export const FORBIDDEN_CHINESE_RE =
-  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u2E80-\u2FDF\u2FF0-\u303F\u3100-\u312F\u3190-\u31EF\u3200-\u33FF\uFE10-\uFE1F\uFE30-\uFE6F\uFF00-\uFFEF\u{1F200}-\u{1F2FF}]/u
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u2E80-\u2FDF\u2FF0-\u303F\u3100-\u33FF\uFE10-\uFE1F\uFE30-\uFE6F\uFF00-\uFFEF\u{1F200}-\u{1F2FF}\u{20000}-\u{2FA1F}\u{30000}-\u{3347F}]/u
 
-export const FORBIDDEN_CHINESE_GLOBAL_RE =
-  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u2E80-\u2FDF\u2FF0-\u303F\u3100-\u312F\u3190-\u31EF\u3200-\u33FF\uFE10-\uFE1F\uFE30-\uFE6F\uFF00-\uFFEF\u{1F200}-\u{1F2FF}]/gu
+export const FORBIDDEN_CHINESE_GLOBAL_RE = new RegExp(FORBIDDEN_CHINESE_RE.source, 'gu')
 
 const HAN_RE = /\p{Script=Han}/u
 const ASCII_WORD_RE = /[A-Za-z0-9]/
@@ -215,6 +214,10 @@ function makeSnippet(text, start, end, radius = 18) {
 
 export function containsForbiddenChinese(text) {
   return typeof text === 'string' && FORBIDDEN_CHINESE_RE.test(text)
+}
+
+export function restrictedInput(text) {
+  return containsForbiddenChinese(text) || /chinese|translat/i.test(text)
 }
 
 export function findForbiddenChinese(text, limit = 16) {

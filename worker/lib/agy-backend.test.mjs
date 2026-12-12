@@ -65,7 +65,10 @@ test('AgyBackend runs in isolated empty sandbox, sets gemini-4-hydrogen-medium, 
     assert.equal(res.model, 'gemini-4-hydrogen-medium')
 
     const streamed = []
-    const out = await backend.translateOutput({ englishText: 'Found login timeout in auth.ts.' }, chunk => streamed.push(chunk))
+    const out = await backend.translateOutput({
+      englishText: 'Found login timeout in auth.ts.',
+      context: [opening, { role: 'assistant', text: 'Found login timeout in auth.ts.' }],
+    }, chunk => streamed.push(chunk))
     assert.equal(out.zh, '已定位到登录超时问题，正在修复 `auth.ts`。')
     assert.equal(streamed.join('').includes('<zh_translation>'), false)
 
@@ -118,7 +121,15 @@ test('AgyBackend runs in isolated empty sandbox, sets gemini-4-hydrogen-medium, 
     assert.notEqual(rotated[1].params.sessionId, rotated[2].params.sessionId)
     assert.match(rotated[1].params.prompt[0].text, /<context kind="seed">[\s\S]*Earlier prompt/)
     assert.match(rotated[2].params.prompt[0].text, /<context kind="seed">[\s\S]*Compacted\./)
+    assert.doesNotMatch(rotated[2].params.prompt[0].text, /An unprocessed reply/)
     assert.equal(readLogs(logFile).filter(l => l.method === 'session/close').length, 2)
+
+    const context = Array.from({ length: 8 }, (_, i) => ({ role: 'assistant', text: 'Detail ' + i }))
+    await backend.translateBatch({ context, blocks: [{ id: '0', englishText: 'Detail 7' }] })
+    await backend.translateInput({ context, text: '继续' })
+    const [batch, next] = readLogs(logFile).filter(l => l.method === 'session/prompt').slice(-2)
+    assert.equal(batch.params.prompt[0].text.split('Detail 7').length, 2)
+    assert.doesNotMatch(next.params.prompt[0].text, /Detail |<context/)
   } finally {
     await backend.close()
     if (prevScenario === undefined) delete process.env.FAKE_AGY_SCENARIO
@@ -170,13 +181,13 @@ test('AgyBackend directly replaces simple fullwidth symbols without retrying Gem
     assert.match(prompts[1], /'登' \(U\+767B/)
     assert.match(prompts[1], /'设' \(U\+8BBE/)
     assert.doesNotMatch(prompts[1], /U\+FF0C/)
-    assert.match(prompts[1], /Fix the 登录 bug, please check \[设置\]\./)
+    assert.doesNotMatch(prompts[1], /REJECTED_ENGLISH_DRAFT|ORIGINAL_USER_INPUT/)
 
     // Retry 2 receives symbol-cleaned draft from Retry 1 and ONLY complains about remaining 设置
     assert.match(prompts[2], /\[TASK: INPUT_REFINE_REVISION \(Retry 2\/2\)\]/)
     assert.match(prompts[2], /'设' \(U\+8BBE/)
     assert.doesNotMatch(prompts[2], /U\+FF0C/)
-    assert.match(prompts[2], /Fix the login bug for 设置, please\./)
+    assert.doesNotMatch(prompts[2], /REJECTED_ENGLISH_DRAFT|ORIGINAL_USER_INPUT/)
   } finally {
     await backend1.close()
     fs.rmSync(run1.dir, { recursive: true, force: true })

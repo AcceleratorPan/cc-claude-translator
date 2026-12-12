@@ -40,6 +40,8 @@ export class BilingualStore {
   readonly questions = new Map<string, QuestionRecord>()
   timeline: TimelineItem[] = []
   sessionId = ''
+  cursor?: string
+  recent: ContextEntry[] = []
   opening: ContextEntry[] = []
   summary?: string
   dataDirPromise?: Promise<string | undefined>

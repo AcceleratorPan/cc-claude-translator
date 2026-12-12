@@ -271,7 +271,7 @@ export function daemonTranslateOutput(
     englishText: string
     isSummary?: boolean
   },
-  timeoutMs = 24_000,
+  timeoutMs = 180_000,
 ): Promise<TranslateOutputResponse> {
   return daemonRequestJson<TranslateOutputResponse>($, daemon, 'POST', '/translate-output', { ...params, stream: false }, timeoutMs)
 }
@@ -325,7 +325,7 @@ export async function daemonTranslateOutputStream(
   onDelta: (chunk: string | null) => void,
 ): Promise<TranslateOutputResponse> {
   let result: TranslateOutputResponse | undefined
-  for await (const event of daemonEvents($, daemon, '/translate-output', { ...params, stream: true }, 95_000)) {
+  for await (const event of daemonEvents($, daemon, '/translate-output', { ...params, stream: true }, 180_000)) {
     if (event.type === 'delta' && typeof event.text === 'string') onDelta(event.text)
     else if (event.type === 'reset') onDelta(null)
     else if (event.type === 'done') result = event as unknown as TranslateOutputResponse

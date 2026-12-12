@@ -25,37 +25,35 @@ test('output cancellation preserves active and queued priority work', async () =
   assert.equal(backendCancels, 1)
 })
 
-test('input preempts a streaming output at most twice and the stream resets on retry', async () => {
+test('inputs run in order alongside a single uninterrupted output', async () => {
   const runs = []
   const deltas = []
-  let finishThird
-  const third = new Promise(resolve => { finishThird = resolve })
+  let finish
+  const pending = new Promise(resolve => { finish = resolve })
   const coordinator = new TranslatorCoordinator({}, {
     agyBackend: {
-      cancel() { runs.push('cancel') },
-      async translateOutput({ signal }, onDelta) {
+      cancel() { assert.fail('unexpected cancellation') },
+      async translateOutput(req, onDelta) {
         runs.push('output')
         onDelta('partial')
-        if (runs.filter(run => run === 'output').length === 3) {
-          await third
-          return { zh: 'complete' }
-        }
-        return waitForAbort(signal)
-      },
-      async translateInput() {
-        runs.push('input')
-        return { english: 'translated' }
+        await pending
+        onDelta('end')
+        return { zh: 'complete' }
       },
     },
   })
-
-  const output = coordinator.translateOutput({ englishText: 'test' }, undefined, delta => deltas.push(delta))
-  await coordinator.translateInput({ text: '第一次' })
-  await coordinator.translateInput({ text: '第二次' })
-  const queuedInput = coordinator.translateInput({ text: '第三次' })
-  assert.deepEqual(runs, ['output', 'cancel', 'input', 'output', 'cancel', 'input', 'output'])
-  finishThird()
+  const conversation = coordinator.conversationFor({ conversationId: 'one' })
+  const output = coordinator.translateOutput({ englishText: 'test', conversation }, undefined, delta => deltas.push(delta))
+  const inputs = [1, 2, 3].map(i => coordinator.enqueue(async (signal, lane, other) => {
+    assert.notEqual(other, conversation)
+    assert.equal(other, conversation.parallel)
+    runs.push(i)
+    await Promise.resolve()
+    runs.push(-i)
+  }, { priority: true, conversation }))
+  await Promise.all(inputs)
+  assert.deepEqual(runs, ['output', 1, -1, 2, -2, 3, -3])
+  finish()
   assert.equal((await output).zh, 'complete')
-  assert.equal((await queuedInput).english, 'translated')
-  assert.deepEqual(deltas, ['partial', null, 'partial', null, 'partial'])
+  assert.deepEqual(deltas, ['partial', 'end'])
 })

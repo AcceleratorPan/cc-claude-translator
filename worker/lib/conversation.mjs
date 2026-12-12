@@ -37,12 +37,19 @@ export class ConversationContext {
 
   observe(context = [], summaryId) {
     const entries = new Map()
+    const summary = context.find(row => row?.role === 'summary' && row.text?.trim())
+    if (summary) summaryId ??= summary.id || 's:' + hashText(summary.text)
+    if (summaryId !== undefined && summaryId !== this.summaryId) {
+      this.rotate ||= this.seeded
+      this.summaryId = summaryId
+      this.ring = []
+      this.summary = null
+    }
     for (const row of context) {
       if (!['user', 'assistant', 'summary'].includes(row?.role) || typeof row.text !== 'string' || !row.text.trim()) continue
       const id = row.id || (row.role === 'summary' ? 's:' : '') + hashText(row.text)
       const entry = { id, role: row.role, text: excerpt(row.text) }
       if (row.role === 'summary') {
-        summaryId ??= id
         this.summary = entry
         continue
       }
@@ -52,26 +59,29 @@ export class ConversationContext {
       entries.set(id, entry)
       this.remember(entry)
     }
-    if (summaryId !== undefined && summaryId !== this.summaryId) {
-      this.rotate ||= this.seeded
-      this.summaryId = summaryId
-    }
     return [...entries.values()]
   }
 
-  prepare(entries) {
+  prepare(entries, request) {
+    // The task itself supplies these texts, including blocks in later batch groups.
+    const supplied = new Set(request.batchIds ?? request.blocks?.map(block => hashText(block.englishText)))
+    if (request.englishText) supplied.add(hashText(request.englishText))
+    if (request.text) supplied.add(hashText(request.text))
+    const needed = entry => !supplied.has(entry.id) && !this.fed.has(entry.id)
+    const fresh = entries.filter(needed)
+    // Advance past omitted rows too, otherwise the next turn backfills older context out of order.
+    const ids = fresh.map(entry => entry.id)
     if (!this.seeded) {
       const openingIds = new Set(this.opening.map(entry => entry.id))
       const selected = [
         ...(this.summary ? [this.summary] : []),
-        ...this.opening,
-        ...this.ring.filter(entry => !openingIds.has(entry.id)).slice(-4),
+        ...this.opening.filter(needed),
+        ...this.ring.filter(entry => !openingIds.has(entry.id) && needed(entry)).slice(-4),
       ]
-      return { seed: contextBlock('seed', selected), delta: '', ids: selected.map(entry => entry.id) }
+      return { seed: contextBlock('seed', selected), delta: '', ids: [...new Set([...ids, ...selected.map(entry => entry.id)])] }
     }
-    const fresh = entries.filter(entry => !this.fed.has(entry.id))
     const selected = fresh.slice(-6)
-    return { seed: '', delta: contextBlock('delta', selected, fresh.length - selected.length), ids: selected.map(entry => entry.id) }
+    return { seed: '', delta: contextBlock('delta', selected, fresh.length - selected.length), ids }
   }
 
   account(prompt, response, usage) {

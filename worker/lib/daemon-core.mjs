@@ -1,3 +1,4 @@
+import { hashText } from './cjk-guard.mjs'
 import { AgyBackend } from './agy-backend.mjs'
 import { ConversationContext } from './conversation.mjs'
 import { classifyError } from './errors.mjs'
@@ -11,8 +12,8 @@ function staleConversation() {
   return Object.assign(new Error('The conversation has changed'), { httpStatus: 409, errorCode: 'STALE_CONVERSATION' })
 }
 
-function preemption() {
-  return Object.assign(new Error('Translation preempted by input'), { errorCode: 'PREEMPTED' })
+function createLane(config, agy = new AgyBackend(config), gemini = new GeminiApiBackend(config)) {
+  return { agy, gemini, queue: [], running: false, active: null, pendingClose: false }
 }
 
 export class TranslatorCoordinator {
@@ -29,24 +30,19 @@ export class TranslatorCoordinator {
       geminiBaseUrl: config.geminiBaseUrl || 'https://generativelanguage.googleapis.com',
     }
     this.onEvent = onEvent ?? (() => {})
-    this.agyBackend = agyBackend ?? new AgyBackend(this.config)
-    this.geminiBackend = geminiBackend ?? new GeminiApiBackend(this.config)
+    this.main = createLane(this.config, agyBackend, geminiBackend)
+    this.parallel = null
     this.activeBackendName = this.config.backend
     this.failoverInfo = null
     this.unreportedFailover = null
     this.conversation = null
     this.closedIds = new Map()
     this.latestGeneration = 0
-    this.pendingClose = false
-    this.queue = []
-    this.running = false
-    this.activeRequest = null
-    this.activeItem = null
     this.closed = false
   }
 
-  get activeBackend() {
-    return this.activeBackendName === 'gemini-api' ? this.geminiBackend : this.agyBackend
+  get lanes() {
+    return this.parallel ? [this.main, this.parallel] : [this.main]
   }
 
   conversationFor({ conversationId, generation = 0 }) {
@@ -77,70 +73,68 @@ export class TranslatorCoordinator {
     this.conversation.closed = true
     this.conversation = null
     this.cancel('all')
-    this.pendingClose = true
-    void this.drain()
+    for (const lane of this.lanes) {
+      lane.pendingClose = true
+      void this.drain(lane)
+    }
   }
 
   enqueue(task, { priority = false, signal, conversation } = {}) {
     if (this.closed) return Promise.reject(new Error('translator daemon is shutting down'))
     if (conversation?.closed) return Promise.reject(staleConversation())
+    let lane = this.main
+    // Keep a single warm session until an input overlaps an output. Never replay a paid turn.
+    if (priority && (lane.active?.priority === false || this.parallel?.active || this.parallel?.queue.length)) {
+      lane = this.parallel ??= createLane({ ...this.config, agyCwd: undefined })
+      if (conversation) conversation = conversation.parallel ??= new ConversationContext(conversation.id)
+    }
     return new Promise((resolve, reject) => {
-      const item = { task, resolve, reject, priority, signal, preemptions: 0 }
-      const firstBackground = priority ? this.queue.findIndex(pending => !pending.priority) : -1
-      if (firstBackground === -1) this.queue.push(item)
-      else this.queue.splice(firstBackground, 0, item)
-      const active = this.activeItem
-      if (priority && active && !active.priority && !active.preempted && active.preemptions < 2) {
-        active.preempted = true
-        this.queue.splice(firstBackground === -1 ? this.queue.length : firstBackground + 1, 0, {
-          ...active, preempted: false, preemptions: active.preemptions + 1,
-        })
-        this.activeRequest(preemption())
-      }
-      void this.drain()
+      const item = { task, resolve, reject, priority, signal, conversation }
+      const firstBackground = priority ? lane.queue.findIndex(pending => !pending.priority) : -1
+      if (firstBackground === -1) lane.queue.push(item)
+      else lane.queue.splice(firstBackground, 0, item)
+      void this.drain(lane)
     })
   }
 
-  async drain() {
-    if (this.running) return
-    this.running = true
+  async drain(lane) {
+    if (lane.running) return
+    lane.running = true
     try {
-      while ((this.pendingClose || this.queue.length > 0) && !this.closed) {
-        if (this.pendingClose) {
-          this.pendingClose = false
-          this.geminiBackend.resetHistory()
-          await this.agyBackend.closeSession()
+      while ((lane.pendingClose || lane.queue.length) && !this.closed) {
+        if (lane.pendingClose) {
+          lane.pendingClose = false
+          lane.gemini.resetHistory()
+          await lane.agy.closeSession()
           continue
         }
-        const item = this.queue.shift()
+        const item = lane.queue.shift()
         if (item.signal?.aborted) {
           item.reject(cancellation())
           continue
         }
         const controller = new AbortController()
-        this.activeRequest = (reason = cancellation()) => {
+        const abort = () => {
           if (controller.signal.aborted) return
-          controller.abort(reason)
-          this.activeBackend.cancel()
+          controller.abort(cancellation())
+          lane.agy.cancel()
+          lane.gemini.cancel()
         }
-        const abort = () => this.activeRequest()
         item.signal?.addEventListener('abort', abort, { once: true })
-        this.activeItem = item
+        lane.active = { priority: item.priority, abort }
         try {
-          const result = await item.task(controller.signal, item.preemptions > 0)
+          const result = await item.task(controller.signal, lane, item.conversation)
           controller.signal.throwIfAborted()
           item.resolve(result)
         } catch (err) {
-          const error = controller.signal.reason ?? err
-          if (error.errorCode !== 'PREEMPTED') item.reject(error)
+          item.reject(controller.signal.reason ?? err)
         } finally {
-          this.activeRequest = null
-          this.activeItem = null
+          lane.active = null
           item.signal?.removeEventListener('abort', abort)
         }
       }
     } finally {
-      this.running = false
+      lane.running = false
     }
   }
 
@@ -157,23 +151,21 @@ export class TranslatorCoordinator {
     return this.failoverInfo
   }
 
-  async executeWithFailover(runOnBackend, signal, onFailover) {
+  async executeWithFailover(lane, runOnBackend, signal, onFailover) {
+    const name = this.activeBackendName
     try {
-      const result = await runOnBackend(this.activeBackend)
-      const failover = this.unreportedFailover
-      this.unreportedFailover = null
-      return { ...result, backend: this.activeBackendName, failover }
+      const result = await runOnBackend(name === 'agy' ? lane.agy : lane.gemini)
+      const failover = name === 'gemini-api' ? this.unreportedFailover : null
+      if (failover) this.unreportedFailover = null
+      return { ...result, backend: name, failover }
     } catch (err) {
       signal.throwIfAborted()
-      const classified = err?.classified ?? classifyError(err, '', this.activeBackendName)
-      if (this.activeBackendName === 'agy' && classified.kind === 'quota') {
-        if (this.geminiBackend.isConfigured()) {
-          const failover = this.activateFailover(classified.message)
-          signal.throwIfAborted()
+      const classified = err?.classified ?? classifyError(err, '', name)
+      if (name === 'agy' && classified.kind === 'quota') {
+        if (lane.gemini.isConfigured()) {
+          if (!this.failoverInfo) this.activateFailover(classified.message)
           onFailover?.()
-          const retryResult = await runOnBackend(this.geminiBackend)
-          this.unreportedFailover = null
-          return { ...retryResult, backend: 'gemini-api', failover }
+          return this.executeWithFailover(lane, runOnBackend, signal)
         }
         throw Object.assign(
           new Error(
@@ -215,40 +207,33 @@ export class TranslatorCoordinator {
     }
   }
 
-  translateInput(req, signal) {
-    return this.enqueue(current => this.executeWithFailover(
-      backend => backend.translateInput({ ...req, englishPolicy: req.englishPolicy || this.config.englishPolicy, signal: current }),
+  dispatch(method, req, signal, onDelta) {
+    return this.enqueue((current, lane, conversation) => this.executeWithFailover(
+      lane,
+      backend => backend[method]({ ...req, conversation, signal: current }, onDelta),
       current,
-    ), { priority: true, signal, conversation: req.conversation })
+      () => onDelta?.(null),
+    ), { priority: method === 'translateInput', signal, conversation: req.conversation })
+  }
+
+  translateInput(req, signal) {
+    return this.dispatch('translateInput', { ...req, englishPolicy: req.englishPolicy || this.config.englishPolicy }, signal)
   }
 
   translateOutput(req, signal, onDelta) {
-    const reset = () => onDelta?.(null)
-    return this.enqueue((current, restarted) => {
-      if (restarted) reset()
-      return this.executeWithFailover(
-        backend => backend.translateOutput({ ...req, signal: current }, onDelta),
-        current,
-        reset,
-      )
-    }, { signal, conversation: req.conversation })
+    return this.dispatch('translateOutput', req, signal, onDelta)
   }
 
   translateQuestions(req, signal) {
-    return this.enqueue(current => this.executeWithFailover(
-      backend => backend.translateQuestions({ ...req, signal: current }),
-      current,
-    ), { priority: true, signal, conversation: req.conversation })
+    return this.dispatch('translateQuestions', req, signal)
   }
 
   prime(req, signal) {
-    return this.enqueue(current => this.executeWithFailover(
-      backend => backend.prime({ ...req, signal: current }),
-      current,
-    ), { signal, conversation: req.conversation })
+    return this.dispatch('prime', req, signal)
   }
 
   async translateBatch({ blocks, ...req }, signal, onItem) {
+    req.batchIds = blocks.map(block => hashText(block.englishText))
     let failed
     const translateOne = async ({ id, englishText }) => {
       try {
@@ -263,10 +248,7 @@ export class TranslatorCoordinator {
     const translateGroup = async group => {
       if (!group.length) return
       const tagged = group.map(({ englishText }, index) => ({ id: String(index), englishText }))
-      const { items } = await this.enqueue(current => this.executeWithFailover(
-        backend => backend.translateBatch({ ...req, blocks: tagged, signal: current }),
-        current,
-      ), { signal, conversation: req.conversation })
+      const { items } = await this.dispatch('translateBatch', { ...req, blocks: tagged }, signal)
       for (const [index, block] of group.entries()) {
         const zh = items.get(String(index))
         if (zh) onItem({ id: block.id, zh })
@@ -293,32 +275,41 @@ export class TranslatorCoordinator {
   }
 
   cancel(scope = 'all') {
-    if (scope === 'all' || (this.activeItem && !this.activeItem.priority)) this.activeRequest?.()
-    this.queue = this.queue.filter(item => {
-      if (scope === 'output' && item.priority) return true
-      item.reject(cancellation())
-      return false
-    })
+    for (const lane of this.lanes) {
+      if (scope === 'all' || !lane.active?.priority) lane.active?.abort()
+      lane.queue = lane.queue.filter(item => {
+        if (scope === 'output' && item.priority) return true
+        item.reject(cancellation())
+        return false
+      })
+    }
   }
 
   getStatus() {
+    const status = key => {
+      const main = this.main[key].getStatus()
+      if (!this.parallel) return main
+      const other = this.parallel[key].getStatus()
+      main.turns += other.turns
+      main.ready ||= other.ready
+      for (const name in main.usage) main.usage[name] += other.usage[name]
+      const { inputTokens, cachedReadTokens } = main.usage
+      main.cacheHitPercent = inputTokens ? Math.round(100 * cachedReadTokens / inputTokens) : 0
+      return main
+    }
     return {
       activeBackend: this.activeBackendName,
       configuredBackend: this.config.backend,
       failover: this.failoverInfo,
-      geminiApiConfigured: this.geminiBackend.isConfigured(),
-      agy: this.agyBackend.getStatus(),
-      geminiApi: this.geminiBackend.getStatus(),
+      geminiApiConfigured: this.main.gemini.isConfigured(),
+      agy: status('agy'),
+      geminiApi: status('gemini'),
     }
   }
 
   async close() {
     this.closed = true
     this.cancel()
-    while (this.queue.length > 0) {
-      const item = this.queue.shift()
-      item.reject(new Error('translator daemon closed'))
-    }
-    await Promise.allSettled([this.agyBackend.close(), this.geminiBackend.close()])
+    await Promise.allSettled(this.lanes.flatMap(lane => [lane.agy.close(), lane.gemini.close()]))
   }
 }

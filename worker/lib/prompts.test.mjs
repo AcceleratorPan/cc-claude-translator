@@ -11,7 +11,6 @@ import {
 import {
   buildInputRefinePrompt,
   buildOutputBatchPrompt,
-  buildPrimePrompt,
   buildRedlineRejectionPrompt,
   MAX_REDLINE_RETRIES,
   parseInputRefineResponse,
@@ -67,8 +66,8 @@ test('analyzeForbiddenChinese and buildRedlineRejectionPrompt pinpoint offending
     format: 'tags',
   })
   assert.match(tagRejection, /\[TASK: INPUT_REFINE_REVISION \(Retry 1\/2\)\]/)
-  assert.match(tagRejection, /<<<REJECTED_ENGLISH_DRAFT\nFix the 登录 bug，please check【设置】\.\nREJECTED_ENGLISH_DRAFT>>>/)
-  assert.match(tagRejection, /<<<ORIGINAL_USER_INPUT\n修一下登录和设置的问题\nORIGINAL_USER_INPUT>>>/)
+  assert.doesNotMatch(tagRejection, /ORIGINAL_USER_INPUT|REJECTED_ENGLISH_DRAFT|修一下登录/)
+  assert.match(tagRejection, /U\+767B/)
   assert.match(tagRejection, /<translated_prompt>/)
 
   const jsonRejection = buildRedlineRejectionPrompt({
@@ -122,6 +121,13 @@ test('parseInputRefineResponse handles XML tags, JSON, unchanged verbatim, auto 
   assert.equal(tagRes.english, 'Check `src/auth.ts` and fix the timeout.')
   assert.equal(tagRes.notes, '已转为清晰英文')
   assert.equal(tagRes.forbidden.length, 0)
+
+  const preamble = parseInputRefineResponse('<translated_prompt>Here is the English translation: Check auth.</translated_prompt>')
+  assert.equal(preamble.english, 'Check auth.')
+  for (const wording of ['CHINESE', 'translated', 'translator', 'Translation', 'Ｔｒａｎｓｌａｔｅ']) {
+    const parsed = parseInputRefineResponse(JSON.stringify({ action: 'unchanged', english: wording }), { format: 'json' })
+    assert.equal(parsed.needsRevision, true)
+  }
 
   const unchanged = parseInputRefineResponse(
     JSON.stringify({ action: 'unchanged', english: 'List files in src/.', notes: '' }),
@@ -181,7 +187,6 @@ test('task builders keep context separate and batch parsing preserves block IDs 
   const prompt = buildInputRefinePrompt({ text: 'Translate me', context: [{ text: 'Prior text' }] })
   assert.match(prompt, /^<task>[\s\S]*Translate me[\s\S]*<\/task>$/)
   assert.doesNotMatch(prompt, /Prior text/)
-  assert.match(buildPrimePrompt(), /<ok\/>/)
   const batch = buildOutputBatchPrompt([{ id: '0', englishText: 'An example' }])
   assert.match(batch, /<block id="0">\nAn example\n<\/block>/)
   assert.deepEqual([...parseOutputBatchResponse('<block id="0">\n    例子\n<\/block><block id="1"> </block>')], [['0', '    例子']])

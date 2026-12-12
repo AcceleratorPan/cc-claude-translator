@@ -1,10 +1,9 @@
 // Strict zero-Chinese & zero-fullwidth red-line guard (must stay identical to worker/lib/cjk-guard.mjs).
 
 export const FORBIDDEN_CHINESE_RE =
-  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u2E80-\u2FDF\u2FF0-\u303F\u3100-\u312F\u3190-\u31EF\u3200-\u33FF\uFE10-\uFE1F\uFE30-\uFE6F\uFF00-\uFFEF\u{1F200}-\u{1F2FF}]/u
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u2E80-\u2FDF\u2FF0-\u303F\u3100-\u33FF\uFE10-\uFE1F\uFE30-\uFE6F\uFF00-\uFFEF\u{1F200}-\u{1F2FF}\u{20000}-\u{2FA1F}\u{30000}-\u{3347F}]/u
 
-export const FORBIDDEN_CHINESE_GLOBAL_RE =
-  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u2E80-\u2FDF\u2FF0-\u303F\u3100-\u312F\u3190-\u31EF\u3200-\u33FF\uFE10-\uFE1F\uFE30-\uFE6F\uFF00-\uFFEF\u{1F200}-\u{1F2FF}]/gu
+export const FORBIDDEN_CHINESE_GLOBAL_RE = new RegExp(FORBIDDEN_CHINESE_RE.source, 'gu')
 
 export type ForbiddenMatch = {
   char: string
@@ -14,6 +13,10 @@ export type ForbiddenMatch = {
 
 export function containsForbiddenChinese(text: string): boolean {
   return typeof text === 'string' && FORBIDDEN_CHINESE_RE.test(text)
+}
+
+export function restrictedInput(text: string) {
+  return containsForbiddenChinese(text) || /chinese|translat/i.test(text)
 }
 
 export function findForbiddenChinese(text: string, limit = 8): ForbiddenMatch[] {
@@ -112,7 +115,6 @@ const LOCAL_NON_PROMPT_COMMANDS = new Set([
   'theme',
   'vim',
   'keybindings',
-  'statusline',
   'terminal-setup',
   'doctor',
   'bug',
@@ -128,26 +130,13 @@ export function isLocalNonPromptCommand(name: string): boolean {
   return LOCAL_NON_PROMPT_COMMANDS.has(name.toLowerCase())
 }
 
-const USER_REJECTION_PATTERNS = [
-  /^(?:The user doesn't want to proceed|User rejected|The user declined|User declined|The user interrupted)[\s\S]*?(?:reason|feedback|message|instead|said):\s*([\s\S]+)$/i,
-  /^Rejected by user:\s*([\s\S]+)$/i,
-]
+export function isUserRejection(text: string) {
+  return /^\s*(?:<tool_use_error>\s*)?(?:(?:the )?user (?:doesn't want to proceed|rejected|declined|denied|interrupted)|rejected by user)\b/i.test(text)
+}
 
-/**
- * Matches Claude Code's user-rejection error templates on tool results so we ONLY
- * translate user-authored rejection feedback and NEVER touch repo code read by Read/Grep/Bash.
- */
 export function extractUserRejectionFeedback(text: string): { prefix: string; feedback: string } | null {
-  if (!text || !containsForbiddenChinese(text)) return null
-  for (const re of USER_REJECTION_PATTERNS) {
-    const match = re.exec(text)
-    if (match && match[1]?.trim()) {
-      const feedback = match[1]
-      const idx = text.lastIndexOf(feedback)
-      if (idx >= 0) {
-        return { prefix: text.slice(0, idx), feedback }
-      }
-    }
-  }
-  return null
+  if (!isUserRejection(text) || !restrictedInput(text)) return null
+  const prefix = /^[\s\S]*?(?:reason|feedback|message|instead|said|told you|wants to tell you|following|rejected by user|user rejected|user declined):[ \t\r\n]*/i.exec(text)?.[0]
+  if (!prefix || restrictedInput(prefix)) return { prefix: '', feedback: text }
+  return { prefix, feedback: text.slice(prefix.length) }
 }

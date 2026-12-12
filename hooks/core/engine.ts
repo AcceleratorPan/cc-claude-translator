@@ -1,9 +1,10 @@
+import type { SessionMessage } from 'claude-code'
 import {
-  containsForbiddenChinese,
   findForbiddenChinese,
   formatForbiddenSummary,
   hashText,
   normalizeEnglishAsciiTypography,
+  restrictedInput,
 } from './cjk'
 import {
   DaemonRequestError,
@@ -29,7 +30,7 @@ import type {
   TranslatorOptions,
 } from './types'
 
-export const PREVIEW_PANE_ID = 'translator-preview'
+export const PREVIEW_PANE_ID = 'prompt-preview'
 
 export type TranslatorCtx = {
   options: TranslatorOptions
@@ -52,10 +53,14 @@ export type TranslatorCtx = {
   failoverNotifiedAt: number
 }
 
+export function showLocalText($: $, text: string) {
+  for (const part of text.match(/[\s\S]{1,1000}/gu) ?? []) $.ui.log(part)
+}
+
 export function displayMessage(error: unknown): string {
   return (error instanceof Error ? error.message : String(error))
     .replace(/chinese/gi, 'restricted')
-    .replace(/translat(?:ions?|ors?|ing|ed|es?)/gi, 'processing')
+    .replace(/translat[a-z]*/gi, 'processing')
 }
 
 export function updateTranslationStatus($: $, ctx: TranslatorCtx) {
@@ -74,27 +79,32 @@ export function forceStopOutputs(ctx: TranslatorCtx) {
   for (const [hash, record] of ctx.store.outputs) {
     if (record.status === 'pending' || record.status === 'streaming') ctx.store.outputs.delete(hash)
   }
+  for (const key of ctx.inFlightQuestions) ctx.store.questions.delete(key)
+  ctx.inFlightQuestions = new Set()
   ctx.inFlightOutputs.clear()
   ctx.liveBlockHashes.clear()
 }
 
 export async function beginConversation(
-  $: $, ctx: TranslatorCtx, sessionId: string, { restore }: { restore: boolean },
+  $: $, ctx: TranslatorCtx, sessionId: string, { restore, rewind }: { restore: boolean; rewind?: boolean },
 ) {
-  if (sessionId === ctx.conversationId && ctx.store.sessionId === sessionId) return
+  if (!rewind && sessionId === ctx.conversationId && ctx.store.sessionId === sessionId) return
+  const keepAuto = !!rewind && ctx.autoTranslate
   forceStopOutputs(ctx)
+  ctx.autoTranslate = keepAuto
   ctx.generation++
-  const store = new BilingualStore()
+  const store = rewind ? ctx.store : new BilingualStore()
+  store.cursor = undefined
+  store.recent = []
   ctx.store = store
   ctx.inFlightOutputs = new Map()
-  ctx.inFlightQuestions = new Set()
   ctx.liveBlockHashes = new Set()
   if (ctx.preview) void cancelPreview($).catch(() => undefined)
   ctx.preview = undefined
   ctx.inputStatus = undefined
   ctx.submitChain = Promise.resolve()
   ctx.conversationId = sessionId
-  if (restore) await loadBilingualStore($, store, sessionId)
+  if (restore && !rewind) await loadBilingualStore($, store, sessionId)
   else store.sessionId = sessionId
   if (ctx.store !== store) return
   updateTranslationStatus($, ctx)
@@ -128,13 +138,11 @@ function hasContextText(row: { role: string; text: string; toolResults?: readonl
   return (row.role === 'user' || row.role === 'assistant') && row.text?.trim() && !row.toolResults?.length
 }
 
-async function readPromptContext($: $, store: BilingualStore): Promise<ContextEntry[]> {
-  let rows = await (store.opening.length ? $.session.messages({ last: 8 }) : $.session.messages()).catch(() => [])
+async function readPromptContext($: $, store: BilingualStore, snapshot?: SessionMessage[]): Promise<ContextEntry[]> {
+  const cursor = snapshot ? undefined : store.cursor
+  const added = cursor ? await $.session.messages({ after: cursor }).catch(() => undefined) : undefined
+  const rows = Array.isArray(added) ? added : snapshot ?? await $.session.messages({ last: 4096 }).catch(() => [])
   if (!Array.isArray(rows)) return []
-  if (rows.length === 8 && rows.some(row => !hasContextText(row))) {
-    const full = await $.session.messages().catch(() => undefined)
-    if (Array.isArray(full)) rows = full
-  }
   if (store.opening.length < 2) {
     rememberOpening(store, rows)
     void saveBilingualStore($, store)
@@ -147,23 +155,30 @@ async function readPromptContext($: $, store: BilingualStore): Promise<ContextEn
     if (summary && contextExcerpt(text, 2_000) === summary.text) return []
     return [{ id, role, text: contextExcerpt(text, 1_500) }]
   })
-  return [...opening, ...(summary ? [summary] : []), ...recent]
+  const window = Array.isArray(added) ? [...store.recent, ...recent].slice(-8) : recent
+  if (store.cursor === cursor) {
+    store.cursor = rows.at(-1)?.uuid ?? (Array.isArray(added) ? cursor : undefined)
+    store.recent = window
+  }
+  return [...opening, ...(summary ? [summary] : []), ...window]
 }
 
-export async function conversationRequest($: $, ctx: TranslatorCtx): Promise<ConversationRequest> {
+async function conversationRequest($: $, ctx: TranslatorCtx, snapshot?: SessionMessage[]): Promise<ConversationRequest> {
   const { conversationId, generation, store } = ctx
-  const context = await readPromptContext($, store)
+  const context = await readPromptContext($, store, snapshot)
   if (generation !== ctx.generation) throw new StaleError()
   return { conversationId, generation, context, summaryId: context.find(entry => entry.role === 'summary')?.id }
 }
 
 export function assertZeroChineseOrThrow(text: string): string {
-  const clean = normalizeEnglishAsciiTypography(text.replace(/^(?:here is|here's)[^\n]*translation[^\n]*:\s*\n/i, ''))
+  const clean = normalizeEnglishAsciiTypography(text)
+    .replace(/^(?:here(?: is|'s) (?:the |your )?)?(?:english |chinese )?(?:translation|translated (?:prompt|text)):\s*/i, '')
   if (!clean) throw new Error('The prepared prompt was empty. Sending was blocked.')
   const forbidden = findForbiddenChinese(clean)
   if (forbidden.length > 0) {
     throw new Error(`The prepared prompt still contains restricted characters (${formatForbiddenSummary(forbidden)}).`)
   }
+  if (restrictedInput(clean)) throw new Error('The prepared prompt still contains restricted wording.')
   return clean
 }
 
@@ -179,6 +194,7 @@ export async function translateToStrictEnglish(
   ctx: TranslatorCtx,
   text: string,
   kind: InputKind,
+  snapshot?: ConversationRequest,
 ): Promise<{
   english: string
   action: 'translated' | 'polished' | 'unchanged'
@@ -188,7 +204,8 @@ export async function translateToStrictEnglish(
 }> {
   const gen = ctx.generation
   const deadline = Date.now() + 95_000
-  const request = await conversationRequest($, ctx)
+  const request = snapshot ?? await conversationRequest($, ctx)
+  if (request.generation !== ctx.generation) throw new StaleError()
   const remaining = deadline - Date.now()
   if (remaining <= 0) throw new DaemonRequestError('Input translation timed out', 504, 'TRANSLATION_TIMEOUT')
   const res = await daemonTranslateInput($, ctx.daemon, {
@@ -235,7 +252,9 @@ export async function translateOutputBlock(
       let streamed = ''
       const conversation = await conversationRequest($, ctx)
       if (epoch !== ctx.outputEpoch) return
-      const request = { ...conversation, englishText, isSummary: opts.isSummary }
+      // Other queued blocks will arrive as their own tasks.
+      const context = conversation.context?.filter(row => !row.id || !inFlightOutputs.has(row.id))
+      const request = { ...conversation, context, englishText, isSummary: opts.isSummary }
       const res = opts.classicSync
         ? await daemonTranslateOutput($, ctx.daemon, request)
         : await daemonTranslateOutputStream($, ctx.daemon, request, chunk => {
@@ -284,7 +303,7 @@ export async function translateOutputBlock(
 export async function translateRounds($: $, ctx: TranslatorCtx, count: number | 'all'): Promise<string | undefined> {
   const { store, outputEpoch: epoch, inFlightOutputs } = ctx
   const current = () => ctx.store === store && ctx.outputEpoch === epoch
-  const rows = await $.session.messages()
+  const rows = await $.session.messages({ last: 4096 })
   if (!Array.isArray(rows) || !current()) return
 
   const rounds: BatchBlock[][] = []
@@ -312,7 +331,7 @@ export async function translateRounds($: $, ctx: TranslatorCtx, count: number | 
   const classic = ctx.knownFullscreen === false
   const job = (async () => {
     try {
-      const request = await conversationRequest($, ctx)
+      const request = await conversationRequest($, ctx, rows)
       if (!current()) return
       await daemonTranslateOutputBatch($, ctx.daemon, { ...request, blocks }, (id, zh) => {
         const block = pending.get(id)
@@ -320,7 +339,6 @@ export async function translateRounds($: $, ctx: TranslatorCtx, count: number | 
         pending.delete(id)
         translated.set(id, zh)
         store.setOutput({ hash: id, english: block.englishText, zh, status: 'done', ts: Date.now() })
-        void saveBilingualStore($, store)
         $.ui.invalidate('ui.render')
       })
     } catch (err) {
@@ -331,6 +349,7 @@ export async function translateRounds($: $, ctx: TranslatorCtx, count: number | 
       if (current()) {
         for (const { id } of blocks) inFlightOutputs.delete(id)
         for (const id of pending.keys()) store.outputs.delete(id)
+        void saveBilingualStore($, store)
         updateTranslationStatus($, ctx)
         $.ui.invalidate('ui.render')
       }
@@ -349,26 +368,27 @@ export async function translateRounds($: $, ctx: TranslatorCtx, count: number | 
 }
 
 export function startQuestionTranslation($: $, ctx: TranslatorCtx, key: string, questions: unknown[]) {
-  const { store, inFlightQuestions } = ctx
+  const { store, inFlightQuestions, outputEpoch } = ctx
   if (inFlightQuestions.has(key) || store.questions.has(key)) return
   inFlightQuestions.add(key)
   store.setQuestions({ hash: key, status: 'pending', items: [], ts: Date.now() })
   void (async () => {
     try {
       const request = await conversationRequest($, ctx)
+      if (outputEpoch !== ctx.outputEpoch) return
       const res = await daemonTranslateQuestions($, ctx.daemon, { ...request, questions })
-      if (ctx.store !== store) return
+      if (outputEpoch !== ctx.outputEpoch) return
       notifyFailover($, ctx, res.failover)
       store.setQuestions({ hash: key, status: 'done', items: res.items, ts: Date.now() })
       void saveBilingualStore($, store)
     } catch (err) {
-      if (ctx.store !== store) return
+      if (outputEpoch !== ctx.outputEpoch) return
       const error = displayMessage(err)
       store.setQuestions({ hash: key, status: 'error', items: [], error, ts: Date.now() })
       $.ui.toast(`Could not prepare the question view. ${error}`, { timeoutMs: 4_000 })
     } finally {
       inFlightQuestions.delete(key)
-      if (ctx.store === store) $.ui.invalidate('ui.render')
+      if (outputEpoch === ctx.outputEpoch) $.ui.invalidate('ui.render')
     }
   })()
 }
@@ -382,8 +402,8 @@ export async function confirmPreview($: $, ctx: TranslatorCtx) {
     $.ui.invalidate('ui.render')
     return
   }
-  if (containsForbiddenChinese(candidate)) {
-    preview.error = `The prompt contains forbidden characters (${formatForbiddenSummary(findForbiddenChinese(candidate))}).`
+  if (restrictedInput(candidate)) {
+    preview.error = 'Remove restricted characters or wording before sending.'
     $.ui.invalidate('ui.render')
     return
   }
@@ -465,13 +485,17 @@ export async function translateStringsDeep(
   $: $, ctx: TranslatorCtx, value: unknown, kind: InputKind, originals: ReadonlyMap<string, string> = new Map(),
 ): Promise<unknown> {
   const translated = new Map<string, string>()
+  const generation = ctx.generation
+  let snapshot: ConversationRequest | undefined
 
   async function translate(text: string) {
+    if (generation !== ctx.generation) throw new StaleError()
     const original = originals.get(text) ?? text
-    if (!containsForbiddenChinese(original)) return original
+    if (!restrictedInput(original)) return original
     const cached = translated.get(original)
     if (cached !== undefined) return cached
-    const { english } = await translateToStrictEnglish($, ctx, original, kind)
+    snapshot ??= await conversationRequest($, ctx)
+    const { english } = await translateToStrictEnglish($, ctx, original, kind, snapshot)
     translated.set(original, english)
     return english
   }
@@ -484,8 +508,12 @@ export async function translateStringsDeep(
       return out
     }
     if (item && typeof item === 'object') {
-      const entries: [string, unknown][] = []
-      for (const [key, member] of Object.entries(item)) entries.push([await translate(key), await visit(member)])
+      const entries = new Map<string, unknown>()
+      for (const [key, member] of Object.entries(item)) {
+        const name = await translate(key)
+        if (entries.has(name)) throw new Error('Two answers have the same key.')
+        entries.set(name, await visit(member))
+      }
       return Object.fromEntries(entries)
     }
     return item

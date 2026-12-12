@@ -7,7 +7,6 @@ import { classifyError } from './errors.mjs'
 import {
   buildInputRefinePrompt,
   buildOutputBatchPrompt,
-  buildPrimePrompt,
   buildOutputTranslatePrompt,
   buildQuestionsTranslatePrompt,
   buildRedlineRejectionPrompt,
@@ -44,7 +43,7 @@ function mapAcpUsage(rawUsage) {
 
 function denyPermissionResponse(options = []) {
   const reject = options.find(
-    o => o?.kind === 'reject_once' || o?.kind === 'reject_always' || /reject|deny/i.test(String(o?.optionId ?? o?.name ?? '')),
+    o => o?.kind === 'reject_once' || o?.kind === 'reject_always',
   )
   if (reject?.optionId) {
     return { outcome: { outcome: 'selected', optionId: reject.optionId } }
@@ -82,7 +81,7 @@ export class AgyBackend {
       fs.mkdirSync(this.agyCwd, { mode: 0o700 })
       this.sandboxDir = this.agyCwd
     } else {
-      this.sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), '.'))
+      this.sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), '.session-'))
     }
     fs.chmodSync(this.sandboxDir, 0o700)
     return this.sandboxDir
@@ -261,7 +260,8 @@ export class AgyBackend {
     await this.closeClientOnly()
   }
 
-  async runTask(taskPrompt, { conversation = this.conversation, context, summaryId, signal }, onRawChunk) {
+  async runTask(taskPrompt, req, onRawChunk) {
+    const { conversation = this.conversation, context, summaryId, signal } = req
     if (this.conversation !== conversation) {
       await this.closeSession()
       this.conversation = conversation
@@ -273,7 +273,8 @@ export class AgyBackend {
       conversation.resetWindow()
     }
     if (!this.sessionId || this.client?.fatalError) conversation.resetWindow()
-    const { seed, delta, ids } = conversation.prepare(entries)
+    if (!taskPrompt) return this.runTurn(null, signal)
+    const { seed, delta, ids } = conversation.prepare(entries, req)
     const prompt = [conversation.seeded ? '' : SESSION_PRIMER, seed, delta, taskPrompt].filter(Boolean).join('\n\n')
     const result = await this.runTurn([{ type: 'text', text: prompt }], signal, onRawChunk)
     conversation.delivered(ids)
@@ -293,6 +294,7 @@ export class AgyBackend {
       const session = await this.ensureSession(signal)
       client = session.client
       signal?.throwIfAborted()
+      if (!promptBlocks) return { ok: true }
       const startedAt = performance.now()
       let rawText = ''
       this.inFlight = true
@@ -317,8 +319,8 @@ export class AgyBackend {
           classified: { kind: 'cancelled', halt: false, message: 'agy translation cancelled' },
         })
       }
-      if (promptRes?.stopReason === 'refusal') {
-        throw new Error('agy refused translation request')
+      if (promptRes?.stopReason && promptRes.stopReason !== 'end_turn') {
+        throw new Error(`agy stopped before completing the request (${promptRes.stopReason})`)
       }
       signal?.throwIfAborted()
       this.conversation.account(promptBlocks.map(block => block.text).join(''), rawText, usage)
@@ -328,6 +330,8 @@ export class AgyBackend {
       const classified = err?.classified ?? classifyError(err, client?.stderr, 'agy')
       this.lastError = classified
       if (client?.fatalError) this.sessionId = null
+      // A timed-out turn can still emit chunks on the old session.
+      if (err?.code === 'ACP_TIMEOUT') await this.closeClientOnly()
       throw Object.assign(new Error(classified.message), { classified, cause: err })
     } finally {
       clearTimeout(cancelTimer)
@@ -338,22 +342,19 @@ export class AgyBackend {
   }
 
   async translateInput(req) {
-    const { text, kind, signal } = req
+    const { text, signal } = req
     const taskPrompt = buildInputRefinePrompt(req)
     let { rawText, usage, latencyMs } = await this.runTask(taskPrompt, req)
     let parsed = parseInputRefineResponse(rawText, { originalText: text, format: 'tags' })
     let redlineRetries = 0
     const autoReplacedSymbols = [...parsed.autoReplacedSymbols]
 
-    for (let attempt = 1; attempt <= MAX_REDLINE_RETRIES && parsed.forbidden.length > 0; attempt++) {
+    for (let attempt = 1; attempt <= MAX_REDLINE_RETRIES && parsed.needsRevision; attempt++) {
       redlineRetries = attempt
       const rejectionPrompt = buildRedlineRejectionPrompt({
-        originalInput: text,
-        previousEnglish: parsed.english,
         analysis: parsed.forbiddenAnalysis,
         attempt,
         maxRetries: MAX_REDLINE_RETRIES,
-        kind,
         format: 'tags',
       })
       const retry = await this.runTurn([{ type: 'text', text: rejectionPrompt }], signal)
@@ -363,10 +364,10 @@ export class AgyBackend {
       if (parsed.autoReplacedSymbols.length) autoReplacedSymbols.push(...parsed.autoReplacedSymbols)
     }
 
-    if (parsed.forbidden.length > 0) {
+    if (parsed.needsRevision) {
       throw Object.assign(
         new Error(
-          `Translation blocked after ${MAX_REDLINE_RETRIES} retries. The result still contains forbidden characters (${parsed.forbiddenSummary}).`,
+          `Translation blocked after ${MAX_REDLINE_RETRIES} retries. The result still contains restricted content (${parsed.forbiddenSummary || 'wording'}).`,
         ),
         {
           errorCode: 'RED_LINE_CJK_REMAINING',
@@ -426,10 +427,8 @@ export class AgyBackend {
     }
   }
 
-  async prime(req) {
-    const { rawText } = await this.runTask(buildPrimePrompt(), req)
-    if (rawText.trim() !== '<ok/>') throw new Error('Translation context prime was not acknowledged')
-    return { ok: true }
+  prime(req) {
+    return this.runTask(null, req)
   }
 
   async translateBatch(req) {

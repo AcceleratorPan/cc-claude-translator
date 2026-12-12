@@ -3,7 +3,6 @@ import { classifyError } from './errors.mjs'
 import {
   buildInputRefinePrompt,
   buildOutputBatchPrompt,
-  buildPrimePrompt,
   buildOutputTranslatePrompt,
   buildQuestionsTranslatePrompt,
   buildRedlineRejectionPrompt,
@@ -252,14 +251,15 @@ export class GeminiApiBackend {
     }
   }
 
-  async runTask({ conversation = this.conversation, context, summaryId, signal }, run) {
+  async runTask(req, run) {
+    const { conversation = this.conversation, context, summaryId, signal } = req
     if (this.conversation !== conversation) {
       this.conversation = conversation
       this.resetHistory()
     }
     const entries = conversation.observe(context, summaryId)
     if (conversation.rotate) this.resetHistory()
-    const { seed, delta, ids } = conversation.prepare(entries)
+    const { seed, delta, ids } = conversation.prepare(entries, req)
     const seedMessage = this.seed ?? message('user', seed)
     const prefix = [seedMessage, ...this.history.flatMap(item => item.contents)]
     const contents = []
@@ -304,15 +304,12 @@ export class GeminiApiBackend {
     let redlineRetries = 0
     const autoReplacedSymbols = [...parsed.autoReplacedSymbols]
 
-    for (let attempt = 1; attempt <= MAX_REDLINE_RETRIES && parsed.forbidden.length > 0; attempt++) {
+    for (let attempt = 1; attempt <= MAX_REDLINE_RETRIES && parsed.needsRevision; attempt++) {
       redlineRetries = attempt
       const rejectionPrompt = buildRedlineRejectionPrompt({
-        originalInput: text,
-        previousEnglish: parsed.english,
         analysis: parsed.forbiddenAnalysis,
         attempt,
         maxRetries: MAX_REDLINE_RETRIES,
-        kind,
         format: 'json',
       })
       const retry = await send(rejectionPrompt, { responseSchema: INPUT_REFINE_SCHEMA, temperature: 0 })
@@ -322,10 +319,10 @@ export class GeminiApiBackend {
       if (parsed.autoReplacedSymbols.length) autoReplacedSymbols.push(...parsed.autoReplacedSymbols)
     }
 
-    if (parsed.forbidden.length > 0) {
+    if (parsed.needsRevision) {
       throw Object.assign(
         new Error(
-          `Translation blocked after ${MAX_REDLINE_RETRIES} retries. The result still contains forbidden characters (${parsed.forbiddenSummary}).`,
+          `Translation blocked after ${MAX_REDLINE_RETRIES} retries. The result still contains restricted content (${parsed.forbiddenSummary || 'wording'}).`,
         ),
         {
           errorCode: 'RED_LINE_CJK_REMAINING',
@@ -364,12 +361,9 @@ export class GeminiApiBackend {
     })
   }
 
-  async prime(req) {
-    return this.runTask(req, async send => {
-      const { text } = await send(buildPrimePrompt())
-      if (text.trim() !== '<ok/>') throw new Error('Translation context prime was not acknowledged')
-      return { ok: true }
-    })
+  async prime() {
+    await this.ensureReady()
+    return { ok: true }
   }
 
   async translateBatch(req) {

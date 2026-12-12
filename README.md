@@ -4,10 +4,11 @@ Session display and input refinement for [Claude Code](https://code.claude.com).
 
 ## Input and session behavior
 
-- **Input processing** covers user prompts, `/compact` instructions, prompt-bearing slash command arguments, custom question answers, and feedback when an action is declined.
-- **Character checks** normalize common punctuation and fullwidth forms. If restricted characters remain, the provider gets up to two revisions with the relevant code points. Input that still contains restricted characters stays in the prompt box when processing fails.
-- **Model context** receives the refined prompt. Original drafts, alternate views, and display status stay on the client. The plugin registers no model tools, skills, or subagents.
-- **Provider context** includes up to two opening messages, the latest compaction summary when available, and up to eight recent text messages. Each conversation has its own Antigravity session. The first request sends the initial context, and later requests send updates. The Gemini API keeps the initial context and the last six processing tasks.
+- **Input processing** covers typed and queued prompts, prompt-bearing slash command arguments (including `/compact`), custom answers, annotations, and feedback when an action is declined. File contents and ordinary tool results pass through unchanged.
+- **Input checks** cover CJK, fullwidth forms and the case-insensitive strings `Chinese` and `translat`, including inside identifiers. The provider can revise a draft twice. The checks apply to edited previews, pass-through mode and `!raw` too. An exact path or command containing restricted text may be blocked.
+- **Model context** receives the prepared prompt. The configured provider processes the source text. The plugin stores the original draft in its local display cache and registers no model tools, skills, or subagents.
+- **Provider context** draws from two opening prompts, the latest summary and eight recent text messages. Each Antigravity session starts with up to four recent excerpts and receives only new context after that. The Gemini API keeps the initial context and the last six processing tasks.
+- **Concurrent input** starts in a second provider session when a reply is still being processed. Each session needs its own initial context. The reply keeps streaming without cancellation or replay. `/tr on` warms up the provider without sending a model prompt.
 - **Resume** restores original drafts and completed views from `CLAUDE_PLUGIN_DATA/sessions`. Automatic display starts off in each new or resumed conversation.
 
 ## Google Antigravity (`agy`) Compliance & 1x Billing Guardrails

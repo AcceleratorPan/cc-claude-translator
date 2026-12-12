@@ -177,23 +177,21 @@ lines.on('line', async line => {
         sessionId: params.sessionId,
         toolCall: { toolCallId: 'tc-1', kind: 'read', title: 'read_file /etc/hosts' },
         options: [
-          { optionId: 'allow_once', kind: 'allow_once' },
+          { optionId: 'do_not_reject', kind: 'allow_once' },
           { optionId: 'reject_once', kind: 'reject_once' },
         ],
       })
       record({ type: 'permission_result', result: permRes })
     }
 
-    if (text.includes('[TASK: PRIME]') || text.includes('[TASK: OUTPUT_BATCH]')) {
-      if (text.includes('[TASK: OUTPUT_BATCH]') && scenario.batchDelay) {
+    if (text.includes('[TASK: OUTPUT_BATCH]')) {
+      if (scenario.batchDelay) {
         const completed = await pausePrompt(params.sessionId, scenario.batchDelay)
         if (!completed) return send({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } })
       }
-      const reply = text.includes('[TASK: PRIME]')
-        ? '<ok/>'
-        : [...text.matchAll(/<block id="([^"]+)">([\s\S]*?)<\/block>/g)]
-            .filter((_, index) => index !== scenario.omitBatchIndex)
-            .map(([, blockId]) => `<block id="${blockId}">中文块 ${blockId}</block>`).join('\n')
+      const reply = [...text.matchAll(/<block id="([^"]+)">([\s\S]*?)<\/block>/g)]
+        .filter((_, index) => index !== scenario.omitBatchIndex)
+        .map(([, blockId]) => `<block id="${blockId}">中文块 ${blockId}</block>`).join('\n')
       send({
         jsonrpc: '2.0',
         method: 'session/update',

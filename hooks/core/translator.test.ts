@@ -38,7 +38,9 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
       const matcher = rest.length === 2 ? rest[0] : undefined
       const fn = rest.at(-1)
       const entry: { fn: Handler; catchFn?: Handler } = { fn }
-      handlers.set(keyOf(event, matcher), entry)
+      if (Array.isArray(matcher?.door)) {
+        for (const door of matcher.door) handlers.set(keyOf(event, { door }), entry)
+      } else handlers.set(keyOf(event, matcher), entry)
       return {
         catch(catchFn: Handler) {
           entry.catchFn = catchFn
@@ -49,7 +51,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
   )
 
   let sessionId = 'sess-1'
-  const messageReads: (number | undefined)[] = []
+  const messageReads: (number | string | undefined)[] = []
   let messages: { role: 'user' | 'assistant'; text: string; toolUses?: any[]; toolResults?: unknown[] }[] = []
   const toasts: string[] = []
   const statuses: (string | undefined)[] = []
@@ -102,9 +104,11 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
     },
     session: {
       id: async () => sessionId,
-      messages: async (args?: { last: number }) => {
-        messageReads.push(args?.last)
-        return args ? messages.slice(-args.last) : messages
+      messages: async (args?: { last?: number; after?: string }) => {
+        messageReads.push(args?.after ?? args?.last)
+        const rows = messages.map((row, index) => ({ ...row, uuid: 'row-' + index }))
+        if (args?.after) return rows.slice(rows.findIndex(row => row.uuid === args.after) + 1)
+        return args?.last ? rows.slice(-args.last) : rows
       },
     },
     fs: {
@@ -444,20 +448,22 @@ test('session.compact, session.load, and tool rejection red-line guards work end
   const h = createHarness()
   await h.start()
 
-  // /compact arguments travel untranslated to session.compact.
+  // Rewrite before the command line can be echoed. Do not refine it again during compaction.
   const compact = { command: 'compact', args: '保留登录超时改造细节' }
-  expect(await h.handlers.get('command.run')!.fn(h.host, compact, async (e: any) => e)).toBe(compact)
-  expect(h.daemonRequests.length).toBe(0)
+  const prepared = await h.handlers.get('command.run')!.fn(h.host, compact, async (e: any) => e)
+  expect(prepared.args).toBe('Investigate the login timeout in src/auth.ts.')
+  expect(h.daemonRequests[0]?.body.kind).toBe('compact')
   let passedInstructions: string | undefined
   await h.handlers.get('session.compact')!.fn(
     h.host,
-    { trigger: 'manual', instructions: '保留登录超时改造细节', messages: [] },
+    { trigger: 'manual', instructions: prepared.args, messages: [] },
     async (e: any) => {
       passedInstructions = e.instructions
       return { messages: [{ role: 'user', text: 'Compacted summary of login fix.' }] }
     },
   )
   expect(passedInstructions).toBe('Investigate the login timeout in src/auth.ts.')
+  expect(h.daemonRequests.length).toBe(1)
   h.setMessages([{ role: 'user', text: 'Compacted summary of login fix.' }])
   await h.handlers.get('prompt.submit')!.fn(
     h.host, { text: '继续', origin: { kind: 'composer' } }, async (e: any) => ({ text: e.text }),
@@ -703,16 +709,23 @@ test('later prompts carry the opening task and recent conversation without rerea
     h.host, { text: '继续', origin: { kind: 'composer' } }, async (e: any) => ({ text: e.text }),
   )
   await submit()
-  h.setMessages([opening, { role: 'assistant', text: 'Earlier analysis' },
+  h.setMessages([opening, { role: 'assistant', text: 'I will inspect auth.ts.' }, scope, { role: 'assistant', text: 'Earlier analysis' },
     ...Array.from({ length: 6 }, (_, i) => ({ role: 'assistant' as const, text: `Recent detail ${i}` }))])
   await submit()
   const context = h.daemonRequests.filter(r => r.route === '/translate-input').at(-1)?.body.context
-  expect(context.length).toBe(9)
+  expect(context.length).toBe(10)
   expect(context.slice(0, 2)).toEqual(
     [opening, scope].map(row => ({ ...row, id: hashText(row.text), opening: true })),
   )
   expect(context.at(-1)?.text).toBe('Recent detail 5')
-  expect(h.messageReads).toEqual([undefined, 8])
+  expect(h.messageReads).toEqual([4096, 'row-2'])
+
+  h.setMessages([opening])
+  await h.handlers.get('session.load')!.fn(h.host, { id: 'sess-1', messages: [opening] }, async () => ({ id: 'sess-1' }))
+  await submit()
+  const rewound = h.daemonRequests.at(-1)!.body
+  expect(rewound.generation).toBeGreaterThan(h.daemonRequests[0]!.body.generation)
+  expect(rewound.context.map((row: any) => row.text)).toEqual([opening.text])
 })
 
 test('concurrent classic renders only start one output translation', async () => {
@@ -737,7 +750,7 @@ test('concurrent classic renders only start one output translation', async () =>
   expect(h.statuses.at(-1)).toBeUndefined()
   expect(trees.every(tree => JSON.stringify(tree).includes('经典终端同步译文。'))).toBe(true)
   expect(h.daemonRequests.filter(req => req.route === '/translate-output').length).toBe(1)
-  expect(h.messageReads).toEqual([undefined, undefined])
+  expect(h.messageReads).toEqual([4096])
 })
 
 
@@ -800,9 +813,12 @@ test('/tr selects prompt rounds, skips completed output, and keeps every reply d
   await h.handlers.get('ui.render:UserMessage')!.fn(h.host, {
     surface: 'terminal', viewport: { isFullscreen: false }, props: { text: 'Fourth prompt' },
   }, async (e: any) => e)
-  expect(await command('')).toEqual({ ...displayOnly, text: '译文 Fourth block\n\n---\n\n译文 Fifth block' })
-  expect(await command('3')).toEqual({ ...displayOnly, text: '译文 Second block\n\n---\n\n译文 Third block' })
-  expect(await command('all')).toEqual({ ...displayOnly, text: '译文 First block' })
+  expect(await command('')).toEqual(displayOnly)
+  expect(h.logs.at(-1)).toBe('译文 Fourth block\n\n---\n\n译文 Fifth block')
+  expect(await command('3')).toEqual(displayOnly)
+  expect(h.logs.at(-1)).toBe('译文 Second block\n\n---\n\n译文 Third block')
+  expect(await command('all')).toEqual(displayOnly)
+  expect(h.logs.at(-1)).toBe('译文 First block')
   expect(await command('all')).toEqual(displayOnly)
   for (const arg of ['0', '1000', 'xyz', 'status', 'off', 'on', 'on', '', '3', 'all', 'off']) {
     expect(await command(arg)).toEqual(displayOnly)
@@ -815,7 +831,8 @@ test('/tr selects prompt rounds, skips completed output, and keeps every reply d
   const onError = Object.assign(async () => undefined, { called: false, error: { message: 'Unavailable' } })
   expect(h.handlers.get('command.run')!.catchFn!(h.host, { command: 'tr', args: 'all' }, onError)).toEqual(displayOnly)
   expect(h.handlers.get('command.run')!.catchFn!(h.host, { command: 'agy', args: '继续' }, onError))
-    .toEqual({ ...displayOnly, text: '/agy blocked: Unavailable' })
+    .toEqual(displayOnly)
+  expect(h.toasts.at(-1)).toBe('/agy blocked. Unavailable')
 })
 
 test('/tr ignores programmatic and unattested invocations before reading the session', async () => {
@@ -962,4 +979,78 @@ test('classic command rows discard model-bound echoes and print the translation 
   for (const event of [echo, output, blocked]) expect((await append(h.host, event, next)).message.content).toEqual([])
   expect(await append(h.host, other, next)).toBe(other)
   expect(h.logs).toEqual(['中文译文'])
+})
+
+test('restricted wording cannot pass through raw, fallback, preview, commands, or queued input', async () => {
+  const h = createHarness({ englishPolicy: 'passthrough' })
+  await h.start()
+  const next = async (e: any) => e
+  const submit = (text: string, extra = {}) => h.handlers.get('prompt.submit')!.fn(
+    h.host, { origin: { kind: 'composer' }, text, ...extra }, next,
+  )
+  const answer = 'Investigate the login timeout in src/auth.ts.'
+  for (const origin of [{ kind: 'unclassified' }, { kind: 'plugin', asUser: true }, { kind: 'scheduled-trigger' }, { kind: 'channel' }]) {
+    expect((await submit('中文Ａ', { origin })).text).toBe(answer)
+  }
+  expect((await submit('Translate Chinese labels')).text).toBe(answer)
+  expect((await submit('!raw Chinese')).drop).toBeTruthy()
+  expect((await submit('　')).drop).toBeTruthy()
+  expect((await submit('继续', { isMeta: true })).drop).toBeTruthy()
+  expect((await submit('/plan 继续', { command: { name: 'plan', args: '继续' } })).drop).toBeTruthy()
+  expect((await h.handlers.get('command.run')!.fn(h.host, { command: 'plan', args: 'TRANSLATE' }, next)).args).toBe(answer)
+
+  const append = h.handlers.get('session.append:prompt')!
+  const row = { door: 'prompt', origin: { kind: 'composer' }, message: { role: 'user',
+    content: [{ type: 'text', text: 'first' }, { type: 'text', text: '全角？' }, { type: 'image', id: 'media' }] } }
+  expect((await append.fn(h.host, row, next)).message.content[1].text).toBe(answer)
+  expect((await append.catchFn!(h.host, row, next)).message.content[1].text).not.toMatch(/全角|？/)
+  const attachment = h.handlers.get('session.append:attachment')!
+  const fileRow = { ...row, door: 'attachment', message: { ...row.message, name: 'file' } }
+  expect(await attachment.fn(h.host, fileRow, next)).toBe(fileRow)
+  const queued = { ...fileRow, message: { ...row.message, name: 'queued_command' } }
+  expect((await attachment.fn(h.host, queued, next)).message.content[1].text).toBe(answer)
+
+  h.setTranslateInput(() => ({ status: 200, body: { english: 'Here is the Chinese translation.' } }))
+  expect((await submit('Translate it')).drop).toBeTruthy()
+  const preview = createHarness({ confirmMode: 'preview' })
+  await preview.start()
+  preview.setOpenReturn({ isPlaced: true, value: { action: 'send', text: 'Chinese' } })
+  expect((await preview.handlers.get('prompt.submit')!.fn(preview.host, { origin: { kind: 'sdk' }, text: 'Check it.' }, next)).drop).toBeTruthy()
+})
+
+test('dialog replies drop original host references and nested rejection feedback stays out of tool results', async () => {
+  const h = createHarness()
+  await h.start()
+  const clean = 'Investigate the login timeout in src/auth.ts.'
+  const res = await h.handlers.get('tool.call')!.fn(h.host, { tool: 'AskUserQuestion' }, async () => ({
+    ref: 42, text: '原文', result: { response: '继续', annotations: { note: '继续' } },
+  }))
+  expect(res.ref).toBeUndefined()
+  expect(res.text).toBeUndefined()
+  expect(res.result.response).toBe(clean)
+  expect(res.result.annotations.note).toBe(clean)
+  const plan = await h.handlers.get('tool.call')!.fn(h.host, { tool: 'ExitPlanMode' }, async () => ({
+    result: { planWasEdited: true, plan: '批准，保留测试' }, ref: 7,
+  }))
+  expect(plan.result.plan).toBe(clean)
+  expect(h.daemonRequests.at(-1)?.body.kind).toBe('prompt')
+  const refusal = await h.handlers.get('tool.call')!.fn(h.host, { tool: 'ExitPlanMode' }, async () => ({
+    isError: true, text: '先不要执行', ref: 8,
+  }))
+  expect(refusal).toEqual({ deny: clean })
+  expect(h.daemonRequests.at(-1)?.body.kind).toBe('rejection')
+  const append = h.handlers.get('session.append:tool-result')!
+  const row = { door: 'tool-result', agentId: 'child', origin: { kind: 'tool', tool: 'Read' }, message: { content: [
+    { type: 'tool_result', is_error: true, content: [
+      { type: 'text', text: 'Rejected by user:' }, { type: 'text', text: '不要这样' }, { type: 'image', id: 'ok' },
+    ] },
+    { type: 'tool_result', is_error: true, content: 'Error reading 文件Ａ' },
+    { type: 'tool_result', content: 'Translate Chinese 标签' },
+  ] } }
+  const next = async (e: any) => e
+  const blocks = (await append.fn(h.host, row, next)).message.content
+  expect(blocks[0].content[1].text).toBe(clean)
+  expect(blocks[0].content[2]).toEqual({ type: 'image', id: 'ok' })
+  expect(blocks.slice(1)).toEqual(row.message.content.slice(1))
+  expect(JSON.stringify((await append.catchFn!(h.host, row, next)).message.content[0])).not.toContain('不要这样')
 })
