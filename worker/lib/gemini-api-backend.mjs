@@ -1,4 +1,4 @@
-import { ConversationContext } from './conversation.mjs'
+import { ConversationContext, excerpt } from './conversation.mjs'
 import { classifyError } from './errors.mjs'
 import {
   buildInputRefinePrompt,
@@ -19,7 +19,7 @@ import {
 const DEFAULT_BASE_URL = 'https://generativelanguage.googleapis.com'
 const DEFAULT_MODEL = 'gemini-2.5-flash'
 const REQUEST_TIMEOUT_MS = 60_000
-const HISTORY_TASKS = 6
+const HISTORY_CHAR_BUDGET = 12_000
 
 const message = (role, text) => ({ role, parts: [{ text }] })
 
@@ -58,7 +58,7 @@ export class GeminiApiBackend {
   resetHistory() {
     this.conversation.resetWindow()
     this.seed = null
-    this.seedIds = []
+    this.historyChars = 0
     this.history = []
   }
 
@@ -262,7 +262,7 @@ export class GeminiApiBackend {
     if (conversation.rotate) this.resetHistory()
     const { seed, delta, ids } = conversation.prepare(entries, req)
     const seedMessage = this.seed ?? message('user', seed)
-    const prefix = [seedMessage, ...this.history.flatMap(item => item.contents)]
+    const prefix = [seedMessage, ...this.history]
     const contents = []
     const result = await run(async (taskPrompt, options = {}, onDelta) => {
       const text = contents.length || !delta ? taskPrompt : `${delta}\n\n${taskPrompt}`
@@ -277,19 +277,19 @@ export class GeminiApiBackend {
       return response
     })
     signal?.throwIfAborted()
-    if (!this.seed) {
-      this.seed = seedMessage
-      this.seedIds = ids
+    this.seed ??= seedMessage
+    conversation.delivered(ids)
+    if (result.translatedOutputs) {
+      for (const text of result.translatedOutputs) conversation.deliveredText('assistant', text)
+    } else {
+      if (result.english) conversation.deliveredText('user', result.english)
+      for (const entry of [contents[0], contents.at(-1)]) {
+        const text = excerpt(entry.parts[0].text)
+        this.history.push(message(entry.role, text))
+        this.historyChars += text.length
+      }
+      if (this.historyChars > HISTORY_CHAR_BUDGET) this.resetHistory()
     }
-    const taskIds = seed ? [] : ids
-    if (result.english) taskIds.push(conversation.deliveredText('user', result.english))
-    for (const text of result.translatedOutputs ?? []) {
-      taskIds.push(conversation.deliveredText('assistant', text))
-    }
-    this.history.push({ contents: [contents[0], contents.at(-1)], ids: taskIds })
-    if (this.history.length > HISTORY_TASKS) this.history.shift()
-    conversation.fed.clear()
-    conversation.delivered([...this.seedIds, ...this.history.flatMap(item => item.ids)])
     return result
   }
 

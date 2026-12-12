@@ -19,3 +19,25 @@ test('rotation closes the old agy session and seeds the next prompt', async () =
   custom.account('', '', { inputTokens: 3 })
   assert.ok(custom.rotate)
 })
+
+import { GeminiApiBackend } from '../worker/lib/gemini-api-backend.mjs'
+
+test('Gemini keeps large outputs out of history and resets short-task history as a unit', async () => {
+  const gemini = new GeminiApiBackend()
+  let size
+  gemini.callGenerate = async ({ contents }) => {
+    size = JSON.stringify(contents).length
+    return { text: '译'.repeat(10_000) }
+  }
+  for (let i = 0; i < 10; i++) await gemini.translateOutput({ englishText: 'x'.repeat(10_000) + i })
+  assert.ok(size < 25_000)
+  assert.equal(gemini.history.length, 0)
+  assert.ok(gemini.conversation.ring.length)
+  gemini.callGenerate = async () => ({ text: JSON.stringify({ english: 'y'.repeat(2000) }) })
+  for (let i = 0; i < 4; i++) await gemini.translateInput({ text: 'x'.repeat(2000) })
+  assert.equal(gemini.history.length, 8)
+  assert.ok(gemini.history.every(entry => entry.parts[0].text.length === 1500))
+  await gemini.translateInput({ text: 'x'.repeat(2000) })
+  assert.equal(gemini.history.length, 0)
+  assert.equal(gemini.seed, null)
+})

@@ -1,6 +1,6 @@
 import { hashText } from './cjk-guard.mjs'
 
-function excerpt(text) {
+export function excerpt(text) {
   if (text.length <= 1500) return text
   return text.slice(0, 1050) + '\n…\n' + text.slice(-447)
 }

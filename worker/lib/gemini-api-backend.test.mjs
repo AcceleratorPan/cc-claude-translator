@@ -26,7 +26,7 @@ function startMockGeminiServer(handler) {
   })
 }
 
-test('GeminiApiBackend keeps a stable seed and restocks evicted context in its six-task window', async () => {
+test('GeminiApiBackend keeps a stable seed and appends only input and question history within budget', async () => {
   const mock = await startMockGeminiServer(async (req, res) => {
     if (req.url.includes('streamGenerateContent')) {
       res.writeHead(200, { 'content-type': 'text/event-stream' })
@@ -87,10 +87,10 @@ test('GeminiApiBackend keeps a stable seed and restocks evicted context in its s
     for (let i = 0; i < 6; i++) await backend.translateInput({ text: String(i), context: [brief] })
     assert.doesNotMatch(mock.requests.at(-1).body.contents.at(-1).parts[0].text, /First delta/)
     await backend.translateInput({ text: '继续', context: [brief] })
-    const afterEviction = mock.requests.at(-1).body.contents
-    assert.equal(afterEviction.length, 14)
-    assert.deepEqual(afterEviction[0], seed)
-    assert.match(afterEviction.at(-1).parts[0].text, /kind="delta"[\s\S]*First delta/)
+    const afterInputs = mock.requests.at(-1).body.contents
+    assert.equal(afterInputs.length, 18)
+    assert.deepEqual(afterInputs[0], seed)
+    assert.doesNotMatch(afterInputs.at(-1).parts[0].text, /First delta/)
 
     await backend.translateInput({ text: '继续', context: [{ role: 'summary', text: 'Summary of auth work.' }] })
     const afterCompaction = mock.requests.at(-1).body.contents
