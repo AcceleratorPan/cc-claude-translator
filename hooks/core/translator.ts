@@ -208,6 +208,7 @@ export const registerTranslator = (
   }
 
   on('session.start', async ($, e, next) => {
+    ctx.daemon.stopped = false
     if (!commandRegistered) {
       commandRegistered = true
       await $.command.register({

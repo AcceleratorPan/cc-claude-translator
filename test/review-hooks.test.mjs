@@ -1,0 +1,61 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import './load-hooks.mjs'
+const { registerTranslator } = await import('../hooks/core/translator.ts')
+const tick = () => new Promise(resolve => setImmediate(resolve))
+const composer = { kind: 'composer' }
+
+function host(options = {}) {
+  const handlers = {}
+  const requests = []
+  const starts = []
+  const $ = {
+    plugin: { root: '/mock' },
+    command: { register: async () => {} },
+    session: { id: async () => 's', messages: async () => [] },
+    store: { get: async () => undefined },
+    ui: { status() {}, toast() {}, invalidate() {} },
+    env: { get: async () => undefined },
+    clock: { sleep: () => new Promise(() => {}), now: async () => Date.now() },
+    process: {
+      hookEnv: async () => ({}),
+      spawn({ input }) {
+        starts.push(JSON.parse(input))
+        const closed = Promise.withResolvers()
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { stream: 'stdout', text: '{"type":"ready"}\n' }
+            await closed.promise
+          },
+          return: async () => closed.resolve(),
+        }
+      },
+    },
+    http: {
+      async fetch(url, { body }) {
+        requests.push({ route: new URL(url).pathname, ...JSON.parse(body) })
+        return { ok: true, text: '{"ok":true,"english":"Fix it.","action":"translated"}' }
+      },
+    },
+  }
+  registerTranslator((event, ...args) => {
+    const match = args.length === 2 && args[0]
+    const handler = { run: args.at(-1) }
+    for (const key of [match.door || match.component || ''].flat()) handlers[event + key] = handler
+    return { catch: fn => { handler.catch = fn } }
+  }, options)
+  const call = (name, event = {}, next = value => value) => handlers[name].run($, event, next)
+  const submit = text => call('prompt.submit', { text, origin: composer })
+  const auto = () => call('command.run', { command: 'tr', args: 'on', origin: composer })
+  return { $, handlers, requests, starts, call, submit, auto }
+}
+
+test('logout followed by start can spawn a new daemon', async () => {
+  const { call, submit, starts } = host()
+  await call('session.start')
+  await submit('修复')
+  await call('session.end', { reason: 'logout' })
+  await call('session.start')
+  assert.equal((await submit('继续')).text, 'Fix it.')
+  assert.equal(starts.length, 2)
+})
