@@ -57,11 +57,10 @@ export type DaemonState = {
   readyPromise?: Promise<NonNullable<DaemonState['socket']>>
   stream?: ReturnType<$['process']['spawn']>
   stopped: boolean
-  lastStderr: string
 }
 
 export function createDaemonState(options: TranslatorOptions, onFailover: DaemonState['onFailover']): DaemonState {
-  return { options, onFailover, stopped: false, lastStderr: '' }
+  return { options, onFailover, stopped: false }
 }
 
 export type ConversationRequest = {
@@ -69,6 +68,7 @@ export type ConversationRequest = {
   generation: number
   context?: ContextEntry[]
   summaryId?: string
+  ephemeral?: boolean
 }
 
 function randomName(length: number) {
@@ -133,7 +133,6 @@ async function daemonEnsureStarted($: $, daemon: DaemonState) {
       input: JSON.stringify(initPayload),
     })
     daemon.stream = proc
-    daemon.lastStderr = ''
 
     let resolveReady!: (sock: typeof socket) => void
     let rejectReady!: (err: Error) => void
@@ -158,10 +157,7 @@ async function daemonEnsureStarted($: $, daemon: DaemonState) {
       let buffer = ''
       try {
         for await (const chunk of proc as AsyncIterable<ProcessSpawnChunk>) {
-          if (chunk.stream === 'stderr') {
-            daemon.lastStderr = (daemon.lastStderr + chunk.text).slice(-1500)
-            continue
-          }
+          if (chunk.stream === 'stderr') continue
           buffer += chunk.text
           let nl: number
           while ((nl = buffer.indexOf('\n')) >= 0) {
@@ -184,12 +180,12 @@ async function daemonEnsureStarted($: $, daemon: DaemonState) {
           }
         }
       } catch (err) {
-        settleErr(err instanceof Error ? err : new Error(String(err)))
+        settleErr(new DaemonRequestError('Could not start translator daemon', 503, 'DAEMON_START_FAILED'))
       } finally {
         if (daemon.stream === proc) daemonReset(daemon)
         settleErr(
           new DaemonRequestError(
-            `translator daemon exited unexpectedly${daemon.lastStderr ? `: ${daemon.lastStderr.trim()}` : ''}`,
+            'Translator daemon exited unexpectedly',
             503,
             'DAEMON_EXITED',
           ),
@@ -229,24 +225,33 @@ async function daemonRequestJson<T>(
   route: string,
   body?: object,
   timeoutMs = 90_000,
-  onRequest?: (requestId: string) => void,
+  signal?: AbortSignal,
 ): Promise<T> {
   const deadline = Date.now() + timeoutMs
   const { path: socketPath, authorization } = await daemonEnsureStarted($, daemon)
   const requestId = crypto.randomUUID()
-  onRequest?.(requestId)
+  signal?.throwIfAborted()
+  const cancel = () => {
+    const body = route === '/prime' ? { queuedPrimeId: requestId } : { requestId }
+    void daemonControl($, daemon.socket, '/cancel', body, 2_000)
+  }
+  signal?.addEventListener('abort', cancel, { once: true })
   const res = await $.http.fetch(`http://translator${route}`, {
     method,
     headers: { authorization, ...(body !== undefined && { 'content-type': 'application/json' }) },
     body: body !== undefined ? JSON.stringify({ ...body, requestId }) : undefined,
     socketPath,
     timeoutMs: Math.max(1, deadline - Date.now()),
-  })
-  let parsed: Record<string, unknown> = {}
+  }).catch(err => {
+    if (!signal?.aborted) cancel()
+    throw err
+  }).finally(() => signal?.removeEventListener('abort', cancel))
+  signal?.throwIfAborted()
+  let parsed: Record<string, unknown>
   try {
-    parsed = res.text ? JSON.parse(res.text) : {}
+    parsed = JSON.parse(res.text)
   } catch {
-    if (!res.ok) throw new DaemonRequestError(`Daemon HTTP ${res.status}: ${res.text.slice(0, 300)}`, res.status)
+    throw new DaemonRequestError('Invalid daemon response', res.status, 'INVALID_RESPONSE')
   }
   if (!res.ok || parsed.ok === false) {
     throw new DaemonRequestError(
@@ -267,9 +272,9 @@ export function daemonTranslateInput(
     englishPolicy: EnglishPolicy
   },
   remaining: number | undefined,
-  onRequest?: (requestId: string) => void,
+  signal: AbortSignal,
 ): Promise<TranslateInputResponse> {
-  return daemonRequestJson<TranslateInputResponse>($, daemon, 'POST', '/translate-input', params, remaining, onRequest)
+  return daemonRequestJson<TranslateInputResponse>($, daemon, 'POST', '/translate-input', params, remaining, signal)
 }
 
 export function daemonTranslateOutput(
@@ -279,29 +284,31 @@ export function daemonTranslateOutput(
     englishText: string
     isSummary?: boolean
   },
-  timeoutMs = 180_000,
+  signal: AbortSignal,
 ): Promise<TranslateOutputResponse> {
-  return daemonRequestJson<TranslateOutputResponse>($, daemon, 'POST', '/translate-output', { ...params, stream: false }, timeoutMs)
+  return daemonRequestJson<TranslateOutputResponse>($, daemon, 'POST', '/translate-output', { ...params, stream: false }, 180_000, signal)
 }
 
 async function* daemonEvents(
-  $: $, daemon: DaemonState, route: string, body: object, timeoutMs: number,
+  $: $, daemon: DaemonState, route: string, body: object, timeoutMs: number, signal: AbortSignal,
 ) {
   const deadline = Date.now() + timeoutMs
   const { path: socketPath, authorization } = await daemonEnsureStarted($, daemon)
+  signal.throwIfAborted()
   const feed = $.http.stream(`http://translator${route}`, {
     method: 'POST',
     headers: { authorization, 'content-type': 'application/json' },
     body: JSON.stringify({ ...body, requestId: crypto.randomUUID() }),
     socketPath,
     timeoutMs: Math.max(1, deadline - Date.now()),
-  })
+  }, { signal })
   const parse = (line: string) => {
+    if (!line.trim()) return
     let event: Record<string, unknown>
     try {
       event = JSON.parse(line)
     } catch {
-      return
+      throw new DaemonRequestError('Invalid output stream frame', 502, 'STREAM_INCOMPLETE')
     }
     if (event.type === 'error' || event.ok === false) {
       const code = String(event.errorCode || 'TRANSLATION_FAILED')
@@ -330,10 +337,11 @@ export async function daemonTranslateOutputStream(
   $: $,
   daemon: DaemonState,
   params: ConversationRequest & { englishText: string; isSummary?: boolean },
+  signal: AbortSignal,
   onDelta: (chunk: string | null) => void,
 ): Promise<TranslateOutputResponse> {
   let result: TranslateOutputResponse | undefined
-  for await (const event of daemonEvents($, daemon, '/translate-output', { ...params, stream: true }, 180_000)) {
+  for await (const event of daemonEvents($, daemon, '/translate-output', { ...params, stream: true }, 180_000, signal)) {
     if (event.type === 'delta' && typeof event.text === 'string') onDelta(event.text)
     else if (event.type === 'reset') onDelta(null)
     else if (event.type === 'done') result = event as unknown as TranslateOutputResponse
@@ -342,32 +350,34 @@ export async function daemonTranslateOutputStream(
   return result
 }
 
-export type BatchBlock = { id: string; englishText: string }
+export type BatchBlock = { id: string; englishText: string; isSummary?: boolean }
 
 export async function daemonTranslateOutputBatch(
   $: $,
   daemon: DaemonState,
   params: ConversationRequest & { blocks: BatchBlock[] },
+  signal: AbortSignal,
   onItem: (id: string, zh: string) => void,
 ) {
   let done = false
-  for await (const event of daemonEvents($, daemon, '/translate-output-batch', params, 180_000)) {
+  for await (const event of daemonEvents($, daemon, '/translate-output-batch', params, 180_000, signal)) {
     if (event.type === 'item' && typeof event.id === 'string' && typeof event.zh === 'string') onItem(event.id, event.zh)
     else if (event.type === 'done') done = true
   }
   if (!done) throw new DaemonRequestError('Batch translation stream ended without final result', 502, 'STREAM_INCOMPLETE')
 }
 
-export function daemonPrime($: $, daemon: DaemonState, request: ConversationRequest) {
-  return daemonRequestJson<{ failover?: FailoverInfo | null }>($, daemon, 'POST', '/prime', request, 95_000)
+export function daemonPrime($: $, daemon: DaemonState, request: ConversationRequest, signal?: AbortSignal) {
+  return daemonRequestJson<{ failover?: FailoverInfo | null }>($, daemon, 'POST', '/prime', { ...request, displayOnly: !!signal }, 95_000, signal)
 }
 
 export function daemonTranslateQuestions(
   $: $,
   daemon: DaemonState,
   params: ConversationRequest & { questions: unknown[] },
+  signal: AbortSignal,
 ): Promise<TranslateQuestionsResponse> {
-  return daemonRequestJson<TranslateQuestionsResponse>($, daemon, 'POST', '/translate-questions', params, 45_000)
+  return daemonRequestJson<TranslateQuestionsResponse>($, daemon, 'POST', '/translate-questions', params, 45_000, signal)
 }
 
 async function daemonControl(
@@ -385,15 +395,6 @@ async function daemonControl(
     socketPath: socket.path,
     timeoutMs,
   }).catch(() => undefined)
-}
-
-export function daemonCancelRequest($: $, daemon: DaemonState, requestId: string) {
-  return daemonControl($, daemon.socket, '/cancel', { requestId }, 2_000)
-}
-
-export async function daemonCancel($: $, daemon: DaemonState, scope: 'output' | 'all' = 'output') {
-  const socket = daemon.socket ?? await daemon.readyPromise?.catch(() => undefined)
-  await daemonControl($, socket, '/cancel', { scope }, 2_000)
 }
 
 export async function daemonCloseConversation(

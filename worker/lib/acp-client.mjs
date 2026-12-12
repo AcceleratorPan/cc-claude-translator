@@ -74,10 +74,10 @@ export class AcpClient {
     this.stderr = ''
 
     const env = { ...process.env }
-    delete env.GEMINI_API_KEY
-    delete env.ANTHROPIC_API_KEY
-    delete env.ANTHROPIC_AUTH_TOKEN
-    delete env.CLAUDE_CODE_OAUTH_TOKEN
+    for (const key of [
+      'GEMINI_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN',
+      'OPENAI_API_KEY', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN',
+    ]) delete env[key]
     this.child = spawn(agyPath, args, {
       cwd,
       env,

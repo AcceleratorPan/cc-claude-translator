@@ -36,7 +36,10 @@ export async function cleanStaleDirectories(socketPath, agyCwd) {
         const files = await fs.promises.readdir(dir, { withFileTypes: true })
         const sockets = files.filter(file => file.isSocket())
         if ((await Promise.all(sockets.map(file => socketActive(path.join(dir, file.name))))).some(Boolean)) continue
-        await fs.promises.rm(dir, { recursive: true, force: true })
+        if (root === runtime) {
+          if (sockets.some(file => file.name === 's')) await fs.promises.unlink(path.join(dir, 's'))
+          await fs.promises.rmdir(dir)
+        } else await fs.promises.rm(dir, { recursive: true, force: true })
         if (link) await fs.promises.unlink(link)
       } catch {
         // Cleanup must not prevent a new daemon from starting.
@@ -103,9 +106,9 @@ export function listenUnixSocket(socketPath, token, onRequest) {
       await onRequest({ method: request.method ?? 'GET', url, data, reply, stream, controller, signal: controller.signal })
     } catch (err) {
       if (!started) {
-        reply(500, { ok: false, errorCode: 'INTERNAL_ERROR', message: err instanceof Error ? err.message : String(err) })
+        reply(500, { ok: false, errorCode: 'INTERNAL_ERROR', message: 'Invalid translator request' })
       } else if (!response.destroyed && !response.writableEnded) {
-        stream.end({ type: 'error', message: err instanceof Error ? err.message : String(err) })
+        stream.end({ type: 'error', message: 'Invalid translator request' })
       }
     }
   })

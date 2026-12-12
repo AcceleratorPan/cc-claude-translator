@@ -73,7 +73,8 @@ async function main() {
     }
 
     if (url === '/cancel' && method === 'POST') {
-      if (data?.requestId) requests.get(data.requestId)?.abort()
+      if (data?.queuedPrimeId) coordinator.cancel('output', data.queuedPrimeId)
+      else if (data?.requestId) requests.get(data.requestId)?.abort()
       else coordinator.cancel(data?.scope === 'all' ? 'all' : 'output')
       return reply(200, { ok: true })
     }
@@ -154,7 +155,7 @@ async function main() {
 
 }
 
-main().catch(err => {
-  emit({ type: 'error', message: err instanceof Error ? err.message : String(err) })
+main().catch(() => {
+  emit({ type: 'error', message: 'Translator daemon failed to start. Check the provider settings.' })
   process.exit(1)
 })

@@ -1,5 +1,6 @@
-import type { Args, Register, RenderInput, TurnStepChunk } from 'claude-code'
+import type { Args, BuiltinToolResults, Register, RenderInput, TurnStepChunk } from 'claude-code'
 import {
+  containsForbiddenChinese,
   extractUserRejectionFeedback,
   hashTextCached,
   isLocalNonPromptCommand,
@@ -7,10 +8,11 @@ import {
   mostlyCodeOrCommands,
   parseRawPrefix,
   restrictedInput,
+  maskCodeForGuard,
+  userSource,
 } from './cjk'
 import {
   createDaemonState,
-  daemonCancel,
   daemonCloseConversation,
   daemonPrime,
   daemonShutdown,
@@ -29,7 +31,8 @@ import {
   StaleError,
   enqueueOutput,
   translateRounds,
-  translateStringsDeep,
+  prepareFeedback,
+  conversationRequest,
   translateToStrictEnglish,
   updateTranslationStatus,
   type TranslatorCtx,
@@ -41,11 +44,11 @@ import type {
   ConfirmMode,
   DisplayMode,
   EnglishPolicy,
-  InputKind,
   TranslatorOptions,
 } from './types'
 import {
   localizeQuestions,
+  type Questions,
   questionKey,
   renderAskUserQuestion,
   renderAssistantMessage,
@@ -53,42 +56,42 @@ import {
   renderUserMessage,
 } from './ui'
 
-function userSource(origin: { kind: string; asUser?: boolean }) {
-  return ['composer', 'bridge', 'sdk', 'unclassified', 'scheduled-trigger', 'slack-ping', 'channel',
-    'projects-relay', 'auto-continuation'].includes(origin.kind) || origin.asUser === true
+function blockedCommand({ command, text }: Args<'prompt.submit'>, registered: boolean) {
+  return command && ((registered && command.name === 'tr') || restrictedInput(command.name) || restrictedInput(command.args) || restrictedInput(text))
 }
 
-function blockedCommand({ command, text }: Args<'prompt.submit'>) {
-  return command && (command.name === 'tr' || restrictedInput(command.name) || restrictedInput(command.args) || restrictedInput(text))
-}
-
-function restrictedAnswer(value: unknown): boolean {
-  if (typeof value === 'string') return restrictedInput(value)
-  return !!value && typeof value === 'object' &&
-    Object.entries(value).some(([key, item]) => restrictedInput(key) || restrictedAnswer(item))
+function selectedLabels(value: string, question: Questions[number], translations?: string[]) {
+  const options = question.options ?? []
+  if (options.some(option => option.label === value)) return value
+  const matches = new Set<string>()
+  function match(rest: string, chosen: string[]) {
+    options.forEach(({ label }, index) => {
+      if (chosen.includes(label)) return
+      const translated = translations?.[index]
+      for (const name of new Set([label, translated, translated?.split('\n')[0]?.trim()])) {
+        if (!name || !rest.startsWith(name)) continue
+        const labels = [...chosen, label]
+        if (rest === name) matches.add(labels.join(', '))
+        else if (question.multiSelect && rest[name.length] === ',') match(rest.slice(name.length + 1).trimStart(), labels)
+      }
+    })
+  }
+  match(value, [])
+  return matches.size === 1 ? matches.values().next().value : undefined
 }
 
 type Append = Args<'session.append'>
 
 async function prepareUserRow($: $, e: Append, ctx?: TranslatorCtx): Promise<Append> {
   const { message, origin, door } = e
-  const tool = origin?.kind === 'tool' ? origin.tool : ''
-  const dialog = tool === 'AskUserQuestion' || tool === 'ExitPlanMode'
   if (door === 'attachment' && message.name !== 'queued_command') return e
   if ((door === 'delivery' || door === 'note' || door === 'queue') && !userSource(origin)) return e
   if (message.role === 'assistant') return e
 
-  const generation = ctx?.generation
-  async function prepare(text: string, kind: InputKind) {
-    if (!restrictedInput(text)) return text
-    if (ctx && generation === ctx.generation) {
-      try {
-        return (await translateToStrictEnglish($, ctx, text, kind)).english
-      } catch (err) {
-        $.ui.toast(`Could not prepare the response. ${displayMessage(err)}`, { timeoutMs: 5_000 })
-      }
-    }
-    return kind === 'rejection' ? 'The user declined this action.' : 'Please ask the user to resend their response.'
+  const prepare = prepareFeedback($, ctx, e.agentId)
+  const feedback = async (text: string) => {
+    const match = extractUserRejectionFeedback(text)
+    return match ? match.prefix + await prepare(match.feedback, 'rejection') : text
   }
 
   let changed = false
@@ -96,20 +99,10 @@ async function prepareUserRow($: $, e: Append, ctx?: TranslatorCtx): Promise<App
   for (const block of message.content) {
     if (block.type === 'text' && typeof block.text === 'string') {
       const toolMessage = door === 'tool-result' || door === 'tool-message'
-      if (toolMessage && !dialog && !isUserRejection(block.text)) {
-        content.push(block)
-        continue
-      }
-      const text = await prepare(block.text, dialog ? 'answer' : toolMessage ? 'rejection' : 'prompt')
+      const text = toolMessage ? await feedback(block.text) : await prepare(block.text, 'prompt')
       changed ||= text !== block.text
       content.push({ ...block, text })
-    } else if (block.type === 'tool_result' && (dialog || block.is_error === true)) {
-      // A rejection can span several text blocks beside images. Leave ordinary tool bytes alone.
-      const feedback = async (text: string) => {
-        if (dialog) return prepare(text, block.is_error ? 'rejection' : 'answer')
-        const match = extractUserRejectionFeedback(text)
-        return match ? match.prefix + await prepare(match.feedback, 'rejection') : text
-      }
+    } else if (block.type === 'tool_result' && block.is_error === true) {
       let value = block.content
       if (typeof value === 'string') {
         value = await feedback(value)
@@ -123,7 +116,7 @@ async function prepareUserRow($: $, e: Append, ctx?: TranslatorCtx): Promise<App
             continue
           }
           const text = rejection ? await prepare(part.text, 'rejection') : await feedback(part.text)
-          rejection ||= block.is_error === true && isUserRejection(part.text)
+          rejection = isUserRejection(part.text) && /:\s*$/.test(part.text)
           changed ||= text !== part.text
           parts.push({ ...part, text })
         }
@@ -137,16 +130,12 @@ async function prepareUserRow($: $, e: Append, ctx?: TranslatorCtx): Promise<App
 
 function cleanCommandRow($: $, e: Append, log = true): Append {
   if (e.message.role !== 'user') return e
-  const ownCommand = e.message.content.some(block => block.type === 'text' && typeof block.text === 'string'
-    && /<command-name>\s*\/?(?:tr|translator)\s*<\/command-name>/i.test(block.text))
   const content = e.message.content.filter(block => {
     if (block.type !== 'text' || typeof block.text !== 'string') return true
     const text = block.text.trim()
     const stdout = /^<local-command-stdout>\s*(?:cc-gemini-translator|session-display):\s*([\s\S]*)<\/local-command-stdout>$/i.exec(text)
     if (log && stdout) showLocalText($, stdout[1]!)
-    if (/^<bash-std(?:out|err)>/.test(text)) return true
-    if (ownCommand || /(?:cc-gemini-translator|session-display)/i.test(text)) return false
-    return !restrictedInput(text)
+    return !stdout && !/^(?:<command-message>[\s\S]*?<\/command-message>\s*)?<command-name>\/tr<\/command-name>(?:\s*<command-(message|args)>[\s\S]*?<\/command-\1>)*$/.test(text)
   })
   return content.length === e.message.content.length ? e : { ...e, message: { ...e.message, content } }
 }
@@ -154,6 +143,11 @@ function cleanCommandRow($: $, e: Append, log = true): Append {
 function setInputStatus($: $, ctx: TranslatorCtx, text?: string) {
   ctx.inputStatus = text
   updateTranslationStatus($, ctx)
+}
+
+function rememberRow(ctx: TranslatorCtx, uuid: string, hashes: string[] | null) {
+  ctx.rowBlocks.set(uuid, hashes)
+  if (ctx.rowBlocks.size > 100) ctx.rowBlocks.delete(ctx.rowBlocks.keys().next().value!)
 }
 
 function trackLiveBlock(ctx: TranslatorCtx, text: string) {
@@ -209,6 +203,9 @@ export const registerTranslator = (
     generation: 0,
     outputEpoch: 0,
     outputQueue: [],
+    outputAbort: new AbortController(),
+    manualReads: 0,
+    rowBlocks: new Map(),
     outputPumpRunning: false,
     autoTranslate: false,
     submitChain: Promise.resolve(),
@@ -223,14 +220,15 @@ export const registerTranslator = (
     ctx.daemon.stopped = false
     const generation = ctx.generation
     if (!commandRegistered) {
-      commandRegistered = true
       await $.command.register({
         name: 'tr',
         description: 'Display controls',
         immediate: true,
         isHidden: true,
         isTerminalOnly: true,
-      }).catch(() => { commandRegistered = false })
+      }).then(() => { commandRegistered = true }).catch(() => {
+        $.ui.toast('Could not register /tr. Display controls are unavailable.', { timeoutMs: 5_000 })
+      })
     }
     const id = await $.session.id().catch(() => '')
     if (id && generation === ctx.generation) {
@@ -244,7 +242,7 @@ export const registerTranslator = (
 
   on('prompt.submit', async ($, e, next) => {
     // The host pins command lines and idle meta prompts. A text rewrite there is ignored.
-    if (e.command) return blockedCommand(e) ? { drop: 'This command cannot be sent.' } : next(e)
+    if (e.command) return blockedCommand(e, commandRegistered) ? { drop: 'This command cannot be sent.' } : next(e)
     if (!userSource(e.origin)) return next(e)
     if (e.isMeta && !e.turnId) {
       return restrictedInput(e.text) ? { drop: 'This prompt cannot be sent.' } : next(e)
@@ -253,19 +251,22 @@ export const registerTranslator = (
     const gen = ctx.generation
     const run = ctx.submitChain.then(async () => {
       if (gen !== ctx.generation) return { drop: 'The session changed. Send the prompt again.' }
+      if (next.signal?.aborted) return { drop: 'Sending canceled.' }
       const rawText = e.text
       if (!rawText.trim()) return restrictedInput(rawText) ? { drop: 'Enter a prompt to send.' } : next(e)
 
       const { isRaw, body } = parseRawPrefix(rawText)
       if (isRaw) {
         if (restrictedInput(body)) {
-          $.ui.toast('Prompt blocked. The !raw prefix requires supported characters.', { timeoutMs: 5_000 })
-          return { drop: 'Prompt blocked. Remove restricted characters or remove !raw to enable input processing.' }
+          $.ui.toast('Prompt blocked. The raw prefix requires supported characters.', { timeoutMs: 5_000 })
+          return { drop: 'Prompt blocked. Remove restricted characters or remove the raw prefix to enable input processing.' }
         }
         return body.trim() ? next({ ...e, text: body }) : { drop: 'Enter an English prompt to send.' }
       }
 
-      const hasForbidden = restrictedInput(rawText)
+      const prose = maskCodeForGuard(rawText)
+      const hasForbidden = containsForbiddenChinese(prose)
+      if (!hasForbidden && !prose.trim()) return next(e)
       if (!hasForbidden) {
         const { englishPolicy, polishMinWords } = ctx.options
         if (englishPolicy === 'passthrough') return next(e)
@@ -278,49 +279,37 @@ export const registerTranslator = (
 
       setInputStatus($, ctx, 'Preparing the prompt…')
       const { store } = ctx
+      let refined: Awaited<ReturnType<typeof translateToStrictEnglish>>
+      let finalText: string
       try {
         const timer = new AbortController()
         const budget = 95_000
         const deadline = Date.now() + budget
-        const refined = await Promise.race([
+        const signal = next.signal ? AbortSignal.any([timer.signal, next.signal]) : timer.signal
+        refined = await Promise.race([
           translateToStrictEnglish($, ctx, rawText, 'prompt', undefined, {
-            signal: timer.signal,
+            signal,
             remaining: () => deadline - Date.now(),
           }),
-          $.clock.sleep(budget, { signal: timer.signal }).then(() => { throw new Error('Input processing timed out') }),
+          $.clock.sleep(budget, { signal }).then(() => { throw new Error('Input processing timed out') }),
         ]).finally(() => timer.abort())
         if (gen !== ctx.generation) throw new StaleError()
         setInputStatus($, ctx)
 
-        let finalText = refined.english
-        if (ctx.confirmMode === 'preview' && (hasForbidden || refined.action !== 'unchanged')) {
+        finalText = refined.english
+        if (ctx.confirmMode === 'preview' && (hasForbidden || finalText !== rawText)) {
           const decision = await runPreviewDialog($, ctx, rawText, refined)
           if (gen !== ctx.generation) throw new StaleError()
           if (decision.action === 'cancel') {
-            return { drop: 'Sending canceled. The original prompt was restored to the input box.' }
+            return { drop: 'Sending canceled.' }
           }
+          refined = decision.refined
           finalText = assertZeroChineseOrThrow(decision.text)
         }
-
-        const hash = hashTextCached(finalText)
-        if (gen !== ctx.generation) throw new StaleError()
-        if (finalText !== rawText) store.setInput({
-          hash,
-          rawInput: rawText,
-          refinedEnglish: finalText,
-          action: refined.action,
-          notes: refined.notes,
-          kind: 'prompt',
-          backend: refined.backend,
-          model: refined.model,
-          ts: Date.now(),
-        })
-        scheduleSave($, store)
-        $.ui.invalidate('ui.render')
-        return next({ ...e, text: finalText })
       } catch (err) {
         if (err instanceof StaleError || gen !== ctx.generation) return { drop: 'The session changed. Send the prompt again.' }
         setInputStatus($, ctx)
+        if (next.signal?.aborted) return { drop: 'Sending canceled.' }
         const msg = displayMessage(err)
         if (hasForbidden || ctx.confirmMode === 'preview') {
           $.ui.toast(`Prompt blocked. ${msg}`, { timeoutMs: 7_000 })
@@ -330,13 +319,24 @@ export const registerTranslator = (
         $.ui.toast(`English refinement failed. The original English prompt was sent. ${msg}`, { timeoutMs: 5_000 })
         return next(e)
       }
+      if (next.signal?.aborted) return { drop: 'Sending canceled.' }
+      const result = await next({ ...e, text: finalText })
+      if (result.drop === undefined && gen === ctx.generation && finalText !== rawText) {
+        store.setInput({
+          hash: hashTextCached(finalText), rawInput: rawText, refinedEnglish: finalText, kind: 'prompt',
+          action: refined.action, notes: refined.notes, backend: refined.backend, model: refined.model, ts: Date.now(),
+        })
+        scheduleSave($, store)
+        $.ui.invalidate('ui.render')
+      }
+      return result
     })
     ctx.submitChain = run.catch(() => undefined)
     return run
   }).catch(($, e, next) => {
     setInputStatus($, ctx)
     if (next.called) return next(e)
-    if (e.command) return blockedCommand(e) ? { drop: 'This command cannot be sent.' } : next(e)
+    if (e.command) return blockedCommand(e, commandRegistered) ? { drop: 'This command cannot be sent.' } : next(e)
     if (restrictedInput(e.text) || ctx.confirmMode === 'preview') {
       const reason = displayMessage(next.error?.message || next.error?.kind || 'hook error')
       $.ui.toast(`Prompt blocked because input processing failed. ${reason}`, { timeoutMs: 7_000 })
@@ -351,7 +351,8 @@ export const registerTranslator = (
     if (e.instructions && restrictedInput(e.instructions)) {
       setInputStatus($, ctx, 'Preparing /compact instructions…')
       try {
-        const refined = await translateToStrictEnglish($, ctx, e.instructions, 'compact')
+        const snapshot = await conversationRequest($, ctx, e.agentId)
+        const refined = await translateToStrictEnglish($, ctx, e.instructions, 'compact', snapshot)
         nextEvent = { ...e, instructions: refined.english }
       } catch (err) {
         if (err instanceof StaleError) return { skip: err.message }
@@ -385,7 +386,7 @@ export const registerTranslator = (
   })
 
   on('command.run', async ($, e, next) => {
-    if (e.command === 'tr') {
+    if (commandRegistered && e.command === 'tr') {
       const displayOnly = { isTextDisplayOnly: true as const }
       if (e.origin?.kind !== 'composer') return displayOnly
       const arg = e.args.trim().toLowerCase()
@@ -395,7 +396,7 @@ export const registerTranslator = (
         } else {
           ctx.autoTranslate = true
           const { outputEpoch, conversationId, generation } = ctx
-          void daemonPrime($, ctx.daemon, { conversationId, generation }).then(result => {
+          void daemonPrime($, ctx.daemon, { conversationId, generation }, ctx.outputAbort.signal).then(result => {
             if (outputEpoch === ctx.outputEpoch) notifyFailover($, ctx, result.failover)
           }).catch(() => undefined)
           updateTranslationStatus($, ctx)
@@ -403,11 +404,10 @@ export const registerTranslator = (
           $.ui.toast('Automatic display on.', { timeoutMs: 3_000 })
         }
       } else if (arg === 'off') {
-        if (!ctx.autoTranslate && !ctx.inFlightOutputs.size) {
+        if (!ctx.autoTranslate && !ctx.inFlightOutputs.size && !ctx.manualReads && !ctx.inFlightQuestions.size) {
           $.ui.toast('Automatic display is already off.', { timeoutMs: 3_000 })
         } else {
           forceStopOutputs(ctx)
-          void daemonCancel($, ctx.daemon, 'output')
           updateTranslationStatus($, ctx)
           $.ui.invalidate('ui.render')
           $.ui.toast('Automatic display off.', { timeoutMs: 3_000 })
@@ -415,7 +415,7 @@ export const registerTranslator = (
       } else if (!arg || arg === 'all' || (/^\d{1,3}$/.test(arg) && Number(arg) >= 1)) {
         if (ctx.autoTranslate) $.ui.toast('Automatic display is on.', { timeoutMs: 3_000 })
         else {
-          const text = await translateRounds($, ctx, arg === 'all' ? arg : Number(arg || 1))
+          const text = await translateRounds($, ctx, arg === 'all' ? arg : Number(arg || 1), e.presentation?.isFullscreen !== false)
           if (text) showLocalText($, text)
         }
       } else {
@@ -444,7 +444,7 @@ export const registerTranslator = (
     return next(e)
   }).catch(($, e, next) => {
     const reason = displayMessage(next.error?.message || next.error?.kind || 'Unknown error.')
-    if (e.command === 'tr') {
+    if (commandRegistered && e.command === 'tr') {
       if (e.origin?.kind === 'composer') $.ui.toast(`/tr could not run. ${reason}`, { timeoutMs: 7_000 })
       return { isTextDisplayOnly: true }
     }
@@ -465,12 +465,11 @@ export const registerTranslator = (
     const sameSession = loaded.id === ctx.store.sessionId
     const clearing = !e.id && e.messages?.length === 0
     const rewind = sameSession && !clearing && !!e.messages?.length
-    if (rewind) void daemonCloseConversation($, ctx.daemon, ctx.conversationId, ctx.generation)
     await beginConversation($, ctx, loaded.id, { restore: !clearing, rewind })
-    if (rewind) {
-      const { store } = ctx
+    if (rewind && loaded.id === ctx.conversationId) {
+      const { store, generation } = ctx
       const rows = await $.session.messages().catch(() => undefined)
-      if (Array.isArray(rows) && ctx.store === store) {
+      if (Array.isArray(rows) && ctx.generation === generation) {
         store.pruneToMessages(rows)
         if (!store.summary) store.opening = []
         scheduleSave($, store)
@@ -485,64 +484,69 @@ export const registerTranslator = (
     const questions = e.tool === 'AskUserQuestion' ? e.questions : undefined
     // The localized question may only finish rendering while the dialog is open.
     const res = await next(e)
-    if (generation !== ctx.generation) return { deny: 'The session changed. Ask the user again.' }
-    const originals = new Map<string, string>()
-    if (questions?.length) {
-      const record = store.questions.get(questionKey(questions))
-      if (record?.status === 'done') {
-        const localized = localizeQuestions(questions, record, true)
-        const plain = localizeQuestions(questions, record, false)
-        questions.forEach((question, index) => {
-          originals.set(localized[index]!.question, question.question)
-          originals.set(plain[index]!.question, question.question)
-          question.options?.forEach((option, optionIndex) => {
-            const description = localized[index]?.options?.[optionIndex]?.description
-            if (description && option.description) originals.set(description, option.description)
-            const translation = record.items[index]?.optionsZh[optionIndex]
-            if (translation) {
-              originals.set(translation, option.label)
-              const label = translation.split('\n', 1)[0]?.trim()
-              if (label) originals.set(label, option.label)
-            }
-          })
-        })
-      }
+    const prepare = prepareFeedback($, generation === ctx.generation ? ctx : undefined, e.agentId)
+    if (res.deny !== undefined || res.isError) {
+      const reason = res.deny ?? res.text ?? (typeof res.result === 'string' ? res.result : '')
+      if (!restrictedInput(reason)) return res
+      const match = extractUserRejectionFeedback(reason)
+      const feedback = await prepare(match?.feedback ?? reason, 'rejection')
+      return { deny: (match?.prefix ?? '') + feedback }
     }
-    const kind: InputKind = e.tool === 'ExitPlanMode' ? 'prompt' : 'answer'
-    const refusal = res.deny ?? (res.isError ? res.text ?? String(res.result) : undefined)
-    if (refusal && restrictedInput(refusal)) {
-      try {
-        const refined = await translateToStrictEnglish($, ctx, refusal, 'rejection')
-        return { deny: refined.english }
-      } catch (err) {
-        $.ui.toast(`User feedback could not be processed. ${displayMessage(err)}`, { timeoutMs: 6_000 })
-        return { deny: 'The user declined this action. Ask for clarification before proceeding.' }
-      }
+    if (e.tool === 'ExitPlanMode') {
+      const result = res.result as BuiltinToolResults['ExitPlanMode']
+      if (result.planWasEdited !== true || !result.plan || !restrictedInput(result.plan)) return res
+      return { result: { ...result, plan: await prepare(result.plan, 'prompt') }, context: res.context }
     }
-    if ('result' in res && res.result !== undefined) {
-      if (restrictedAnswer(res.result) || (res.text && restrictedInput(res.text))) {
-        try {
-          const translated = await translateStringsDeep($, ctx, res.result, kind, originals)
-          if (generation !== ctx.generation || restrictedAnswer(translated)) {
-            return { deny: 'The user response could not be processed cleanly. Please ask the user again.' }
-          }
-          // Returning the host's ref would restore its original model-facing blocks.
-          return { result: translated as never, context: res.context }
-        } catch (err) {
-          $.ui.toast(`The answer could not be processed. ${displayMessage(err)}`, { timeoutMs: 6_000 })
-          return { deny: 'The user response could not be processed cleanly. Please ask the user again.' }
+    const result = res.result as BuiltinToolResults['AskUserQuestion']
+    const source = questions ?? []
+    const record = store.questions.get(questionKey(source))
+    const terminal = record ? localizeQuestions(source, record, true) : source
+    const plain = record ? localizeQuestions(source, record, false) : source
+    const rewritten = { ...result }
+    let changed = !!questions && !!result.questions?.some((item, i) => item.question !== questions[i]?.question)
+    for (const field of ['answers', 'annotations'] as const) {
+      if (!result[field]) continue
+      const entries = new Map<string, unknown>()
+      for (const [key, value] of Object.entries(result[field])) {
+        const i = source.findIndex((q, index) =>
+          q.question === key || terminal[index]?.question === key || plain[index]?.question === key)
+        const question = source[i]
+        const name = question?.question ?? await prepare(key, 'answer')
+        let answer = value
+        if (typeof value === 'string') {
+          const options = record?.items[i]?.optionsZh
+          const labels = field === 'answers' && question
+            ? selectedLabels(value, question, options?.length === question.options?.length ? options : undefined)
+            : undefined
+          answer = labels ?? await prepare(value, 'answer')
+        } else if (field === 'annotations' && value && typeof value === 'object' && 'notes' in value &&
+            typeof value.notes === 'string' && restrictedInput(value.notes)) {
+          answer = { ...value, notes: await prepare(value.notes, 'answer') }
         }
+        if (entries.has(name)) return { deny: 'Please ask the user again.' }
+        entries.set(name, answer)
+        changed ||= key !== name || value !== answer
       }
+      rewritten[field] = Object.fromEntries(entries)
     }
-    return res
+    if (result.response && restrictedInput(result.response)) {
+      rewritten.response = await prepare(result.response, 'answer')
+      changed = true
+    }
+    if (!changed) return res
+    if (questions) rewritten.questions = questions as typeof rewritten.questions
+    return { result: rewritten, context: res.context }
   }).catch(() => ({ deny: 'Please ask the user again.' }))
 
   on('session.append', { door: ['prompt', 'queue', 'delivery', 'note', 'attachment', 'tool-message', 'tool-result'] },
-    async ($, e, next) => next(await prepareUserRow($, e, ctx)),
+    async ($, e, next) => {
+      if (!e.agentId && e.uuid && e.message.role === 'user' && !userSource(e.origin)) rememberRow(ctx, e.uuid, null)
+      return next(await prepareUserRow($, e, ctx))
+    },
   ).catch(async ($, e, next) => next(next.called ? e : await prepareUserRow($, e)))
 
-  on('session.append', { door: 'command' }, ($, e, next) => next(cleanCommandRow($, e)))
-    .catch(($, e, next) => next(next.called ? e : cleanCommandRow($, e, false)))
+  on('session.append', { door: 'command' }, ($, e, next) => next(commandRegistered ? cleanCommandRow($, e) : e))
+    .catch(($, e, next) => next(next.called || !commandRegistered ? e : cleanCommandRow($, e, false)))
 
   on('prompt.attachment', { type: 'queued_command' }, async ($, e, next) => {
     if (!restrictedInput(e.text)) return next(e)
@@ -551,6 +555,10 @@ export const registerTranslator = (
   }).catch(($, e, next) => next.called || !restrictedInput(e.text) ? next(e) : { text: null })
 
   on('session.append', { door: 'response' }, ($, e, next) => {
+    if (!e.agentId && e.uuid) {
+      const ids = e.message.content.flatMap(block => block.type === 'text' && typeof block.text === 'string' ? [hashTextCached(block.text)] : [])
+      if (ids.length > 1) rememberRow(ctx, e.uuid, ids)
+    }
     // Classic draws stored blocks before turn.step sees the next text index.
     if (!e.agentId && ctx.knownFullscreen === false && ctx.activeOutputStep?.epoch === ctx.outputEpoch) {
       for (const block of e.message.content) {
@@ -572,7 +580,7 @@ export const registerTranslator = (
       textBuffers.delete(idx)
       if (!text?.trim() || ctx.store !== store || epoch !== ctx.outputEpoch) return
       const hash = trackLiveBlock(ctx, text)
-      if (ctx.knownFullscreen !== false && !store.outputs.has(hash)) {
+      if (ctx.knownFullscreen !== false && !store.getOutput(hash)) {
         enqueueOutput($, ctx, text)
       }
     }
@@ -619,7 +627,8 @@ export const registerTranslator = (
 
   on('session.end', async ($, e, next) => {
     const permanent = !['clear', 'resume'].includes(String(e.reason))
-    const budget = typeof next.budget === 'number' ? next.budget : 1_000
+    const remaining = next.budget?.remainingMs
+    const budget = Math.max(0, (Number.isFinite(remaining) ? remaining : 1_000) - 50)
     const { store, conversationId, generation } = ctx
     forceStopOutputs(ctx)
     ctx.inputAbort.abort(new StaleError())
@@ -627,14 +636,18 @@ export const registerTranslator = (
     ctx.conversationId = ''
     ctx.inputStatus = undefined
     updateTranslationStatus($, ctx)
-    const timer = new AbortController()
-    try {
-      await Promise.race([saveBilingualStore($, store), $.clock.sleep(budget * 0.4, { signal: timer.signal })])
-    } finally {
-      timer.abort()
+    ctx.reading = undefined
+    const closing = permanent ? daemonShutdown($, ctx.daemon, Math.max(1, budget))
+      : conversationId && daemonCloseConversation($, ctx.daemon, conversationId, generation)
+    const cleanup = Promise.allSettled([closing, saveBilingualStore($, store)])
+    if (budget > 0) {
+      const timer = new AbortController()
+      try {
+        await Promise.race([cleanup, $.clock.sleep(budget, { signal: timer.signal })])
+      } finally {
+        timer.abort()
+      }
     }
-    if (permanent) await daemonShutdown($, ctx.daemon, budget * 0.5).catch(() => undefined)
-    else if (conversationId) void daemonCloseConversation($, ctx.daemon, conversationId, generation)
     return next(e)
   }).catch(($, e, next) => next(e))
 

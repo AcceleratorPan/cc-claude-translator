@@ -51,7 +51,8 @@ export function mostlyCodeOrCommands(text: string) {
 }
 
 export function needsOutputTranslation(text: string) {
-  return !containsForbiddenChinese(text) && /[a-z][^a-z]*[a-z][^a-z]*[a-z]/i.test(maskCodeForGuard(text))
+  const prose = maskCodeForGuard(text)
+  return !containsForbiddenChinese(prose) && /[a-z][^a-z]*[a-z][^a-z]*[a-z]/i.test(prose)
 }
 
 export function restrictedInput(text: string) {
@@ -93,7 +94,7 @@ export function normalizeEnglishAsciiTypography(text: string): string {
 }
 
 export function parseRawPrefix(text: string): { isRaw: boolean; body: string } {
-  const match = /^!raw(?:[ \t]+|\r?\n)([\s\S]*)$/i.exec(text.trimStart())
+  const match = /^(?:::|!)raw(?:[ \t]+|\r?\n)([\s\S]*)$/i.exec(text.trimStart())
   if (!match) return { isRaw: false, body: text }
   return { isRaw: true, body: match[1] ?? '' }
 }
@@ -118,7 +119,12 @@ export function hashText(text: string): string {
 
 const hashes = new Map<string, string>()
 
+export function clearHashCache() {
+  hashes.clear()
+}
+
 export function hashTextCached(text: string): string {
+  if (text.length > 4096) return hashText(text)
   const hash = hashes.get(text) ?? hashText(text)
   hashes.delete(text)
   hashes.set(text, hash)
@@ -128,7 +134,6 @@ export function hashTextCached(text: string): string {
 
 /** Purely local Claude Code slash commands whose arguments never go to the model as natural-language prompts. */
 const LOCAL_NON_PROMPT_COMMANDS = new Set([
-  'tr',
   'model',
   'models',
   'effort',
@@ -178,6 +183,11 @@ const LOCAL_NON_PROMPT_COMMANDS = new Set([
 
 export function isLocalNonPromptCommand(name: string): boolean {
   return LOCAL_NON_PROMPT_COMMANDS.has(name.toLowerCase())
+}
+
+export function userSource(origin: { kind: string; asUser?: boolean }) {
+  return ['composer', 'bridge', 'sdk', 'unclassified', 'scheduled-trigger', 'slack-ping', 'channel',
+    'projects-relay', 'auto-continuation'].includes(origin.kind) || origin.asUser === true
 }
 
 export function isUserRejection(text: string) {

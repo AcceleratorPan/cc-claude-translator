@@ -17,11 +17,11 @@ const isTranslatorEcho = row => isCommand(row) &&
 const isTranslatorOutput = row => isCommand(row) &&
   (['cc-gemini-translator', 'session-display'].includes(row.commandRun?.plugin) ||
     (typeof row.content === 'string' && /^<local-command-stdout>\s*(?:cc-gemini-translator|session-display):/.test(row.content)))
-const echoes = new Set(rows.filter(isTranslatorOutput).map(row => row.parentUuid))
+const echoes = new Set(rows.filter(isTranslatorOutput).map(row => row.parentUuid).filter(Boolean))
 
 let changed = 0
 for (const [index, row] of rows.entries()) {
-  if (!isTranslatorOutput(row) && !(isTranslatorEcho(row) && echoes.has(row.uuid))) continue
+  if (!isTranslatorOutput(row) && !(isTranslatorEcho(row) && row.uuid && echoes.has(row.uuid))) continue
   if (row.isDisplayOnly === true) continue
   lines[index] = JSON.stringify({ ...row, isDisplayOnly: true })
   changed++

@@ -1,3 +1,4 @@
+import { protocolError } from './errors.mjs'
 import { randomBytes } from 'node:crypto'
 import {
   analyzeForbiddenChinese,
@@ -5,6 +6,7 @@ import {
   normalizeEnglishAsciiTypography,
   replaceSimpleForbiddenSymbols,
   restrictedInput,
+  splitCodeSegments,
 } from './cjk-guard.mjs'
 
 export const MAX_REDLINE_RETRIES = 2
@@ -117,7 +119,7 @@ export function buildRedlineRejectionPrompt({ analysis, attempt, maxRetries = MA
   // Both providers already have the source and previous answer in this turn's history.
   return task(nonce, [
     `[TASK: INPUT_REFINE_REVISION (Retry ${attempt}/${maxRetries})]`,
-    'Your previous English draft still contains characters that are not allowed. Revise that draft only: keep its meaning and every part that is already fine, and change just what is flagged. Replace CJK and fullwidth characters with ASCII punctuation or plain English. Text inside fenced code blocks and inline code is exempt; leave it untouched.',
+    'Your previous English draft still contains characters that are not allowed. Revise that draft only: keep its meaning and every part that is already fine, and change just what is flagged. Replace CJK and fullwidth characters with ASCII punctuation or plain English. Text inside original fenced code blocks and inline code is exempt. Remove any new code delimiters around flagged text and translate that text.',
     formatForbiddenDiagnostics(analysis),
     inputFormat(format, nonce),
   ].filter(Boolean).join('\n'))
@@ -182,9 +184,11 @@ export function parseOutputBatchResponse(rawText, nonce) {
   const items = new Map()
   const starts = [...rawText.matchAll(open)]
   for (const [i, match] of starts.entries()) {
-    const body = rawText.slice(match.index + match[0].length, starts[i + 1]?.index)
-    const end = body.lastIndexOf(close)
-    if (end > 0 && body.slice(0, end).trim()) items.set(match[1], stripTagLineBreaks(body.slice(0, end)))
+    const start = match.index + match[0].length
+    const end = rawText.lastIndexOf(close, (starts[i + 1]?.index ?? rawText.length) - 1)
+    if (end <= start) continue
+    const body = rawText.slice(start, end)
+    if (body.trim()) items.set(match[1], stripTagLineBreaks(body))
   }
   return items
 }
@@ -213,45 +217,52 @@ export function parseInputRefineResponse(rawText, { originalText = '', format = 
   let english = ''
   let notes = ''
 
-  if (format === 'json') {
-    const cleaned = stripOuterFence(rawText)
+  const cleaned = stripOuterFence(rawText)
+  if (format === 'json' || /^\{\s*"(?:action|english|notes)"\s*:/.test(cleaned)) {
     let parsed
     try {
       parsed = JSON.parse(cleaned)
     } catch {
-      if (/^\{\s*"(?:action|english|notes)"\s*:|^<(?:en_[a-z0-9]{6}|translated_prompt|meta(?:_[a-z0-9]{6})?)>/i.test(cleaned)) {
-        throw new Error('Incomplete input refinement response')
-      }
-      parsed = { english: cleaned }
+      throw protocolError('Incomplete input refinement response')
     }
-    if (!parsed || typeof parsed.english !== 'string') {
-      throw new Error('Gemini API returned invalid JSON schema for input refinement')
-    }
+    if (typeof parsed?.english !== 'string' || !parsed.english.trim()) throw protocolError()
     action = ['translated', 'polished', 'unchanged'].includes(parsed.action) ? parsed.action : 'translated'
     english = parsed.english
     notes = typeof parsed.notes === 'string' ? parsed.notes.trim() : ''
   } else {
-    const promptMatch = tagged(rawText, nonce, 'en', 'translated_prompt')
-    if (!promptMatch) return parseInputRefineResponse(rawText, { originalText, format: 'json', nonce })
-    english = promptMatch.body.trim()
-    const metaMatch = tagged(promptMatch.after, nonce, 'meta', 'meta')?.body
-    if (metaMatch) {
-      try {
-        const meta = JSON.parse(stripOuterFence(metaMatch))
-        if (['translated', 'polished', 'unchanged'].includes(meta?.action)) action = meta.action
-        if (typeof meta?.notes === 'string') notes = meta.notes.trim()
-      } catch {
-        // Ignore malformed optional meta tag.
+    const marker = /<\/?(?:en_[a-z0-9]{6}|translated_prompt|meta(?:_[a-z0-9]{6})?)(?:>|$)/i
+    const start = cleaned.search(marker)
+    if (start === -1) {
+      english = cleaned
+    } else {
+      const wrapper = cleaned.slice(start)
+      const tag = /^<translated_prompt>/i.test(wrapper) ? 'translated_prompt' : 'en_' + nonce
+      const meta = tag === 'translated_prompt' ? 'meta' : 'meta_' + nonce
+      const match = new RegExp('^<' + tag + '>([\\s\\S]*)</' + tag + '>', 'i').exec(wrapper)
+      if (!match || match[1].toLowerCase().includes('<' + tag + '>')) throw protocolError('Incomplete input refinement response')
+      english = match[1]
+      const after = wrapper.slice(match[0].length)
+      if (marker.test(after)) {
+        const metadata = new RegExp('^\\s*<' + meta + '>([\\s\\S]*?)</' + meta + '>\\s*$', 'i').exec(after)
+        if (!metadata) throw protocolError()
+        try {
+          const data = JSON.parse(stripOuterFence(metadata[1]))
+          if (['translated', 'polished', 'unchanged'].includes(data?.action)) action = data.action
+          if (typeof data?.notes === 'string') notes = data.notes.trim()
+        } catch {
+          if (marker.test(metadata[1])) throw protocolError()
+        }
       }
     }
   }
 
   english = normalizeEnglishAsciiTypography(english)
-  if (!english) throw new Error('Translator returned an empty English prompt')
+  if (!english) throw protocolError('Translator returned an empty English prompt')
 
   if (action === 'unchanged' && originalText && !restrictedInput(originalText)) {
-    english = normalizeEnglishAsciiTypography(originalText)
-  } else if (originalText && english === normalizeEnglishAsciiTypography(originalText)) {
+    english = originalText
+  } else if (originalText && !restrictedInput(originalText) && english === normalizeEnglishAsciiTypography(originalText)) {
+    english = originalText
     action = 'unchanged'
   }
 
@@ -268,15 +279,16 @@ export function parseInputRefineResponse(rawText, { originalText = '', format = 
 
   const preamble = /^(?:here(?: is|'s) (?:the |your )?)?(?:english |chinese )?(?:translation|translated (?:prompt|text)):\s*/i
   if (action !== 'unchanged' && !preamble.test(originalText.trimStart())) english = english.replace(preamble, '')
-  if (!english.trim()) throw new Error('Translator returned an empty English prompt')
-  const forbiddenAnalysis = analyzeForbiddenChinese(english)
+  if (!english.trim()) throw protocolError('Translator returned an empty English prompt')
+  const allowedCode = new Set(splitCodeSegments(originalText).filter(part => part.isCode).map(part => part.text))
+  const forbiddenAnalysis = analyzeForbiddenChinese(english, { allowedCode })
   return {
     action,
     english,
     notes,
     forbidden: forbiddenAnalysis.matches,
     forbiddenAnalysis,
-    needsRevision: restrictedInput(english),
+    needsRevision: forbiddenAnalysis.totalCount > 0,
     forbiddenSummary: forbiddenAnalysis.summary,
     autoReplacedSymbols,
   }
@@ -335,15 +347,22 @@ export class StreamingTagExtractor {
   }
 }
 
-export function parseQuestionsTranslateResponse(rawText, { format = 'tags', nonce } = {}) {
+export function parseQuestionsTranslateResponse(rawText, { format = 'tags', nonce, questions } = {}) {
   let body = String(rawText ?? '').trim()
   if (format !== 'json') body = tagged(body, nonce, 'q', 'questions_zh')?.body ?? body
-  const parsed = JSON.parse(stripOuterFence(body))
-  if (!parsed || !Array.isArray(parsed.items)) {
-    throw new Error('Translator returned invalid questions translation payload')
+  let parsed
+  try {
+    parsed = JSON.parse(stripOuterFence(body))
+  } catch {
+    throw protocolError()
   }
-  return parsed.items.map(item => ({
-    questionZh: String(item?.questionZh ?? ''),
-    optionsZh: Array.isArray(item?.optionsZh) ? item.optionsZh.map(o => String(o ?? '')) : [],
-  }))
+  if (!Array.isArray(parsed?.items) || (questions && parsed.items.length !== questions.length)) throw protocolError()
+  return parsed.items.map((item, i) => {
+    if (typeof item?.questionZh !== 'string' || !Array.isArray(item.optionsZh) ||
+        item.optionsZh.some(option => typeof option !== 'string') ||
+        (questions && item.optionsZh.length !== (questions[i].options?.length ?? 0))) {
+      return { questionZh: '', optionsZh: [] }
+    }
+    return { questionZh: item.questionZh, optionsZh: item.optionsZh }
+  })
 }

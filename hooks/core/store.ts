@@ -1,6 +1,10 @@
 import { hashTextCached } from './cjk'
 import type { $, ContextEntry, OutputRecord, PromptRecord, QuestionRecord } from './types'
 
+export function outputKey(hash: string, isSummary?: boolean) {
+  return isSummary ? 's:' + hash : hash
+}
+
 const MAX_RECORDS = 400
 const MAX_WRITE_BYTES = 4 * 1024 * 1024
 
@@ -36,11 +40,13 @@ async function replaceFile($: $, filePath: string, text: string) {
  */
 export class BilingualStore {
   readonly inputs = new Map<string, PromptRecord>()
+  readonly active = new Map<string, OutputRecord>()
   readonly outputs = new Map<string, OutputRecord>()
   readonly questions = new Map<string, QuestionRecord>()
-  saveGeneration = 0
+  saveTimer?: AbortController
   sessionId = ''
   cursor?: string
+  truncated = false
   recent: ContextEntry[] = []
   opening: ContextEntry[] = []
   summary?: string
@@ -58,11 +64,23 @@ export class BilingualStore {
     return this.inputs.get(hashTextCached(englishText))
   }
 
+  getOutput(hash: string, isSummary?: boolean) {
+    const key = outputKey(hash, isSummary)
+    return this.active.get(key) ?? this.outputs.get(key)
+  }
+
   setOutput(record: OutputRecord) {
-    if (record.status === 'done') this.outputs.delete(record.hash)
-    this.outputs.set(record.hash, record)
+    if (record.model === 'skip') return
+    const key = outputKey(record.hash, record.isSummary)
+    if (record.status !== 'done') {
+      this.active.set(key, record)
+      return
+    }
+    this.active.delete(key)
+    this.outputs.delete(key)
+    this.outputs.set(key, record)
     this.trim()
-    if (record.status === 'done') this.dirty = true
+    this.dirty = true
   }
 
   setQuestions(record: QuestionRecord) {
@@ -106,8 +124,8 @@ export class BilingualStore {
         this.inputs.delete(hash)
       }
     }
-    for (const hash of [...this.outputs.keys()]) {
-      if (!liveAssistantHashes.has(hash)) this.outputs.delete(hash)
+    for (const [key, record] of this.outputs) {
+      if (!liveAssistantHashes.has(record.hash)) this.outputs.delete(key)
     }
     this.dirty = true
   }
@@ -124,25 +142,22 @@ export class BilingualStore {
   }
 
   hydrate(data: (Omit<SerializedStore, 'version'> & { version: 1 | 2 }) | undefined) {
-    this.inputs.clear()
-    this.outputs.clear()
-    this.questions.clear()
-    this.opening = []
-    this.summary = undefined
     if (!data || (data.version !== 1 && data.version !== 2)) return
-    this.opening = data.opening ?? []
-    this.summary = data.summary
-    for (const rec of data.inputs ?? []) {
-      if (rec?.hash) this.inputs.set(rec.hash, rec)
+    if (!this.opening.length) this.opening = data.opening ?? []
+    this.summary ??= data.summary
+    function merge<T extends { hash: string }>(map: Map<string, T>, records: T[], key = (rec: T) => rec.hash) {
+      const fresh = [...map.values()]
+      map.clear()
+      for (const rec of records ?? []) if (rec?.hash) map.set(key(rec), rec)
+      for (const rec of fresh) {
+        map.delete(key(rec))
+        map.set(key(rec), rec)
+      }
     }
-    for (const rec of data.outputs ?? []) {
-      if (rec?.hash) this.outputs.set(rec.hash, rec)
-    }
-    for (const rec of data.questions ?? []) {
-      if (rec?.hash) this.questions.set(rec.hash, rec)
-    }
+    merge(this.inputs, data.inputs)
+    merge(this.outputs, data.outputs, rec => outputKey(rec.hash, rec.isSummary))
+    merge(this.questions, data.questions)
     this.trim()
-    this.dirty = false
   }
 }
 
@@ -177,8 +192,22 @@ async function readSnapshot($: $, file: string): Promise<string | undefined> {
   }
 }
 
-export async function loadBilingualStore($: $, store: BilingualStore, sessionId: string) {
+const sessionIO = new Map<string, Promise<void>>()
+
+function serializeIO(id: string, work: () => Promise<void>) {
+  const job = (sessionIO.get(id) ?? Promise.resolve()).then(work).finally(() => {
+    if (sessionIO.get(id) === job) sessionIO.delete(id)
+  })
+  sessionIO.set(id, job)
+  return job
+}
+
+export function loadBilingualStore($: $, store: BilingualStore, sessionId: string) {
   store.sessionId = sessionId
+  return serializeIO(sessionId, () => readStore($, store, sessionId))
+}
+
+async function readStore($: $, store: BilingualStore, sessionId: string) {
   const dir = await (store.dataDirPromise ??= resolveDataDir($))
   try {
     if (dir) {
@@ -192,33 +221,39 @@ export async function loadBilingualStore($: $, store: BilingualStore, sessionId:
     const fallback = (await $.store.get(`session:${sessionId}`).catch(() => undefined)) as SerializedStore | undefined
     store.hydrate(fallback)
   } catch {
-    store.hydrate(undefined)
+    // No readable snapshot. Keep records written during the load.
   }
 }
 
 export function scheduleSave($: $, store: BilingualStore, delayMs = 800) {
-  const generation = ++store.saveGeneration
-  void $.clock.sleep(delayMs).then(() => {
-    if (generation === store.saveGeneration) return saveBilingualStore($, store)
+  if (!store.dirty) return
+  store.saveTimer?.abort()
+  const timer = store.saveTimer = new AbortController()
+  void $.clock.sleep(delayMs, { signal: timer.signal }).then(() => {
+    if (!timer.signal.aborted) return saveBilingualStore($, store)
   }).catch(() => undefined)
 }
 
 export function saveBilingualStore($: $, store: BilingualStore): Promise<void> {
-  store.saveGeneration++
+  store.saveTimer?.abort()
+  store.saveTimer = undefined
   if (store.saving) return store.saving
   if (!store.dirty || !store.sessionId) return Promise.resolve()
 
   const sessionId = store.sessionId
-  store.saving = (async () => {
+  store.saving = serializeIO(sessionId, async () => {
     const dir = await (store.dataDirPromise ??= resolveDataDir($))
     if (!dir) return
     const file = `${dir}/sessions/${encodeURIComponent(sessionId)}.json`
     while (store.dirty) {
       store.dirty = false
-      await replaceFile($, file, encodeSnapshot(store.serialize()))
+      try {
+        await replaceFile($, file, encodeSnapshot(store.serialize()))
+      } catch {
+        store.dirty = true
+        break
+      }
     }
-  })().catch(() => {
-    store.dirty = true
   }).finally(() => {
     store.saving = undefined
   })

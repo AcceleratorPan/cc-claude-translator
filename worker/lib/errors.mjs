@@ -1,59 +1,36 @@
-const QUOTA_RE = /\b429\b|RESOURCE_EXHAUSTED|quota|rate[- ]?limit|too many requests|exhausted/i
-const AUTH_RE = /\bauth(?:entication)?[ _-](?:required|failed)\b|UNAUTHENTICATED|API_KEY_INVALID|invalid api key|not authenticated|not logged in|please sign in|login required|\b401\b|\b403\b/i
-const CANCEL_RE = /\bcancell?ed\b|\baborted?\b|AbortError/i
+export function protocolError(message = 'Incomplete translation response') {
+  return Object.assign(new Error(message), { errorCode: 'INVALID_RESPONSE' })
+}
 
 export function classifyError(err, stderrTail = '', source = 'agy') {
   const code = err?.rpcError?.code ?? err?.code
-  const status = err?.rpcError?.data?.status ?? err?.status ?? err?.httpStatus
-  const rawMsg = String(err?.rpcError?.message ?? err?.message ?? err ?? 'unknown error')
-  const capturedTail = err?.stderrTail?.trim() ?? ''
-  const tail = String(stderrTail ?? '').trim() || capturedTail
-
-  if (err?.name === 'AbortError' || CANCEL_RE.test(rawMsg)) {
-    return { kind: 'cancelled', halt: false, message: rawMsg }
+  const status = err?.httpStatus === 400 ? err.status ?? 400
+    : err?.httpStatus ?? err?.rpcError?.data?.status ?? err?.status ?? code
+  const closed = err?.exitCode !== undefined || err?.transportClosed
+  const detail = closed ? (stderrTail || err?.stderrTail || '').trim().split('\n').at(-1) : err?.rpcError?.message
+  const diagnostic = /\b(retrying|will retry|recovered)\b/i.test(detail) ? '' : detail
+  if (status === 429 || status === 'RESOURCE_EXHAUSTED' || code === 429) {
+    return { kind: 'quota', halt: true, message: source + ' quota or rate limit reached' }
   }
-
-  const classifyText = text => (QUOTA_RE.test(text) ? 'quota' : AUTH_RE.test(text) ? 'auth' : undefined)
-  const classifyLastLine = stderr => {
-    const line = stderr.slice(stderr.lastIndexOf('\n') + 1)
-    if (!/\b(?:retrying|will retry|recovered)\b/i.test(line)) return classifyText(line)
+  if ([401, 403, 'UNAUTHENTICATED', 'PERMISSION_DENIED', 'API_KEY_INVALID'].includes(status)) {
+    return { kind: 'auth', halt: true, message: source + ' authentication failed' }
   }
-
-  const currentKind =
-    code === 429 || status === 429 || status === 'RESOURCE_EXHAUSTED'
-      ? 'quota'
-      : status === 401 || status === 403 || status === 'UNAUTHENTICATED'
-        ? 'auth'
-        : classifyText(rawMsg)
-
-  const transportClosed = err?.exitCode !== undefined || err?.transportClosed
-  const kind =
-    currentKind ??
-    (transportClosed ? classifyLastLine(tail) ?? classifyLastLine(capturedTail) : undefined)
-
-  const detail = tail.slice(-500)
-  const withTail = detail && !rawMsg.includes(detail) ? `${rawMsg}\n${detail}` : rawMsg
-  const haltDetail = transportClosed ? withTail : rawMsg
-
-  if (kind === 'quota') {
-    return {
-      kind: 'quota',
-      halt: true,
-      message: `${source} quota or rate limit reached (${haltDetail})`,
+  if (err?.name === 'AbortError' || status === 499 || code === -32800 || err?.errorCode === 'CANCELLED') {
+    return { kind: 'cancelled', halt: false, message: 'Translation cancelled' }
+  }
+  if (status == null && /^(?:429|RESOURCE_EXHAUSTED)(?:$|:)/.test(err?.message)) {
+    return { kind: 'quota', halt: true, message: source + ' quota or rate limit reached' }
+  }
+  if (!err?.httpStatus && diagnostic) {
+    if (/\b(?:429|RESOURCE_EXHAUSTED)\b/i.test(diagnostic)) return { kind: 'quota', halt: true, message: source + ' quota or rate limit reached' }
+    if (/\b(?:401|403|UNAUTHENTICATED|API_KEY_INVALID|not logged in|login required|authentication required)\b/i.test(diagnostic)) {
+      return { kind: 'auth', halt: true, message: source + ' authentication failed' }
     }
   }
-
-  if (kind === 'auth') {
-    return {
-      kind: 'auth',
-      halt: true,
-      message: `${source} authentication failed (${haltDetail})`,
-    }
+  if (err?.httpStatus === 400 || err?.httpStatus === 404) {
+    return { kind: 'config', halt: true, message: 'Check the API endpoint and model settings' }
   }
-
-  return {
-    kind: 'other',
-    halt: false,
-    message: withTail,
-  }
+  if (code === 'ENOENT') return { kind: 'config', halt: true, message: 'Check the agy executable path' }
+  const message = code === 'ACP_TIMEOUT' ? 'Translation timed out' : source + ' request failed'
+  return { kind: 'other', halt: false, message }
 }

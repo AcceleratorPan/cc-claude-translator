@@ -2,8 +2,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { AcpClient, assertCompliantAgyModel, buildTranslatorAgyArgs } from './acp-client.mjs'
-import { ConversationContext } from './conversation.mjs'
-import { classifyError } from './errors.mjs'
+import { ConversationContext, addTokens } from './conversation.mjs'
+import { classifyError, protocolError } from './errors.mjs'
 import {
   batchChunkHandler,
   buildInputRefinePrompt,
@@ -36,7 +36,7 @@ function mapAcpUsage(rawUsage) {
   const cachedWrite = Number(rawUsage.cachedWriteTokens ?? 0)
   const output = Number(rawUsage.outputTokens ?? 0)
   return {
-    inputTokens: input + cachedRead,
+    inputTokens: input,
     cachedReadTokens: cachedRead,
     cachedWriteTokens: cachedWrite,
     outputTokens: output,
@@ -71,7 +71,7 @@ export class AgyBackend {
     this.activeChunkHandler = null
     this.turns = 0
     this.lastError = null
-    this.usageTotals = { inputTokens: 0, cachedReadTokens: 0, outputTokens: 0 }
+    this.usageTotals = { inputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0, outputTokens: 0 }
     this.lastLatencyMs = 0
     this.inFlight = false
     this.closed = false
@@ -113,6 +113,10 @@ export class AgyBackend {
         if (method !== 'session/update') return
         if (this.sessionId && params?.sessionId && params.sessionId !== this.sessionId) return
         const update = params?.update
+        if (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update') {
+          this.stopForTool?.()
+          return
+        }
         if (update?.sessionUpdate === 'agent_message_chunk') {
           const text =
             update.content?.type === 'text' && typeof update.content.text === 'string'
@@ -202,7 +206,7 @@ export class AgyBackend {
           effectiveEffort = effortOption(configOptions)?.currentValue ?? compoundEffort ?? null
         } catch (err) {
           const classified = classifyError(err, client.stderr, 'agy')
-          if (classified.halt) throw Object.assign(new Error(classified.message), { classified, cause: err })
+          if (classified.halt || classified.kind === 'cancelled') throw Object.assign(new Error(classified.message), { classified, cause: err })
           // Non-fatal: continue with AGY's default model if requested slug isn't listed.
         }
       }
@@ -220,20 +224,22 @@ export class AgyBackend {
         effectiveEffort = effortOption(res?.configOptions)?.currentValue ?? explicitEffort
       } catch (err) {
         const classified = classifyError(err, client.stderr, 'agy')
-        if (classified.halt) throw Object.assign(new Error(classified.message), { classified, cause: err })
+        if (classified.halt || classified.kind === 'cancelled') throw Object.assign(new Error(classified.message), { classified, cause: err })
       }
     }
 
-    // Best-effort switch to plan mode (permission refusal already blocks all tool execution).
     const modeOpt = findConfigOption(configOptions, 'mode') ?? findConfigOption(openRes?.configOptions, 'mode')
     if (modeOpt?.currentValue !== 'plan') {
       try {
         await client.request('session/set_config_option', { sessionId, configId: modeOpt?.id ?? 'mode', value: 'plan' }, 10_000)
-      } catch {
-        try {
-          await client.request('session/set_mode', { sessionId, modeId: 'plan' }, 10_000)
-        } catch {
-          // Non-fatal: permission denial + empty sandbox dir enforce isolation regardless.
+      } catch (err) {
+        const classified = classifyError(err, client.stderr, 'agy')
+        if (classified.halt || classified.kind === 'cancelled') throw Object.assign(err, { classified })
+        if ([-32601, -32602].includes(err.rpcError?.code) || /unsupported|not supported|unknown (?:config|option)/i.test(err.rpcError?.message)) {
+          await client.request('session/set_mode', { sessionId, modeId: 'plan' }, 10_000).catch(error => {
+            const failure = classifyError(error, client.stderr, 'agy')
+            if (failure.halt || failure.kind === 'cancelled') throw Object.assign(error, { classified: failure })
+          })
         }
       }
     }
@@ -254,15 +260,16 @@ export class AgyBackend {
     try {
       const openRes = await client.request('session/new', { cwd, mcpServers: [] }, 45_000)
       if (!openRes?.sessionId) throw new Error('agy acp session/new returned no sessionId')
-      await this.applySessionConfig(client, openRes.sessionId, openRes)
       this.sessionId = openRes.sessionId
+      signal?.throwIfAborted()
+      await this.applySessionConfig(client, openRes.sessionId, openRes)
       signal?.throwIfAborted()
       return { client, sessionId: this.sessionId }
     } catch (err) {
       const classified = err?.classified ?? classifyError(err, client.stderr, 'agy')
       this.lastError = classified
-      if (classified.halt) throw Object.assign(new Error(classified.message), { classified, cause: err })
-      await this.closeClientOnly()
+      if (this.sessionId) await this.closeSession()
+      else if (!classified.halt) await this.closeClientOnly()
       throw Object.assign(new Error(classified.message), { classified, cause: err })
     }
   }
@@ -287,8 +294,13 @@ export class AgyBackend {
       this.conversation = conversation
       conversation.resetWindow()
     }
+    if (req.ephemeral) {
+      const ready = this.sessionId && !this.client?.fatalError && conversation.seeded
+      const text = ready ? taskPrompt : [SESSION_PRIMER, taskPrompt].join('\n\n')
+      return this.runTurn([{ type: 'text', text }], signal, onRawChunk)
+    }
     const entries = conversation.observe(context, summaryId, this.name)
-    if (conversation.rotate) {
+    if (conversation.rotate || (conversation.sessionChars && taskPrompt && conversation.sessionChars + taskPrompt.length > conversation.rotateChars)) {
       await this.closeSession()
       conversation.resetWindow()
     }
@@ -323,29 +335,39 @@ export class AgyBackend {
         rawText += chunk
         onRawChunk?.(chunk)
       }
-      const promptRes = await client.request('session/prompt', { sessionId: session.sessionId, prompt: promptBlocks }, MAX_PROMPT_TIMEOUT_MS)
+      const toolCall = new Promise((_, reject) => {
+        this.stopForTool = () => {
+          this.stopForTool = null
+          this.activeChunkHandler = null
+          this.cancel()
+          reject(protocolError('agy attempted a tool call during translation'))
+        }
+      })
+      const promptReq = client.request('session/prompt', { sessionId: session.sessionId, prompt: promptBlocks }, MAX_PROMPT_TIMEOUT_MS)
+      promptReq.catch(() => {})
+      const promptRes = await Promise.race([toolCall, promptReq])
       client.cancelPendingServerRequests()
       this.turns++
       this.lastLatencyMs = Math.round(performance.now() - startedAt)
       this.lastError = null
       const usage = mapAcpUsage(promptRes?.usage)
-      if (usage) {
-        this.usageTotals.inputTokens += usage.inputTokens
-        this.usageTotals.cachedReadTokens += usage.cachedReadTokens
-        this.usageTotals.outputTokens += usage.outputTokens
-      }
+      addTokens(this.usageTotals, usage)
       if (promptRes?.stopReason === 'cancelled') {
         throw Object.assign(new Error('agy translation cancelled'), {
           classified: { kind: 'cancelled', halt: false, message: 'agy translation cancelled' },
         })
       }
       if (promptRes?.stopReason && promptRes.stopReason !== 'end_turn') {
-        throw new Error(`agy stopped before completing the request (${promptRes.stopReason})`)
+        throw protocolError('agy stopped before completing the response')
       }
       signal?.throwIfAborted()
       this.conversation.account(promptBlocks.map(block => block.text).join(''), rawText, usage)
       return { rawText, usage, latencyMs: this.lastLatencyMs }
     } catch (err) {
+      if (err?.errorCode === 'INVALID_RESPONSE') {
+        await this.closeSession()
+        throw err
+      }
       signal?.throwIfAborted()
       const classified = err?.classified ?? classifyError(err, client?.stderr, 'agy')
       this.lastError = classified
@@ -357,6 +379,7 @@ export class AgyBackend {
       clearTimeout(cancelTimer)
       signal?.removeEventListener('abort', abort)
       this.inFlight = false
+      this.stopForTool = null
       this.activeChunkHandler = null
     }
   }
@@ -381,7 +404,7 @@ export class AgyBackend {
       })
       const retry = await this.runTurn([{ type: 'text', text: rejectionPrompt }], signal)
       latencyMs += retry.latencyMs
-      if (retry.usage) usage = retry.usage
+      usage = addTokens(usage, retry.usage)
       parsed = parseInputRefineResponse(retry.rawText, { originalText: text, nonce, format: 'tags' })
       if (parsed.autoReplacedSymbols.length) autoReplacedSymbols.push(...parsed.autoReplacedSymbols)
     }
@@ -399,7 +422,6 @@ export class AgyBackend {
       )
     }
 
-    this.conversation.deliveredText('user', parsed.english)
     return {
       action: parsed.action,
       english: parsed.english,
@@ -442,7 +464,7 @@ export class AgyBackend {
     const nonce = makeNonce()
     const taskPrompt = buildQuestionsTranslatePrompt({ ...req, nonce })
     const { rawText, usage, latencyMs } = await this.runTask(taskPrompt, req)
-    const items = parseQuestionsTranslateResponse(rawText, { nonce })
+    const items = parseQuestionsTranslateResponse(rawText, { nonce, questions: req.questions })
     return {
       items,
       usage,
@@ -473,17 +495,13 @@ export class AgyBackend {
   }
 
   getStatus() {
-    const cacheRatio =
-      this.usageTotals.inputTokens > 0
-        ? Math.round((this.usageTotals.cachedReadTokens / this.usageTotals.inputTokens) * 100)
-        : 0
     return {
       backend: 'agy',
       model: this.effectiveModel || this.requestedModel || '(default)',
       effort: this.effectiveEffort || this.requestedEffort || 'inherit',
       ready: Boolean(this.client && !this.client.fatalError && this.sessionId),
       turns: this.turns,
-      cacheHitPercent: cacheRatio,
+      cacheHitPercent: null, // ACP reports raw counters without a common denominator.
       usage: { ...this.usageTotals },
       lastLatencyMs: this.lastLatencyMs,
       lastError: this.lastError ? `${this.lastError.kind}: ${this.lastError.message}` : null,

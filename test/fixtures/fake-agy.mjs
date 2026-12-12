@@ -19,7 +19,7 @@ function record(entry) {
   fs.appendFileSync(logFile, JSON.stringify(entry) + '\n')
 }
 
-record({ type: 'spawn', pid: process.pid, argv: process.argv.slice(2), cwd: process.cwd() })
+record({ type: 'spawn', inherited: scenario.keys?.filter(key => key in process.env), pid: process.pid, argv: process.argv.slice(2), cwd: process.cwd() })
 
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + '\n')
@@ -164,6 +164,11 @@ lines.on('line', async line => {
     promptCount++
     const text = (params.prompt || []).map(b => b.text || '').join('\n')
 
+    if (scenario.toolOnTurn === promptCount) {
+      send({ jsonrpc: '2.0', method: 'session/update', params: {
+        sessionId: params.sessionId, update: { sessionUpdate: 'tool_call' },
+      } })
+    }
     if (scenario.quotaOnTurn && promptCount >= scenario.quotaOnTurn) {
       return send({
         jsonrpc: '2.0',

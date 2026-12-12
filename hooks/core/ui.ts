@@ -1,5 +1,5 @@
 import type { BuiltinToolInputs, RenderInput } from 'claude-code'
-import { restrictedInput, findForbiddenChinese, formatForbiddenSummary, hashTextCached } from './cjk'
+import { restrictedInput, findForbiddenChinese, formatForbiddenSummary, hashTextCached, userSource } from './cjk'
 import {
   cancelPreview,
   confirmPreview,
@@ -10,6 +10,7 @@ import {
   translateOutputBlock,
   type TranslatorCtx,
 } from './engine'
+import { outputKey } from './store'
 import type { $, QuestionRecord } from './types'
 
 function clipLine(text: string, max = 90): string {
@@ -23,9 +24,10 @@ export async function renderUserMessage(
   e: RenderInput<'UserMessage'>,
   next: (ev: RenderInput<'UserMessage'>) => Promise<unknown>,
 ) {
-  if (typeof e.viewport?.isFullscreen === 'boolean') ctx.knownFullscreen = e.viewport.isFullscreen
+  if (e.surface === 'terminal' && typeof e.viewport?.isFullscreen === 'boolean') ctx.knownFullscreen = e.viewport.isFullscreen
   const mode = ctx.displayMode
 
+  if (e.props.task || e.props.from || !e.props.origin || !userSource(e.props.origin)) return next(e)
   const record = ctx.store.getInputByText(e.props.text)
   if (!record) return next(e)
 
@@ -62,36 +64,35 @@ export async function renderAssistantMessage(
   e: RenderInput<'AssistantMessage'>,
   next: (ev: RenderInput<'AssistantMessage'>) => Promise<unknown>,
 ) {
-  if (typeof e.viewport?.isFullscreen === 'boolean') ctx.knownFullscreen = e.viewport.isFullscreen
+  if (e.surface === 'terminal' && typeof e.viewport?.isFullscreen === 'boolean') ctx.knownFullscreen = e.viewport.isFullscreen
   const mode = ctx.displayMode
 
   const rawText = e.props.text
   if (!rawText || !rawText.trim()) return next(e)
 
   const hash = hashTextCached(rawText)
-  let record = ctx.store.outputs.get(hash)
+  let record = ctx.store.getOutput(hash, e.props.isSummary)
 
   const isClassic = e.surface === 'terminal' && e.viewport?.isFullscreen === false
   if (ctx.autoTranslate && ctx.liveBlockHashes.has(hash)) {
     const epoch = ctx.outputEpoch
-    const retry = record?.status === 'error' && (record.attempts ?? 0) < 3 &&
-      Date.now() > (record.retryAt ?? 0)
-    const job = !record || retry
+    const key = outputKey(hash, e.props.isSummary)
+    const job = !record
       ? translateOutputBlock($, ctx, rawText, {
           isSummary: e.props.isSummary, classicSync: isClassic, epoch,
         })
-      : ctx.inFlightOutputs.get(hash)
+      : ctx.inFlightOutputs.get(key)
     if (isClassic && job) {
       await waitForClassic($, job)
       // Classic cannot redraw a row after its render deadline. Only the starting render prints late results.
-      if ((!record || retry) && ctx.inFlightOutputs.get(hash) === job) {
+      if (!record && ctx.inFlightOutputs.get(key) === job) {
         void job.then(() => {
-          const result = ctx.store.outputs.get(hash)
+          const result = ctx.store.getOutput(hash, e.props.isSummary)
           if (ctx.outputEpoch === epoch && result?.status === 'done') showLocalText($, result.zh)
         })
       }
     }
-    record = ctx.store.outputs.get(hash)
+    record = ctx.store.getOutput(hash, e.props.isSummary)
   }
 
   if (!record || record.model === 'skip') return next(e)
@@ -154,16 +155,17 @@ export async function renderAssistantMessage(
   })
 }
 
-type Questions = BuiltinToolInputs['AskUserQuestion']['questions']
+export type Questions = BuiltinToolInputs['AskUserQuestion']['questions']
 
 export function questionKey(questions: Questions) {
   return hashTextCached(`multiline:${JSON.stringify(questions)}`)
 }
 
 export function localizeQuestions(questions: Questions, record: QuestionRecord, terminal: boolean): Questions {
+  if (questions.length !== record.items.length) return questions
   return questions.map((question, index) => {
     const item = record.items[index]
-    if (!item) return question
+    if (!item?.questionZh || item.optionsZh.length !== (question.options?.length ?? 0)) return question
 
     const questionLines = [question.question, item.questionZh]
     const options = question.options?.map((option, optionIndex) => {
@@ -198,13 +200,14 @@ export async function renderAskUserQuestion(
 
   const key = questionKey(questions)
   const record = ctx.store.getQuestionsByKey(key)
-  if (!record && ctx.autoTranslate) {
+  const instance = e.props.tool_use_id || e.requestId
+  if (ctx.autoTranslate && (!record || (record.status === 'error' && instance !== record.instance))) {
     startQuestionTranslation($, ctx, key, questions.map(({ question, options }) => ({
       question,
       options: options?.map(({ label, description }) => ({ label, description })),
-    })))
+    })), instance)
   }
-  if (record?.status !== 'done') return next(e)
+  if (!record?.items.length || (record.status === 'error' && record.instance !== instance)) return next(e)
 
   const localized = localizeQuestions(questions, record, e.surface === 'terminal')
   return next({ ...e, props: { ...e.props, questions: localized } })
@@ -233,7 +236,7 @@ export async function renderPreviewPane($: $, ctx: TranslatorCtx, e: RenderInput
             key: 'preview-english',
             label: 'EN',
             placeholder: 'Prompt using supported characters',
-            value: preview.english,
+            value: preview.draft,
             rows: 3,
             autoFocus: true,
             submitLabel: 'Send',

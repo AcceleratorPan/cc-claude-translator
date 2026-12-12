@@ -11,6 +11,19 @@ function contextBlock(kind, entries, omitted = 0) {
   return lines.length || kind === 'seed' ? `<context kind="${kind}">\n${lines.join('\n\n')}\n</context>` : ''
 }
 
+export function addTokens(total, usage) {
+  if (!total || !usage) return total ?? usage
+  for (const key in usage) total[key] = (total[key] ?? 0) + usage[key]
+  return total
+}
+
+function suppliedIds(request) {
+  const supplied = new Set(request.batchIds ?? request.blocks?.map(block => 'a:' + hashText(block.englishText)))
+  if (request.englishText) supplied.add('a:' + hashText(request.englishText))
+  if (request.text) supplied.add('u:' + hashText(request.text))
+  return supplied
+}
+
 export class ConversationContext {
   constructor(id, { rotateChars = 60_000, rotateInputTokens = 24_000 } = {}) {
     this.rotateChars = rotateChars
@@ -51,7 +64,8 @@ export class ConversationContext {
     }
     for (const row of context) {
       if (!['user', 'assistant', 'summary'].includes(row?.role) || typeof row.text !== 'string' || !row.text.trim()) continue
-      const id = row.id || (row.role === 'summary' ? 's:' : '') + hashText(row.text)
+      const prefix = row.role[0] + ':'
+      const id = row.id?.startsWith(prefix) ? row.id : prefix + (row.id || hashText(row.text))
       const entry = { id, role: row.role, text: excerpt(row.text) }
       if (row.role === 'summary') {
         this.summary = entry
@@ -68,9 +82,7 @@ export class ConversationContext {
 
   prepare(entries, request) {
     // The task itself supplies these texts, including blocks in later batch groups.
-    const supplied = new Set(request.batchIds ?? request.blocks?.map(block => hashText(block.englishText)))
-    if (request.englishText) supplied.add(hashText(request.englishText))
-    if (request.text) supplied.add(hashText(request.text))
+    const supplied = suppliedIds(request)
     const needed = entry => !supplied.has(entry.id) && !this.fed.has(entry.id)
     const fresh = entries.filter(needed)
     // Advance past omitted rows too, otherwise the next turn backfills older context out of order.
@@ -88,6 +100,20 @@ export class ConversationContext {
     return { seed: '', delta: contextBlock('delta', selected, fresh.length - selected.length), ids }
   }
 
+  apiContext(request) {
+    const supplied = suppliedIds(request)
+    const selected = [...this.opening, ...(this.summary ? [this.summary] : [])].filter(entry => !supplied.has(entry.id))
+    const ids = new Set(selected.map(entry => entry.id))
+    const recent = []
+    for (let i = this.ring.length - 1; i >= 0 && recent.length < 8; i--) {
+      const entry = this.ring[i]
+      if (ids.has(entry.id) || supplied.has(entry.id)) continue
+      if (contextBlock('snapshot', [...selected, entry, ...recent]).length > 12_000) break
+      recent.unshift(entry)
+    }
+    return contextBlock('snapshot', [...selected, ...recent])
+  }
+
   account(prompt, response, usage) {
     this.sessionChars += prompt.length + response.length
     this.rotate ||= this.sessionChars > this.rotateChars || (usage?.inputTokens ?? 0) > this.rotateInputTokens
@@ -98,9 +124,9 @@ export class ConversationContext {
     for (const id of ids) this.fed.add(id)
   }
 
-  deliveredText(role, text, replayed = true) {
-    const id = hashText(text)
-    if (replayed) this.fed.add(id)
+  deliveredText(role, text) {
+    const id = role[0] + ':' + hashText(text)
+    this.fed.add(id)
     this.remember({ id, role, text: excerpt(text) })
     return id
   }

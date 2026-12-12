@@ -81,6 +81,7 @@ function startMockGemini() {
       JSON.stringify({
         candidates: [
           {
+            finishReason: 'STOP',
             content: {
               parts: [{ text: JSON.stringify({ action: 'translated', english: 'Refined via Gemini API failover.', notes: '自动切换' }) }],
             },

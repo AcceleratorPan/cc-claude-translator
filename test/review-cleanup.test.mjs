@@ -25,7 +25,7 @@ test('cleanup preserves live sockets, paired workspaces and recent directories',
   await cleanStaleDirectories(join(root, '.rt/dddddddd/s'), join(root, 'w/dddddddd'))
   for (const parent of ['.rt', 'w']) {
     assert.ok(existsSync(join(root, parent, 'aaaaaaaa')))
-    assert.ok(!existsSync(join(root, parent, 'bbbbbbbb')))
+    assert.equal(existsSync(join(root, parent, 'bbbbbbbb/leftover')), parent === '.rt')
     assert.ok(existsSync(join(root, parent, 'cccccccc')))
   }
 })

@@ -108,7 +108,8 @@ test('symbol repair and diagnostics preserve code and offsets', () => {
   assert.ok(analysis.spans[0].snippet.includes('😀，中'))
   assert.equal(analyzeForbiddenChinese(text, { skipCode: false }).totalCount, 4)
   assert.equal(parseInputRefineResponse('Keep `“标题”，`').english, 'Keep `“标题”，`')
-  assert.equal(parseInputRefineResponse('Keep `“标题”，`').needsRevision, false)
+  const originalText = 'Keep `“标题”，`'
+  assert.equal(parseInputRefineResponse(originalText, { originalText }).needsRevision, false)
 })
 
 import { TRANSLATOR_SYSTEM_PROMPT, buildRedlineRejectionPrompt } from '../worker/lib/prompts.mjs'
@@ -152,4 +153,28 @@ test('language labels supplied by the user survive refinement', () => {
   assert.equal(parseInputRefineResponse(originalText, { originalText }).english, originalText)
   assert.equal(parseInputRefineResponse('Chinese translation: Fix a typo.', { originalText }).english, 'Chinese translation: Fix a typo.')
   assert.equal(parseInputRefineResponse('Here is the English translation: Fix it.').english, 'Fix it.')
+})
+
+test('input wrappers require a complete matching protocol and unchanged preserves typography', () => {
+  const nonce = 'abc123'
+  for (const raw of ['Draft: <en_abc123>Fix', 'Note: <en_old123>Fix</en_old123>', 'Fix </translated_prompt>',
+    '<en_abc123>Fix</en_abc123><meta_old123>{}</meta_old123>']) {
+    assert.throws(() => parseInputRefineResponse(raw, { nonce }), { errorCode: 'INVALID_RESPONSE' })
+  }
+  for (const raw of ['hello', '{"other":', '{"english":42}']) {
+    assert.throws(() => parseInputRefineResponse(raw, { format: 'json' }))
+  }
+  const originalText = '  “Review” — now…  '
+  assert.equal(parseInputRefineResponse('{"action":"unchanged","english":"Review."}', { originalText }).english, originalText)
+  assert.throws(() => parseQuestionsTranslateResponse('{"items":[]}', { questions: [{}] }))
+})
+
+test('plain agy drafts preserve HTML, locale tags and ordinary object literals', () => {
+  const nonce = 'abc123'
+  for (const text of ['Add <meta charset="utf-8"> and <meta name="viewport">.', 'Check <en_us>', '{ foo: 1 } fails in test.ts', '{"a": 1}']) {
+    assert.equal(parseInputRefineResponse(text, { nonce }).english, text)
+  }
+  const draft = '<en_abc123>Fix HTML.</en_abc123><meta_abc123>{"notes":"Keep <meta>"}</meta_abc123>'
+  assert.equal(parseInputRefineResponse(draft, { nonce }).notes, 'Keep <meta>')
+  assert.throws(() => parseInputRefineResponse('{"english":', { nonce }), { errorCode: 'INVALID_RESPONSE' })
 })

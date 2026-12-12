@@ -22,7 +22,7 @@ test('inputs then questions precede queued outputs in stable order', async () =>
 
 test('a quota error during revision does not replay a paid agy request on Gemini', async () => {
   const coordinator = new TranslatorCoordinator({}, {
-    agyBackend: { turns: 0, async translateInput() { this.turns++; throw new Error('quota') } },
+    agyBackend: { turns: 0, async translateInput() { this.turns++; throw Object.assign(new Error('quota'), { httpStatus: 429 }) } },
     geminiBackend: { isConfigured: () => true, translateInput: () => assert.fail('replayed') },
   })
   await assert.rejects(coordinator.translateInput({ text: 'test' }), { errorCode: 'QUOTA_EXHAUSTED' })
@@ -38,7 +38,7 @@ test('quota failure retries agy only on a fresh request after each cooldown', as
     onEvent: event => events.push(event.type),
     agyBackend: { async translateInput({ text }) {
       calls.push('agy ' + text)
-      if (text !== 'recover') throw new Error('quota')
+      if (text !== 'recover') throw Object.assign(new Error('quota'), { httpStatus: 429 })
       return {}
     } },
     geminiBackend: { isConfigured: () => true, async translateInput({ text }) { calls.push('api ' + text) } },
@@ -59,7 +59,7 @@ test('parallel lane closes after five idle minutes, restarting its timer on use'
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const coordinator = new TranslatorCoordinator()
   const busy = Promise.withResolvers()
-  const active = coordinator.enqueue(() => busy.promise)
+  const active = coordinator.enqueue(() => busy.promise, { method: 'translateOutput' })
   let closed = 0
   const use = () => coordinator.enqueue(async (_, lane) => {
     lane.agy.close = async () => { closed++ }
@@ -101,7 +101,7 @@ test('failover resumes a streaming batch at undelivered IDs without replaying co
   const coordinator = new TranslatorCoordinator({}, {
     agyBackend: { async translateBatch(_, emit) {
       emit('0', '一')
-      throw new Error('quota')
+      throw Object.assign(new Error('quota'), { httpStatus: 429 })
     } },
     geminiBackend: {
       isConfigured: () => true,
@@ -116,4 +116,73 @@ test('failover resumes a streaming batch at undelivered IDs without replaying co
   await coordinator.translateBatch({ blocks }, undefined, item => items.push(item))
   assert.deepEqual(calls, [[{ id: '1', englishText: 'second' }]])
   assert.deepEqual(items, [{ id: 'x', zh: '一' }, { id: 'y', zh: '二' }])
+})
+
+test('Gemini-only startup ignores stale agy settings', async () => {
+  const config = { backend: 'gemini-api', agyModel: 'invalid' }
+  const api = new TranslatorCoordinator(config)
+  assert.equal(api.getStatus().agy, null)
+  await api.close()
+  assert.throws(() => new TranslatorCoordinator({ ...config, backend: 'agy' }))
+})
+
+test('input joins a running warmup and output cancellation stops questions', async () => {
+  const ready = Promise.withResolvers()
+  const calls = []
+  const coordinator = new TranslatorCoordinator({}, { agyBackend: {
+    prime() { calls.push('warm'); return ready.promise },
+    translateInput() { calls.push('input'); return {} },
+    translateQuestions({ signal }) { return new Promise(resolve => signal.addEventListener('abort', () => resolve({}))) },
+    cancel() {},
+  } })
+  const warm = coordinator.prime({})
+  const input = coordinator.translateInput({})
+  assert.equal(coordinator.parallel, null)
+  coordinator.cancel('output')
+  ready.resolve({})
+  await Promise.all([warm, input])
+  assert.deepEqual(calls, ['warm', 'input'])
+  const question = coordinator.translateQuestions({})
+  coordinator.cancel('output')
+  await assert.rejects(question, { errorCode: 'CANCELLED' })
+})
+
+test('no-key cooldown blocks repeated agy calls and warmup cannot announce recovery', async () => {
+  let calls = 0
+  const events = []
+  const coordinator = new TranslatorCoordinator({}, {
+    agyBackend: { translateInput() {
+      if (++calls === 1) throw Object.assign(new Error('SECRET'), { httpStatus: 429 })
+      return {}
+    } },
+    geminiBackend: { isConfigured: () => false },
+    onEvent: event => events.push(event),
+  })
+  const expected = { errorCode: 'QUOTA_EXHAUSTED_NO_FALLBACK' }
+  await assert.rejects(coordinator.translateInput({}), expected)
+  await assert.rejects(coordinator.translateInput({}), expected)
+  coordinator.retryAgyAt = 1
+  await assert.rejects(coordinator.prime({}), expected)
+  assert.equal(calls, 1)
+  assert.deepEqual(events, [])
+  await coordinator.translateInput({})
+  assert.equal(calls, 2)
+  assert.equal(events[0].type, 'recovered')
+})
+
+test('batch repair has at most one request and never replays delivered items', async () => {
+  const blocks = Array.from({ length: 20 }, (_, i) => ({ id: 'b' + i, englishText: 'block ' + i }))
+  for (const missing of [20, 3]) {
+    const sizes = []
+    const coordinator = new TranslatorCoordinator({}, { agyBackend: {
+      translateBatch({ blocks }) {
+        sizes.push(blocks.length)
+        return { items: new Map(blocks.slice(missing).map(block => [block.id, '译文'])) }
+      },
+    } })
+    const delivered = []
+    await assert.rejects(coordinator.translateBatch({ blocks }, undefined, item => delivered.push(item)), { errorCode: 'INVALID_RESPONSE' })
+    assert.deepEqual(sizes, missing === 20 ? [20] : [20, 3])
+    assert.equal(delivered.length, 20 - missing)
+  }
 })

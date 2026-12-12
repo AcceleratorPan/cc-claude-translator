@@ -22,24 +22,21 @@ test('rotation closes the old agy session and seeds the next prompt', async () =
 
 import { GeminiApiBackend } from '../worker/lib/gemini-api-backend.mjs'
 
-test('Gemini keeps large outputs out of history and resets short-task history as a unit', async () => {
-  const gemini = new GeminiApiBackend()
-  let size
-  gemini.callGenerate = async ({ contents }) => {
-    size = JSON.stringify(contents).length
-    return { text: '译'.repeat(10_000) }
+test('Gemini bounds the context and never replays unconfirmed drafts', async () => {
+  const api = new GeminiApiBackend()
+  const conversation = new ConversationContext('test')
+  let sent
+  api.callGenerate = async ({ contents }) => {
+    sent = contents
+    return { text: '{"english":"Canceled draft"}' }
   }
-  for (let i = 0; i < 10; i++) await gemini.translateOutput({ englishText: 'x'.repeat(10_000) + i })
-  assert.ok(size < 25_000)
-  assert.equal(gemini.history.length, 0)
-  assert.ok(gemini.conversation.ring.length)
-  gemini.callGenerate = async () => ({ text: JSON.stringify({ english: 'y'.repeat(2000) }) })
-  for (let i = 0; i < 4; i++) await gemini.translateInput({ text: 'x'.repeat(2000) })
-  assert.equal(gemini.history.length, 8)
-  assert.ok(gemini.history.every(entry => entry.parts[0].text.length === 1500))
-  await gemini.translateInput({ text: 'x'.repeat(2000) })
-  assert.equal(gemini.history.length, 0)
-  assert.equal(gemini.seed, null)
+  const context = Array.from({ length: 10 }, (_, i) => ({ role: 'assistant', text: 'x'.repeat(1500) + i }))
+  await api.translateInput({ conversation, context, text: '旧稿' })
+  await api.translateInput({ conversation, context, text: '重来' })
+  assert.equal(sent.length, 2)
+  assert.ok(sent[0].parts[0].text.length <= 12_000)
+  assert.doesNotMatch(JSON.stringify(sent), /Canceled draft|旧稿/)
+  assert.equal(conversation.fed.size, 0)
 })
 
 test('Gemini request and stream honor the thinking budget including the Pro exception', async () => {
@@ -49,7 +46,8 @@ test('Gemini request and stream honor the thinking budget including the Pro exce
       geminiApiKey: 'mock', geminiModel, geminiThinkingBudget,
       async fetchImpl(_, { body }) {
         configs.push(JSON.parse(body).generationConfig.thinkingConfig?.thinkingBudget)
-        return new Response('{}')
+        const reply = '{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"OK"}]}}]}'
+        return new Response(_.includes('streamGenerateContent') ? 'data: ' + reply : reply)
       },
     })
     await gemini.callGenerate({ contents: [] })
@@ -101,7 +99,6 @@ test('Gemini retains assistant context and intervening deltas without replaying 
   const context = [{ role: 'user', text: 'Compare both options' }]
   const reply = 'Option A: patch. Option B: revert.'
   await api.translateOutput({ englishText: reply, context })
-  assert.equal(api.history.length, 0)
   await api.translateInput({ text: '选第一个', context: [...context, { role: 'assistant', text: reply }] })
   assert.ok(sent.includes(reply) && sent.includes(context[0].text))
   assert.ok(!sent.includes('Use the first option.'))
@@ -118,7 +115,7 @@ test('a provider change seeds the destination with recent context in both direct
   agy.runTurn = async blocks => {
     agy.sessionId = 'active'
     if (!blocks) return {}
-    if (quota) throw new Error('quota')
+    if (quota) throw Object.assign(new Error('quota'), { httpStatus: 429 })
     agyPrompt = blocks[0].text
     return { rawText: 'Next step.' }
   }
@@ -130,11 +127,11 @@ test('a provider change seeds the destination with recent context in both direct
   await coordinator.translateInput({ conversation, text: '比较', context: [{ role: 'user', opening: true, text: 'Opening' }] })
   quota = false
   coordinator.retryAgyAt = 1
-  await coordinator.translateInput({ conversation, text: '继续' })
+  await coordinator.translateInput({ conversation, text: '继续', context: [{ role: 'user', text: 'Compare A and B.' }] })
   assert.ok(agyPrompt.startsWith(SESSION_PRIMER))
   assert.ok(agyPrompt.includes('Opening') && agyPrompt.includes('Compare A and B.'))
   quota = true
-  await coordinator.translateInput({ conversation, text: '再比较一次' })
+  await coordinator.translateInput({ conversation, text: '再比较一次', context: [{ role: 'user', text: 'Next step.' }] })
   assert.ok(apiPrompt.includes('Next step.'))
 })
 
@@ -154,4 +151,22 @@ test('a cached compound model respects a matching explicit effort on rotation', 
   await agy.applySessionConfig(client, 'two', { configOptions })
   assert.deepEqual(calls, [])
   assert.equal(agy.getStatus().effort, 'low')
+})
+
+test('same text keeps both roles and ephemeral feedback cannot seed the main ring', async () => {
+  const agy = new AgyBackend()
+  const context = ['user', 'assistant'].map(role => ({ role, text: 'same' }))
+  const sent = []
+  agy.runTurn = async ([block]) => { sent.push(block.text); agy.sessionId = 's'; return { rawText: 'Draft' } }
+  await agy.translateInput({ text: 'current', context })
+  assert.equal(agy.conversation.ring.length, 2)
+  await agy.translateInput({ text: 'child', context: [{ role: 'user', text: 'child note' }], ephemeral: true })
+  assert.ok(!sent[1].includes(SESSION_PRIMER))
+  assert.doesNotMatch(sent[1], /child note|\[user\]: same/)
+  assert.equal(agy.conversation.ring.length, 2)
+  agy.conversation.sessionChars = 59_999
+  let closed = 0
+  agy.closeSession = async () => { closed++ }
+  await agy.translateInput({ text: 'current', context })
+  assert.equal(closed, 1)
 })

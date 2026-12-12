@@ -24,6 +24,7 @@ test('strict zero-Chinese guard catches Han, CJK Ext-B, fullwidth symbols, and C
 })
 
 test('parseRawPrefix and normalizeEnglishAsciiTypography behave deterministically', () => {
+  expect(parseRawPrefix('::raw Check auth.ts')).toEqual({ isRaw: true, body: 'Check auth.ts' })
   expect(parseRawPrefix('!raw Check auth.ts')).toEqual({ isRaw: true, body: 'Check auth.ts' })
   expect(parseRawPrefix('!raw\nLine 1\nLine 2')).toEqual({ isRaw: true, body: 'Line 1\nLine 2' })
   expect(parseRawPrefix('Normal prompt')).toEqual({ isRaw: false, body: 'Normal prompt' })
@@ -32,7 +33,7 @@ test('parseRawPrefix and normalizeEnglishAsciiTypography behave deterministicall
 })
 
 test('local non-prompt commands and user rejection templates are accurately classified', () => {
-  expect(isLocalNonPromptCommand('tr')).toBe(true)
+  expect(isLocalNonPromptCommand('tr')).toBe(false)
   expect(isLocalNonPromptCommand('model')).toBe(true)
   expect(isLocalNonPromptCommand('plan')).toBe(false)
   expect(isLocalNonPromptCommand('review')).toBe(false)

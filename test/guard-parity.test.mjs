@@ -38,3 +38,16 @@ test('hook and daemon mask the same code and check the same prose and paths', ()
   }
   assert.equal(assertZeroChineseOrThrow('Keep `"标题"` as is'), 'Keep `"标题"` as is')
 })
+
+test('only original code exempts restricted characters and long diagnostics are bounded', async () => {
+  const { parseInputRefineResponse } = await import('../worker/lib/prompts.mjs')
+  for (const draft of ['Use `docs/说明.md`', 'Use ｀docs/说明.md｀', 'Use `说明`']) {
+    assert.ok(parseInputRefineResponse(draft, { originalText: 'Use docs/说明.md' }).needsRevision)
+  }
+  for (const code of ['`说明`', '~~~js\n// 注释\n~~~']) {
+    assert.ok(!parseInputRefineResponse('Keep\n' + code, { originalText: '保留\n' + code }).needsRevision)
+  }
+  const analysis = worker.analyzeForbiddenChinese('字'.repeat(2000))
+  assert.ok(analysis.spans[0].snippet.length < 120)
+  assert.match(analysis.spans[0].snippet, /2000/)
+})

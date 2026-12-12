@@ -82,7 +82,7 @@
     "geminiBaseUrl": {
       "type": "string",
       "title": "API endpoint",
-      "description": "Base URL for API requests.",
+      "description": "This address receives translation requests and your API key, including during automatic failover.",
       "default": "https://generativelanguage.googleapis.com"
     }
   }

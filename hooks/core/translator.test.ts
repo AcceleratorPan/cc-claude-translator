@@ -59,6 +59,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
   let invalidations = 0
   const registeredCommands: any[] = []
   const daemonRequests: { method: string; route: string; body: any }[] = []
+  const streamSignals: AbortSignal[] = []
   const openedPanes: any[] = []
   let openReturn: any = { isPlaced: true, value: { action: 'send', text: 'Edited clean English prompt.' } }
   let questionTranslations: { questionZh: string; optionsZh: string[] }[] = []
@@ -103,11 +104,14 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
     },
     session: {
       id: async () => sessionId,
-      messages: async (args?: { last?: number; after?: string }) => {
+      messages: async (args?: { last?: number; after?: string; as?: string }) => {
         messageReads.push(args?.after ?? args?.last)
         const rows = messages.map((row, index) => ({ ...row, uuid: 'row-' + index }))
         if (args?.after) return rows.slice(rows.findIndex(row => row.uuid === args.after) + 1)
-        return args?.last ? rows.slice(-args.last) : rows
+        const selected = args?.last ? rows.slice(-args.last) : rows
+        return args?.as === 'api' ? selected.map(row => ({
+          role: row.role, content: [{ type: row.toolResults?.length ? 'tool_result' : 'text', text: row.text }],
+        })) : selected
       },
     },
     fs: {
@@ -162,6 +166,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
       }),
     },
     clock: {
+      after: (_ms: number, _fn: () => void) => ({ cancel() {} }),
       now: async () => Date.now(),
       sleep: (ms: number, options?: { signal?: AbortSignal }) => {
         timeouts.push(ms)
@@ -260,7 +265,8 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
         }
         return { status: 200, ok: true, text: JSON.stringify({ ok: true }) }
       },
-      stream: (url: string, init?: { body?: string }) => {
+      stream: (url: string, init: { body?: string }, { signal }: { signal: AbortSignal }) => {
+        streamSignals.push(signal)
         const route = url.replace(/^http:\/\/translator/, '')
         const body = init?.body ? JSON.parse(init.body) : {}
         daemonRequests.push({ method: 'POST', route, body })
@@ -284,6 +290,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
     registeredCommands,
     daemonRequests,
     openedPanes,
+    streamSignals,
     spawnConfigs,
     timeouts,
     getStoppedDaemons: () => stoppedDaemons,
@@ -304,7 +311,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
     },
     setTranslateOutput: (fn: typeof translateOutputImpl) => { translateOutputImpl = fn },
     tr: (args: string, origin = { kind: 'composer' }) => handlers.get('command.run')!.fn(
-      host, { command: 'tr', args, origin }, async () => { throw new Error('/tr ran a downstream command') },
+      host, { command: 'tr', args, origin, presentation: { isFullscreen: false } }, async () => { throw new Error('/tr ran a downstream command') },
     ),
     output: async (text: string, appended?: () => Promise<void>) => {
       const step = handlers.get('turn.step')!.fn(host, { turnId: 't1', index: 0 }, async function* () {
@@ -417,7 +424,7 @@ test('prompt.submit translates Chinese to pure English, enforces strict red-line
   expect(catchRes.drop).toContain('Prompt blocked because input processing failed.')
 })
 
-test('preview mode confirms/edits refined English prompt and cancels back to input box', async () => {
+test('preview mode confirms/edits refined English prompt and cancels before sending', async () => {
   const h = createHarness({ confirmMode: 'preview' })
   await h.start()
 
@@ -681,7 +688,7 @@ test('AskUserQuestion puts translations on new lines and preserves paragraphs in
   }
   const submitted = await h.handlers.get('tool.call')!.fn(
     h.host, { tool: 'AskUserQuestion', questions }, async () => ({
-      result: { answers, [drawn.props.questions[0].options[1].description]: '详细风格' },
+      result: { questions, answers, annotations: { [drawn.props.questions[0].question]: '详细风格' } },
     }),
   )
   expect(submitted.result).toEqual({
@@ -689,10 +696,11 @@ test('AskUserQuestion puts translations on new lines and preserves paragraphs in
       [questions[0]!.question]: 'Detailed',
       [questions[2]!.question]: 'Investigate the login timeout in src/auth.ts.',
     },
-    [options[1]!.description]: 'Detailed',
+    questions,
+    annotations: { [questions[0]!.question]: 'Investigate the login timeout in src/auth.ts.' },
   })
   expect(h.daemonRequests.filter(req => req.route === '/translate-input').map(req => req.body.text))
-    .toEqual(['请保留现有风格'])
+    .toEqual(['请保留现有风格', '详细风格'])
 })
 
 
@@ -712,7 +720,7 @@ test('later prompts carry the opening task and recent conversation without rerea
   const context = h.daemonRequests.filter(r => r.route === '/translate-input').at(-1)?.body.context
   expect(context.length).toBe(10)
   expect(context.slice(0, 2)).toEqual(
-    [opening, scope].map(row => ({ ...row, id: hashText(row.text), opening: true })),
+    [opening, scope].map(row => ({ ...row, id: 'u:' + hashText(row.text), opening: true })),
   )
   expect(context.at(-1)?.text).toBe('Recent detail 5')
   expect(h.messageReads).toEqual([4096, 'row-2'])
@@ -813,16 +821,19 @@ test('/tr selects prompt rounds, skips completed output, and keeps every reply d
   expect(await command('')).toEqual(displayOnly)
   expect(h.logs.at(-1)).toBe('译文 Fourth block\n\n---\n\n译文 Fifth block')
   expect(await command('3')).toEqual(displayOnly)
-  expect(h.logs.at(-1)).toBe('译文 Second block\n\n---\n\n译文 Third block')
+  const recent = ['Second', 'Third', 'Fourth', 'Fifth'].map(name => '译文 ' + name + ' block').join('\n\n---\n\n')
+  expect(h.logs.at(-1)).toBe(recent)
   expect(await command('all')).toEqual(displayOnly)
-  expect(h.logs.at(-1)).toBe('译文 First block')
+  const all = '译文 First block\n\n---\n\n' + recent
+  expect(h.logs.at(-1)).toBe(all)
   expect(await command('all')).toEqual(displayOnly)
+  expect(h.logs.at(-1)).toBe(all)
   for (const arg of ['0', '1000', 'xyz', 'status', 'off', 'on', 'on', '', '3', 'all', 'off']) {
     expect(await command(arg)).toEqual(displayOnly)
   }
   expect(h.daemonRequests.filter(req => req.route === '/translate-output-batch').map(req => req.body.blocks.length))
     .toEqual([2, 2, 1])
-  expect(h.daemonRequests.find(req => req.route === '/cancel')?.body).toEqual({ scope: 'output' })
+  expect(h.daemonRequests.some(req => req.route === '/cancel' && req.body.scope)).toBe(false)
   expect(h.toasts).toContain('Automatic display is on.')
   expect(h.toasts).toContain('Usage: /tr [on|off|all|N]')
   const onError = Object.assign(async () => undefined, { called: false, error: { message: 'Unavailable' } })
@@ -875,7 +886,7 @@ test('auto translation starts with new output and off discards late streaming da
   expect(JSON.stringify(await render(after))).toContain('初始')
   expect(await render(before)).toEqual({ type: 'engine', ref: 2 })
   await h.tr('off')
-  expect(h.daemonRequests.at(-1)?.body).toEqual({ scope: 'output' })
+  expect(h.streamSignals.at(-1)?.aborted).toBe(true)
   expect(await render(after)).toEqual({ type: 'engine', ref: 2 })
   finish()
   await new Promise<void>(resolve => setTimeout(resolve, 10))
@@ -905,19 +916,24 @@ test('automatic output errors retry after 30 seconds up to three attempts', asyn
     surface: 'terminal', viewport: { isFullscreen: true }, props: { text },
   }, async () => ({ type: 'engine', ref: 2 }))
   const settle = () => new Promise<void>(resolve => setTimeout(resolve, 5))
-  // Set the recorded failures in the past so Date.now() sees an expired retry.
-  h.host.clock.now = async () => Date.now() - 30_001
+  const timers: (() => void)[] = []
+  h.host.clock.after = (ms, fn) => {
+    expect(ms <= 30_000 && ms > 29_000).toBe(true)
+    timers.push(fn)
+    return { cancel() {} }
+  }
   await h.output(text)
   await settle()
   expect(count()).toBe(1)
   for (let attempt = 2; attempt <= 3; attempt++) {
-    expect(JSON.stringify(await render())).toContain('Preparing alternate view')
+    timers.shift()!()
     await settle()
     expect(count()).toBe(attempt)
   }
   expect(JSON.stringify(await render())).toContain('Temporary failure')
   await settle()
   expect(count()).toBe(3)
+  expect(timers.length).toBe(0)
 })
 
 test('prompt submissions serialize and a new conversation drops both old running and queued prompts', async () => {
@@ -963,6 +979,7 @@ test('prompt submissions serialize and a new conversation drops both old running
 
 test('classic command rows discard model-bound echoes and print the translation locally', async () => {
   const h = createHarness()
+  await h.start()
   const append = h.handlers.get('session.append:command')!.fn
   const row = (text: string, role: 'user' | undefined = 'user') => ({
     door: 'command', message: { name: 'local_command', role, content: [{ type: 'text', text }] },
@@ -972,7 +989,8 @@ test('classic command rows discard model-bound echoes and print the translation 
   const output = row('<local-command-stdout>session-display: 中文译文</local-command-stdout>')
   const blocked = row('<command-name>/agy</command-name>\n<command-args>继续</command-args>')
   const other = row('<local-command-stdout>Other plugin output</local-command-stdout>')
-  for (const event of [echo, output, blocked]) expect((await append(h.host, event, next)).message.content).toEqual([])
+  expect(await append(h.host, blocked, next)).toBe(blocked)
+  for (const event of [echo, output]) expect((await append(h.host, event, next)).message.content).toEqual([])
   expect(await append(h.host, other, next)).toBe(other)
   expect(h.logs).toEqual(['中文译文'])
 })

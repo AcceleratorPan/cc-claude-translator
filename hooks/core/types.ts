@@ -1,4 +1,5 @@
 import type { EngineInterface } from 'claude-code'
+import type { ConversationRequest } from './daemon-client'
 
 export type $ = EngineInterface
 
@@ -23,7 +24,7 @@ export type TranslatorOptions = {
   geminiBaseUrl: string
 }
 
-export type ContextEntry = { id?: string; opening?: true; role: 'user' | 'assistant' | 'summary'; text: string }
+export type ContextEntry = { id?: string; blockIds?: string[]; opening?: true; role: 'user' | 'assistant' | 'summary'; text: string }
 
 export type PromptRecord = {
   hash: string
@@ -60,6 +61,7 @@ export type QuestionRecord = {
   hash: string
   status: 'pending' | 'done' | 'error'
   items: TranslatedQuestionItem[]
+  instance?: string
   error?: string
   ts: number
 }
@@ -67,6 +69,8 @@ export type QuestionRecord = {
 export type UsageStats = {
   inputTokens: number
   cachedReadTokens: number
+  cachedWriteTokens?: number
+  thoughtsTokenCount?: number
   outputTokens: number
 }
 
@@ -76,7 +80,7 @@ export type BackendStatus = {
   effort: string | null
   ready: boolean
   turns: number
-  cacheHitPercent: number
+  cacheHitPercent: number | null
   usage: UsageStats
   lastLatencyMs: number
   lastError: string | null
@@ -94,7 +98,7 @@ export type DaemonStatus = {
   configuredBackend: BackendName
   failover: FailoverInfo | null
   geminiApiConfigured: boolean
-  agy: BackendStatus
+  agy: BackendStatus | null
   geminiApi: BackendStatus
 }
 
@@ -106,6 +110,7 @@ export type PreviewSession = {
   notes: string
   error?: string
   retranslating?: boolean
-  resolve: (decision: { action: 'send'; text: string } | { action: 'cancel' }) => void
-  onRetranslate: ($: $) => Promise<void>
+  backend: BackendName
+  model: string
+  snapshot: ConversationRequest
 }

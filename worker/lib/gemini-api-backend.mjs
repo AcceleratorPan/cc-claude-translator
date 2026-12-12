@@ -1,5 +1,5 @@
-import { ConversationContext, excerpt } from './conversation.mjs'
-import { classifyError } from './errors.mjs'
+import { ConversationContext, addTokens } from './conversation.mjs'
+import { classifyError, protocolError } from './errors.mjs'
 import {
   batchChunkHandler,
   buildInputRefinePrompt,
@@ -20,7 +20,6 @@ import {
 const DEFAULT_BASE_URL = 'https://generativelanguage.googleapis.com'
 const DEFAULT_MODEL = 'gemini-2.5-flash'
 const REQUEST_TIMEOUT_MS = 60_000
-const HISTORY_CHAR_BUDGET = 12_000
 
 const message = (role, text) => ({ role, parts: [{ text }] })
 
@@ -29,15 +28,33 @@ function mapGeminiUsage(meta) {
   const inputTokens = Number(meta.promptTokenCount ?? 0)
   const cachedReadTokens = Number(meta.cachedContentTokenCount ?? 0)
   const outputTokens = Number(meta.candidatesTokenCount ?? 0)
-  return { inputTokens, cachedReadTokens, outputTokens }
+  return { inputTokens, cachedReadTokens, outputTokens, thoughtsTokenCount: Number(meta.thoughtsTokenCount ?? 0) }
 }
 
-function extractGeminiText(payload) {
-  const candidates = payload?.candidates
-  if (!Array.isArray(candidates) || candidates.length === 0) return ''
-  const parts = candidates[0]?.content?.parts
-  if (!Array.isArray(parts)) return ''
-  return parts.map(p => (typeof p?.text === 'string' ? p.text : '')).join('')
+function parseResponse(text) {
+  try {
+    return JSON.parse(text)
+  } catch {
+    throw protocolError('Invalid Gemini response')
+  }
+}
+
+function geminiError(error, httpStatus = error?.code) {
+  const invalidKey = error?.details?.some(detail => detail?.reason === 'API_KEY_INVALID')
+  const status = invalidKey ? 'API_KEY_INVALID' : error?.status
+  return Object.assign(new Error('Gemini API request failed'), { httpStatus, status })
+}
+
+function extractGeminiText(payload, streaming = false) {
+  if (payload?.error) throw geminiError(payload.error)
+  if (payload?.promptFeedback?.blockReason) throw protocolError('Gemini blocked the prompt')
+  const candidate = payload?.candidates?.[0]
+  const reason = candidate?.finishReason
+  const intermediate = streaming && (!reason || reason === 'FINISH_REASON_UNSPECIFIED')
+  if (!intermediate && reason !== 'STOP') throw protocolError('Gemini did not complete the response')
+  const parts = candidate?.content?.parts ?? []
+  const text = parts.map(p => p?.thought !== true && typeof p?.text === 'string' ? p.text : '').join('')
+  return { text, done: reason === 'STOP' }
 }
 
 export class GeminiApiBackend {
@@ -62,17 +79,8 @@ export class GeminiApiBackend {
       this.apiKey = ''
       this.lastError = { kind: 'config', message: 'Gemini API requires HTTPS except on localhost or 127.0.0.1' }
     }
-    this.usageTotals = { inputTokens: 0, cachedReadTokens: 0, outputTokens: 0 }
+    this.usageTotals = { inputTokens: 0, cachedReadTokens: 0, outputTokens: 0, thoughtsTokenCount: 0 }
     this.activeAbort = null
-    this.conversation = new ConversationContext(undefined, config)
-    this.resetHistory()
-  }
-
-  resetHistory() {
-    this.conversation.resetWindow()
-    this.seed = null
-    this.historyChars = 0
-    this.history = []
   }
 
   isConfigured() {
@@ -80,7 +88,7 @@ export class GeminiApiBackend {
   }
 
   async ensureReady() {
-    if (this.lastError?.kind === 'config') throw new Error(this.lastError.message)
+    if (this.lastError?.kind === 'config') throw Object.assign(new Error(this.lastError.message), { classified: this.lastError })
     if (!this.apiKey) {
       throw Object.assign(new Error('Gemini API key is not configured (set geminiApiKey in /config or GEMINI_API_KEY env var)'), {
         classified: { kind: 'auth', halt: true, message: 'Gemini API key is not configured' },
@@ -92,6 +100,25 @@ export class GeminiApiBackend {
     const encodedModel = encodeURIComponent(this.model)
     const suffix = sse ? '?alt=sse' : ''
     return `${this.baseUrl}/v1beta/models/${encodedModel}:${method}${suffix}`
+  }
+
+  async post(body, controller, signal, stream = false) {
+    const url = this.endpoint(stream ? 'streamGenerateContent' : 'generateContent', stream)
+    const response = await this.fetchImpl(url, {
+      method: 'POST',
+      redirect: 'error',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': this.apiKey },
+      body: JSON.stringify(body),
+      signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
+    })
+    if (response.ok) return response
+    let payload
+    try {
+      payload = JSON.parse(await response.text())
+    } catch {
+      // Non-JSON proxy errors still have an HTTP status.
+    }
+    throw geminiError(payload?.error, response.status)
   }
 
   async callGenerate({ contents, responseSchema, temperature = 0.1, signal }) {
@@ -115,33 +142,14 @@ export class GeminiApiBackend {
     }
 
     try {
-      const response = await this.fetchImpl(this.endpoint('generateContent'), {
-        method: 'POST',
-        redirect: 'error',
-        headers: {
-          'content-type': 'application/json',
-          'x-goog-api-key': this.apiKey,
-        },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      })
-
-      const rawBody = await response.text()
-      if (!response.ok) {
-        const err = Object.assign(new Error(`Gemini API HTTP ${response.status}: ${rawBody.slice(0, 400)}`), {
-          httpStatus: response.status,
-        })
-        const classified = classifyError(err, '', 'gemini-api')
-        this.lastError = classified
-        throw Object.assign(new Error(classified.message), { classified, cause: err })
-      }
-
-      const data = JSON.parse(rawBody)
-      const text = extractGeminiText(data)
+      const response = await this.post(body, controller, signal)
+      const data = parseResponse(await response.text())
+      const { text } = extractGeminiText(data)
       const usage = mapGeminiUsage(data.usageMetadata)
       this.recordMetrics(usage, performance.now() - startedAt)
       return { text, usage, latencyMs: this.lastLatencyMs }
     } catch (err) {
+      if (err?.errorCode === 'INVALID_RESPONSE') throw err
       const classified = err?.classified ?? classifyError(err, '', 'gemini-api')
       this.lastError = classified
       throw Object.assign(new Error(classified.message), { classified, cause: err })
@@ -166,67 +174,45 @@ export class GeminiApiBackend {
     }
 
     try {
-      const response = await this.fetchImpl(this.endpoint('streamGenerateContent', true), {
-        method: 'POST',
-        redirect: 'error',
-        headers: {
-          'content-type': 'application/json',
-          'x-goog-api-key': this.apiKey,
-        },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      })
-
-      if (!response.ok) {
-        const errText = await response.text()
-        const err = Object.assign(new Error(`Gemini API HTTP ${response.status}: ${errText.slice(0, 400)}`), {
-          httpStatus: response.status,
-        })
-        const classified = classifyError(err, '', 'gemini-api')
-        this.lastError = classified
-        throw Object.assign(new Error(classified.message), { classified, cause: err })
-      }
-
+      const response = await this.post(body, controller, signal, true)
       let fullText = ''
       let lastUsage = null
-      if (!response.body) {
-        const text = await response.text()
-        const parsed = this.parseSseBuffer(text, piece => {
-          fullText += piece
-          onDelta?.(piece)
-        })
-        lastUsage = parsed.usage
-      } else {
-        const reader = response.body.getReader()
-        const decoder = new TextDecoder()
-        let buffer = ''
-        for (;;) {
-          const { done, value } = await reader.read()
-          if (done) break
-          buffer += decoder.decode(value, { stream: true })
-          const idx = buffer.lastIndexOf('\n')
-          if (idx >= 0) {
-            const complete = buffer.slice(0, idx + 1)
-            buffer = buffer.slice(idx + 1)
-            const res = this.parseSseBuffer(complete, piece => {
-              fullText += piece
-              onDelta?.(piece)
-            })
-            if (res.usage) lastUsage = res.usage
+      let stopped = false
+      const parse = chunk => {
+        for (const rawLine of chunk.split('\n')) {
+          const line = rawLine.trim()
+          if (!line || line.startsWith(':') || /^(?:event|id|retry):/.test(line)) continue
+          if (!line.startsWith('data:')) throw protocolError()
+          const data = line.slice(5).trim()
+          if (!data || data === '[DONE]') continue
+          const payload = parseResponse(data)
+          const { text, done } = extractGeminiText(payload, true)
+          if (stopped && payload.candidates?.length) throw protocolError()
+          stopped ||= done
+          lastUsage = mapGeminiUsage(payload.usageMetadata) ?? lastUsage
+          if (text) {
+            fullText += text
+            onDelta?.(text)
           }
         }
-        if (buffer.trim()) {
-          const res = this.parseSseBuffer(buffer, piece => {
-            fullText += piece
-            onDelta?.(piece)
-          })
-          if (res.usage) lastUsage = res.usage
+      }
+      const decoder = new TextDecoder()
+      let buffer = ''
+      for await (const chunk of response.body) {
+        buffer += decoder.decode(chunk, { stream: true })
+        const end = buffer.lastIndexOf('\n') + 1
+        if (end) {
+          parse(buffer.slice(0, end))
+          buffer = buffer.slice(end)
         }
       }
+      parse(buffer + decoder.decode())
+      if (!stopped) throw protocolError('Gemini stream ended early')
 
       this.recordMetrics(lastUsage, performance.now() - startedAt)
       return { text: fullText, usage: lastUsage, latencyMs: this.lastLatencyMs }
     } catch (err) {
+      if (err?.errorCode === 'INVALID_RESPONSE') throw err
       const classified = err?.classified ?? classifyError(err, '', 'gemini-api')
       this.lastError = classified
       throw Object.assign(new Error(classified.message), { classified, cause: err })
@@ -236,77 +222,31 @@ export class GeminiApiBackend {
     }
   }
 
-  parseSseBuffer(chunk, onText) {
-    let usage = null
-    for (const rawLine of chunk.split('\n')) {
-      const line = rawLine.trim()
-      if (!line.startsWith('data:')) continue
-      const payloadStr = line.slice(5).trim()
-      if (!payloadStr || payloadStr === '[DONE]') continue
-      try {
-        const payload = JSON.parse(payloadStr)
-        const piece = extractGeminiText(payload)
-        if (piece) onText(piece)
-        const u = mapGeminiUsage(payload.usageMetadata)
-        if (u) usage = u
-      } catch {
-        // Ignore non-JSON SSE keepalives.
-      }
-    }
-    return { usage }
-  }
-
   recordMetrics(usage, elapsedMs) {
     this.turns++
     this.lastLatencyMs = Math.round(elapsedMs)
     this.lastError = null
-    if (usage) {
-      this.usageTotals.inputTokens += usage.inputTokens
-      this.usageTotals.cachedReadTokens += usage.cachedReadTokens
-      this.usageTotals.outputTokens += usage.outputTokens
-    }
+    addTokens(this.usageTotals, usage)
   }
 
   async runTask(req, run) {
-    const { conversation = this.conversation, context, summaryId, signal } = req
-    if (this.conversation !== conversation) {
-      this.conversation = conversation
-      this.resetHistory()
-    }
-    const entries = conversation.observe(context, summaryId, this.name)
-    if (conversation.rotate) this.resetHistory()
-    const { seed, delta, ids } = conversation.prepare(entries, req)
-    const seedMessage = this.seed ?? message('user', seed)
-    const prefix = [seedMessage, ...this.history]
+    const { conversation = new ConversationContext(), context, summaryId, signal } = req
     const contents = []
-    const result = await run(async (taskPrompt, options = {}, onDelta) => {
-      const text = contents.length || !delta ? taskPrompt : `${delta}\n\n${taskPrompt}`
-      const user = message('user', text)
-      const request = { ...options, signal, contents: [...prefix, ...contents, user] }
+    if (!req.ephemeral) {
+      conversation.observe(context, summaryId, this.name)
+      const snapshot = conversation.apiContext(req)
+      if (snapshot) contents.push(message('user', snapshot))
+    }
+    return run(async (taskPrompt, options = {}, onDelta) => {
+      contents.push(message('user', taskPrompt))
+      const request = { ...options, signal, contents: [...contents] }
       const response = onDelta
         ? await this.callStreamGenerate(request, onDelta)
         : await this.callGenerate(request)
       signal?.throwIfAborted()
-      conversation.account(text, response.text, response.usage)
-      contents.push(user, message('model', response.text))
+      contents.push(message('model', response.text))
       return response
     })
-    signal?.throwIfAborted()
-    // Output requests retain the seed but neither the delta nor the reply in REST history.
-    conversation.delivered(result.translatedOutputs && this.seed ? [] : ids)
-    this.seed ??= seedMessage
-    if (result.translatedOutputs) {
-      for (const text of result.translatedOutputs) conversation.deliveredText('assistant', text, false)
-    } else {
-      if (result.english) conversation.deliveredText('user', result.english)
-      for (const entry of [contents[0], contents.at(-1)]) {
-        const text = excerpt(entry.parts[0].text)
-        this.history.push(message(entry.role, text))
-        this.historyChars += text.length
-      }
-      if (this.historyChars > HISTORY_CHAR_BUDGET) this.resetHistory()
-    }
-    return result
   }
 
   translateInput(req) {
@@ -333,7 +273,7 @@ export class GeminiApiBackend {
       })
       const retry = await send(rejectionPrompt, { responseSchema: INPUT_REFINE_SCHEMA, temperature: 0 })
       latencyMs += retry.latencyMs
-      if (retry.usage) usage = retry.usage
+      usage = addTokens(usage, retry.usage)
       parsed = parseInputRefineResponse(retry.text, { originalText: text, nonce, format: 'json' })
       if (parsed.autoReplacedSymbols.length) autoReplacedSymbols.push(...parsed.autoReplacedSymbols)
     }
@@ -365,10 +305,8 @@ export class GeminiApiBackend {
 
   async translateOutput(req, onDelta) {
     const nonce = makeNonce()
-    const { text, usage, latencyMs } = await this.runTask(req, async send => ({
-      ...await send(buildOutputTranslatePrompt({ ...req, nonce, format: 'plain' }), { temperature: 0.2 }, onDelta),
-      translatedOutputs: [req.englishText],
-    }))
+    const { text, usage, latencyMs } = await this.runTask(req, send =>
+      send(buildOutputTranslatePrompt({ ...req, nonce, format: 'plain' }), { temperature: 0.2 }, onDelta))
     return { zh: text, usage, latencyMs, model: this.model }
   }
 
@@ -377,7 +315,7 @@ export class GeminiApiBackend {
     return this.runTask(req, async send => {
       const prompt = buildQuestionsTranslatePrompt({ ...req, nonce, format: 'json' })
       const { text, usage, latencyMs } = await send(prompt, { responseSchema: QUESTIONS_TRANSLATE_SCHEMA })
-      const items = parseQuestionsTranslateResponse(text, { nonce, format: 'json' })
+      const items = parseQuestionsTranslateResponse(text, { nonce, questions: req.questions, format: 'json' })
       return { items, usage, latencyMs, model: this.model }
     })
   }
@@ -392,8 +330,7 @@ export class GeminiApiBackend {
     return this.runTask(req, async send => {
       const { text } = await send(buildOutputBatchPrompt(req.blocks, nonce), {}, batchChunkHandler(nonce, onItem))
       const items = parseOutputBatchResponse(text, nonce)
-      const translatedOutputs = req.blocks.filter(block => items.has(block.id)).map(block => block.englishText)
-      return { items, translatedOutputs }
+      return { items }
     })
   }
 

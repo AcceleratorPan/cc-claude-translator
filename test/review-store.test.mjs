@@ -70,5 +70,50 @@ test('large snapshots stay within the host UTF-8 write limit and retain drafts a
   const { inputs, outputs } = JSON.parse(saved)
   assert.equal(inputs[0].rawInput, '输入')
   assert.equal(outputs.at(-1).hash, '199')
-  assert.equal(store.outputs.size, 201)
+  assert.equal(store.outputs.size, 200)
+})
+
+test('a returning session waits for its save and merges writes made during restore', async () => {
+  const { saveBilingualStore, loadBilingualStore } = await import('../hooks/core/store.ts')
+  const previous = new BilingualStore()
+  previous.sessionId = 'same'
+  previous.setInput({ hash: 'old' })
+  const write = Promise.withResolvers()
+  let saved
+  const $ = { process: { hookEnv: async () => ({ CLAUDE_PLUGIN_DATA: '/mock' }) },
+    fs: { write: async (_, data) => { await write.promise; saved = data }, rename: async () => {}, read: async () => saved } }
+  const saving = saveBilingualStore($, previous)
+  const current = new BilingualStore()
+  const loading = loadBilingualStore($, current, 'same')
+  current.setInput({ hash: 'new' })
+  write.resolve()
+  await Promise.all([saving, loading])
+  assert.deepEqual([...current.inputs.keys()], ['old', 'new'])
+  assert.ok(current.dirty)
+})
+
+test('pending views cannot evict completed views or dirty the snapshot', () => {
+  const store = new BilingualStore()
+  store.setOutput({ hash: 'kept', status: 'done' })
+  store.dirty = false
+  for (let i = 0; i < 500; i++) store.setOutput({ hash: String(i), status: 'pending' })
+  store.setOutput({ hash: 'skip', status: 'done', model: 'skip' })
+  assert.deepEqual([...store.outputs.keys()], ['kept'])
+  assert.equal(store.dirty, false)
+})
+
+test('summary and body views remain independent during translation, restore and rewind', async () => {
+  const { hashText } = await import('../hooks/core/cjk.ts')
+  const hash = hashText('same')
+  const store = new BilingualStore()
+  store.setOutput({ hash, status: 'done', zh: '正文' })
+  store.setOutput({ hash, status: 'pending', isSummary: true })
+  assert.equal(store.getOutput(hash).zh, '正文')
+  assert.equal(store.getOutput(hash, true).status, 'pending')
+  store.setOutput({ hash, status: 'done', isSummary: true, zh: '摘要' })
+  const restored = new BilingualStore()
+  restored.hydrate(store.serialize())
+  restored.pruneToMessages([{ role: 'assistant', text: 'same' }])
+  assert.equal(restored.getOutput(hash).zh, '正文')
+  assert.equal(restored.getOutput(hash, true).zh, '摘要')
 })

@@ -107,7 +107,8 @@ test('AgyBackend runs in isolated empty sandbox, sets gemini-4-hydrogen-medium, 
     const [first, second, third, fourth, fifth] = prompts.map(p => p.prompt[0].text)
     assert.ok(first.startsWith(SESSION_PRIMER))
     assert.match(first, /<context kind="seed">[\s\S]*Earlier prompt/)
-    for (const prompt of [second, third, fifth]) assert.doesNotMatch(prompt, /<context|This session receives/)
+    assert.match(third, /kind="delta"[\s\S]*Investigate and fix/)
+    for (const prompt of [second, fifth]) assert.doesNotMatch(prompt, /<context|This session receives/)
     assert.match(fourth, /<context kind="delta">[\s\S]*An unprocessed reply/)
     assert.doesNotMatch(fourth, /Earlier prompt|Found login timeout/)
 
@@ -117,9 +118,9 @@ test('AgyBackend runs in isolated empty sandbox, sets gemini-4-hydrogen-medium, 
     const summary = { role: 'summary', text: 'Compacted.' }
     await backend.translateInput({ text: '继续', context: [summary], summaryId: 's:' + hashText(summary.text) })
     const rotated = readLogs(logFile).filter(l => l.method === 'session/prompt').slice(5)
-    assert.notEqual(rotated[0].params.sessionId, rotated[1].params.sessionId)
+    assert.equal(rotated[0].params.sessionId, rotated[1].params.sessionId)
     assert.notEqual(rotated[1].params.sessionId, rotated[2].params.sessionId)
-    assert.match(rotated[1].params.prompt[0].text, /<context kind="seed">[\s\S]*Earlier prompt/)
+    assert.match(rotated[0].params.prompt[0].text, /<context kind="seed">[\s\S]*Earlier prompt/)
     assert.match(rotated[2].params.prompt[0].text, /<context kind="seed">[\s\S]*Compacted\./)
     assert.doesNotMatch(rotated[2].params.prompt[0].text, /An unprocessed reply/)
     assert.equal(readLogs(logFile).filter(l => l.method === 'session/close').length, 2)
@@ -216,4 +217,27 @@ test('AgyBackend directly replaces simple fullwidth symbols without retrying Gem
     if (prevScenario === undefined) delete process.env.FAKE_AGY_SCENARIO
     else process.env.FAKE_AGY_SCENARIO = prevScenario
   }
+})
+
+test('tool notifications cancel the turn and reset the session, unrelated credentials stay out', async t => {
+  const { dir, logFile } = makeTempLog()
+  const keys = ['OPENAI_API_KEY', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN']
+  const saved = { ...process.env }
+  for (const key of keys) process.env[key] = 'synthetic'
+  process.env.FAKE_AGY_SCENARIO = JSON.stringify({ logFile, keys, toolOnTurn: 1 })
+  const backend = new AgyBackend({ agyPath: FAKE_AGY })
+  t.after(async () => {
+    await backend.close()
+    for (const key of [...keys, 'FAKE_AGY_SCENARIO']) {
+      if (saved[key] === undefined) delete process.env[key]
+      else process.env[key] = saved[key]
+    }
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  await assert.rejects(backend.translateInput({ text: 'sample' }), /tool call/)
+  assert.equal(backend.sessionId, null)
+  const events = readLogs(logFile)
+  assert.deepEqual(events[0].inherited, [])
+  assert.ok(events.some(event => event.method === 'session/cancel'))
+  assert.ok(events.some(event => event.method === 'session/close'))
 })

@@ -214,7 +214,9 @@ function makeSnippet(text, start, end, radius = 18) {
   const prefix = left > 0 ? '...' : ''
   const suffix = right < text.length ? '...' : ''
   const before = text.slice(left, start).replace(/\r?\n/g, '\\n')
-  const mid = text.slice(start, end).replace(/\r?\n/g, '\\n')
+  const mid = end - start > 80
+    ? text.slice(start, start + 32) + '… (' + (end - start) + ' chars) …' + text.slice(end - 32, end)
+    : text.slice(start, end).replace(/\r?\n/g, '\\n')
   const after = text.slice(end, right).replace(/\r?\n/g, '\\n')
   return `${prefix}${before}>>>${mid}<<<${after}${suffix}`
 }
@@ -249,8 +251,8 @@ export function splitCodeSegments(text) {
   return segments
 }
 
-export function maskCodeForGuard(text) {
-  return splitCodeSegments(text).map(part => part.isCode ? part.text.replace(/[^\n]/g, ' ') : part.text).join('')
+export function maskCodeForGuard(text, allowed) {
+  return splitCodeSegments(text).map(part => part.isCode && (!allowed || allowed.has(part.text)) ? part.text.replace(/[^\n]/g, ' ') : part.text).join('')
 }
 
 export function restrictedInput(text) {
@@ -283,7 +285,7 @@ export function findForbiddenChinese(text, limit = 8, { skipCode = true } = {}) 
  * returns exact counts, deduplicated codepoint inventory, and grouped contiguous spans
  * with context snippets so a rejection prompt can pinpoint every violation cleanly.
  */
-export function analyzeForbiddenChinese(text, { charLimit = 16, spanLimit = 8, skipCode = true } = {}) {
+export function analyzeForbiddenChinese(text, { charLimit = 16, spanLimit = 8, skipCode = true, allowedCode } = {}) {
   if (typeof text !== 'string' || !text) {
     return { totalCount: 0, matches: [], uniqueChars: [], spans: [], summary: '' }
   }
@@ -293,7 +295,7 @@ export function analyzeForbiddenChinese(text, { charLimit = 16, spanLimit = 8, s
   let totalCount = 0
   let activeSpan = null
 
-  const target = skipCode ? maskCodeForGuard(text) : text
+  const target = skipCode ? maskCodeForGuard(text, allowedCode) : text
   FORBIDDEN_CHINESE_GLOBAL_RE.lastIndex = 0
   let m
   while ((m = FORBIDDEN_CHINESE_GLOBAL_RE.exec(target)) !== null) {
