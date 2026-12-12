@@ -90,3 +90,25 @@ test('an individually cancelled input leaves the queue before the active input f
   await active
   assert.equal(await kept, 'kept')
 })
+
+test('failover resumes a streaming batch at undelivered IDs without replaying completed work', async () => {
+  const calls = []
+  const coordinator = new TranslatorCoordinator({}, {
+    agyBackend: { async translateBatch(_, emit) {
+      emit('0', '一')
+      throw new Error('quota')
+    } },
+    geminiBackend: {
+      isConfigured: () => true,
+      async translateBatch({ blocks }) {
+        calls.push(blocks)
+        return { items: new Map([['1', '二']]) }
+      },
+    },
+  })
+  const items = []
+  const blocks = [{ id: 'x', englishText: 'first' }, { id: 'y', englishText: 'second' }]
+  await coordinator.translateBatch({ blocks }, undefined, item => items.push(item))
+  assert.deepEqual(calls, [[{ id: '1', englishText: 'second' }]])
+  assert.deepEqual(items, [{ id: 'x', zh: '一' }, { id: 'y', zh: '二' }])
+})

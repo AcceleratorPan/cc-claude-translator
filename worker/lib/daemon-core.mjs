@@ -243,10 +243,17 @@ export class TranslatorCoordinator {
     }
   }
 
-  dispatch(method, req, signal, onDelta) {
+  dispatch(method, req, signal, onDelta, delivered) {
     return this.enqueue((current, lane, conversation) => this.executeWithFailover(
       lane,
-      backend => backend[method]({ ...req, conversation, signal: current }, onDelta),
+      backend => {
+        const request = { ...req, conversation, signal: current }
+        if (delivered?.size) {
+          request.blocks = req.blocks.filter(block => !delivered.has(block.id))
+          if (!request.blocks.length) return { items: [] }
+        }
+        return backend[method](request, onDelta)
+      },
       current,
       method === 'translateOutput' ? () => onDelta?.(null) : undefined,
     ), { priority: method === 'translateInput' ? 0 : method === 'translateQuestions' ? 1 : 2, signal, conversation: req.conversation })
@@ -286,12 +293,12 @@ export class TranslatorCoordinator {
       const tagged = group.map(({ englishText }, index) => ({ id: String(index), englishText }))
       const delivered = new Set()
       const emit = (id, zh) => {
-        const block = group[Number(id)]
+        const block = group[id]
         if (!block || !zh?.trim() || delivered.has(id)) return
         delivered.add(id)
         onItem({ id: block.id, zh })
       }
-      const { items } = await this.dispatch('translateBatch', { ...req, blocks: tagged }, signal, emit)
+      const { items } = await this.dispatch('translateBatch', { ...req, blocks: tagged }, signal, emit, delivered)
       for (const [id, zh] of items) emit(id, zh)
       for (const [index, block] of group.entries()) {
         if (!delivered.has(String(index))) await translateOne(block)
