@@ -70,3 +70,17 @@ test('failed hooks delegate to the host, including session start and exit', asyn
   for (const handler of Object.values(handlers)) assert.equal(typeof handler.catch, 'function')
   assert.equal(handlers['session.end'].catch($, event, next), event)
 })
+
+test('restored opening needs only 32 messages and sparse rounds retry at 4096', async () => {
+  const { $, call, submit } = host()
+  $.store.get = async () => ({ version: 1, opening: [{ text: 'first' }, { text: 'second' }] })
+  const reads = []
+  $.session.messages = async ({ last }) => {
+    reads.push(last)
+    return last === 80 ? Array(80).fill({ role: 'assistant', text: 'tool' }) : []
+  }
+  await call('session.start')
+  await submit('继续')
+  await call('command.run', { command: 'tr', args: '2', origin: composer })
+  assert.deepEqual(reads, [32, 80, 4096])
+})

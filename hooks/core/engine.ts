@@ -141,7 +141,7 @@ function hasContextText(row: { role: string; text: string; toolResults?: readonl
 async function readPromptContext($: $, store: BilingualStore, snapshot?: SessionMessage[]): Promise<ContextEntry[]> {
   const cursor = snapshot ? undefined : store.cursor
   const added = cursor ? await $.session.messages({ after: cursor }).catch(() => undefined) : undefined
-  const rows = Array.isArray(added) ? added : snapshot ?? await $.session.messages({ last: 4096 }).catch(() => [])
+  const rows = Array.isArray(added) ? added : snapshot ?? await $.session.messages({ last: store.opening.length >= 2 ? 32 : 4096 }).catch(() => [])
   if (!Array.isArray(rows)) return []
   if (store.opening.length < 2) {
     rememberOpening(store, rows)
@@ -303,7 +303,12 @@ export async function translateOutputBlock(
 export async function translateRounds($: $, ctx: TranslatorCtx, count: number | 'all'): Promise<string | undefined> {
   const { store, outputEpoch: epoch, inFlightOutputs } = ctx
   const current = () => ctx.store === store && ctx.outputEpoch === epoch
-  const rows = await $.session.messages({ last: 4096 })
+  const last = count === 'all' ? 4096 : Math.min(4096, count * 40)
+  let rows = await $.session.messages({ last })
+  if (typeof count === 'number' && last < 4096 && Array.isArray(rows) && rows.length === last &&
+      rows.filter(row => row.role === 'user' && hasContextText(row)).length < count && current()) {
+    rows = await $.session.messages({ last: 4096 })
+  }
   if (!Array.isArray(rows) || !current()) return
 
   const rounds: BatchBlock[][] = []
