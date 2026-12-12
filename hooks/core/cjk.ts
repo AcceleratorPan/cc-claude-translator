@@ -15,7 +15,7 @@ export function containsForbiddenChinese(text: string): boolean {
   return typeof text === 'string' && FORBIDDEN_CHINESE_RE.test(text)
 }
 
-const fencedCode = /^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$/gm
+const fencedCode = /^[ \t]*(`{3,}(?=[^`\n]*\n)|~{3,}(?!~))[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$/gm
 
 export function splitCodeSegments(text: string) {
   const segments: { isCode: boolean; text: string; start: number; end: number }[] = []
@@ -26,9 +26,8 @@ export function splitCodeSegments(text: string) {
   }
   function inline(end: number) {
     const offset = start
-    for (const match of text.slice(start, end).matchAll(/(`+)(?!`)([^\n]*?[^`\n])\1(?!`)/g)) {
+    for (const match of text.slice(start, end).matchAll(/(?<!`)(`+)(?!`)([^\n]*?[^`\n])\1(?!`)/g)) {
       const index = offset + match.index
-      if (text[index - 1] === '`') continue
       append(index, false)
       append(index + match[0].length, true)
     }

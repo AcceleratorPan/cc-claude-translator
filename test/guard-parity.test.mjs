@@ -20,6 +20,10 @@ test('hook and daemon mask the same code and check the same prose and paths', ()
     ['```\n中文', true],
     ['Fix，keep `a，b`', true],
     ['Keep `"标题"` as is', false],
+    ['````js\n中文\n```', true],
+    ['~~~~js\n中文\n~~~', true],
+    ['```ABC```\n中文\n```', true],
+    ['``unclosed then `中`', false],
     ['``字`', true],
     ['``a`中``', false],
   ]

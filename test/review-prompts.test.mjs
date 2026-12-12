@@ -99,6 +99,7 @@ test('plain drafts use the same action and redline checks as tagged drafts', () 
 import { replaceSimpleForbiddenSymbols, analyzeForbiddenChinese } from '../worker/lib/cjk-guard.mjs'
 
 test('symbol repair and diagnostics preserve code and offsets', () => {
+  assert.equal(replaceSimpleForbiddenSymbols('Fix，`inline`').text, 'Fix, `inline`')
   assert.equal(replaceSimpleForbiddenSymbols('Fix，keep `a，b`').text, 'Fix, keep `a，b`')
   const text = '`😀，中` now 错误'
   const analysis = analyzeForbiddenChinese(text)

@@ -166,7 +166,7 @@ export function replaceSimpleForbiddenSymbols(text, { skipCode = true } = {}) {
       }
 
       const prevOut = out.length > 0 ? out[out.length - 1] : ''
-      const rawNext = i + 1 < chars.length ? chars[i + 1] : ''
+      const rawNext = chars[i + 1] ?? text[part.end] ?? ''
       const nextResolved = rawNext ? getSimpleSymbolSpec(rawNext)?.ascii?.[0] ?? rawNext : ''
 
       let piece = spec.ascii
@@ -223,7 +223,7 @@ export function containsForbiddenChinese(text) {
   return typeof text === 'string' && FORBIDDEN_CHINESE_RE.test(text)
 }
 
-const fencedCode = /^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$/gm
+const fencedCode = /^[ \t]*(`{3,}(?=[^`\n]*\n)|~{3,}(?!~))[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$/gm
 
 export function splitCodeSegments(text) {
   const segments = []
@@ -234,9 +234,8 @@ export function splitCodeSegments(text) {
   }
   function inline(end) {
     const offset = start
-    for (const match of text.slice(start, end).matchAll(/(`+)(?!`)([^\n]*?[^`\n])\1(?!`)/g)) {
+    for (const match of text.slice(start, end).matchAll(/(?<!`)(`+)(?!`)([^\n]*?[^`\n])\1(?!`)/g)) {
       const index = offset + match.index
-      if (text[index - 1] === '`') continue
       append(index, false)
       append(index + match[0].length, true)
     }
