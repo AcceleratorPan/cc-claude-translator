@@ -273,7 +273,7 @@ export class GeminiApiBackend {
       this.conversation = conversation
       this.resetHistory()
     }
-    const entries = conversation.observe(context, summaryId)
+    const entries = conversation.observe(context, summaryId, this.name)
     if (conversation.rotate) this.resetHistory()
     const { seed, delta, ids } = conversation.prepare(entries, req)
     const seedMessage = this.seed ?? message('user', seed)
@@ -292,10 +292,11 @@ export class GeminiApiBackend {
       return response
     })
     signal?.throwIfAborted()
+    // Output requests retain the seed but neither the delta nor the reply in REST history.
+    conversation.delivered(result.translatedOutputs && this.seed ? [] : ids)
     this.seed ??= seedMessage
-    conversation.delivered(ids)
     if (result.translatedOutputs) {
-      for (const text of result.translatedOutputs) conversation.deliveredText('assistant', text)
+      for (const text of result.translatedOutputs) conversation.deliveredText('assistant', text, false)
     } else {
       if (result.english) conversation.deliveredText('user', result.english)
       for (const entry of [contents[0], contents.at(-1)]) {

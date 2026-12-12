@@ -89,3 +89,51 @@ test('agy reuses option IDs and skips matching settings on rotated sessions', as
   assert.equal(blank.getStatus().model, agyModel)
   assert.deepEqual(calls, ['m', 'e'])
 })
+
+test('Gemini retains assistant context and intervening deltas without replaying translations', async () => {
+  const api = new GeminiApiBackend()
+  let sent
+  api.callGenerate = async ({ contents }) => {
+    sent = JSON.stringify(contents)
+    return { text: '{"english":"Use the first option."}' }
+  }
+  await api.translateOutput({ englishText: 'Initial message' })
+  const context = [{ role: 'user', text: 'Compare both options' }]
+  const reply = 'Option A: patch. Option B: revert.'
+  await api.translateOutput({ englishText: reply, context })
+  assert.equal(api.history.length, 0)
+  await api.translateInput({ text: '选第一个', context: [...context, { role: 'assistant', text: reply }] })
+  assert.ok(sent.includes(reply) && sent.includes(context[0].text))
+  assert.ok(!sent.includes('Use the first option.'))
+})
+
+test('a provider change seeds the destination with recent context in both directions', async () => {
+  const { TranslatorCoordinator } = await import('../worker/lib/daemon-core.mjs')
+  const agy = new AgyBackend()
+  const api = new GeminiApiBackend({ geminiApiKey: 'mock' })
+  const coordinator = new TranslatorCoordinator({}, { agyBackend: agy, geminiBackend: api })
+  const conversation = coordinator.conversationFor({ conversationId: 's' })
+  let quota = true
+  let agyPrompt, apiPrompt
+  agy.runTurn = async blocks => {
+    agy.sessionId = 'active'
+    if (!blocks) return {}
+    if (quota) throw new Error('quota')
+    agyPrompt = blocks[0].text
+    return { rawText: 'Next step.' }
+  }
+  api.callGenerate = async ({ contents }) => {
+    apiPrompt = JSON.stringify(contents)
+    return { text: '{"english":"Compare A and B."}' }
+  }
+  await coordinator.prime({ conversation })
+  await coordinator.translateInput({ conversation, text: '比较', context: [{ role: 'user', opening: true, text: 'Opening' }] })
+  quota = false
+  coordinator.retryAgyAt = 1
+  await coordinator.translateInput({ conversation, text: '继续' })
+  assert.ok(agyPrompt.startsWith(SESSION_PRIMER))
+  assert.ok(agyPrompt.includes('Opening') && agyPrompt.includes('Compare A and B.'))
+  quota = true
+  await coordinator.translateInput({ conversation, text: '再比较一次' })
+  assert.ok(apiPrompt.includes('Next step.'))
+})

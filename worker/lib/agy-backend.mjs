@@ -278,7 +278,7 @@ export class AgyBackend {
       this.conversation = conversation
       conversation.resetWindow()
     }
-    const entries = conversation.observe(context, summaryId)
+    const entries = conversation.observe(context, summaryId, this.name)
     if (conversation.rotate) {
       await this.closeSession()
       conversation.resetWindow()

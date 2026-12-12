@@ -37,7 +37,9 @@ export class ConversationContext {
     if (this.ring.length > 40) this.ring.shift()
   }
 
-  observe(context = [], summaryId) {
+  observe(context = [], summaryId, backend) {
+    if (this.backend && this.backend !== backend) this.rotate = true
+    this.backend = backend
     const entries = new Map()
     const summary = context.find(row => row?.role === 'summary' && row.text?.trim())
     if (summary) summaryId ??= summary.id || 's:' + hashText(summary.text)
@@ -96,9 +98,9 @@ export class ConversationContext {
     for (const id of ids) this.fed.add(id)
   }
 
-  deliveredText(role, text) {
+  deliveredText(role, text, replayed = true) {
     const id = hashText(text)
-    this.fed.add(id)
+    if (replayed) this.fed.add(id)
     this.remember({ id, role, text: excerpt(text) })
     return id
   }
