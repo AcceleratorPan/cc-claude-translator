@@ -52,6 +52,7 @@ export class DaemonRequestError extends Error {
 
 export type DaemonState = {
   options: TranslatorOptions
+  onFailover: ($: $, info: FailoverInfo) => void
   socket?: { path: string; authorization: string }
   readyPromise?: Promise<NonNullable<DaemonState['socket']>>
   stream?: ReturnType<$['process']['spawn']>
@@ -59,8 +60,8 @@ export type DaemonState = {
   lastStderr: string
 }
 
-export function createDaemonState(options: TranslatorOptions): DaemonState {
-  return { options, stopped: false, lastStderr: '' }
+export function createDaemonState(options: TranslatorOptions, onFailover: DaemonState['onFailover']): DaemonState {
+  return { options, onFailover, stopped: false, lastStderr: '' }
 }
 
 export type ConversationRequest = {
@@ -99,13 +100,13 @@ async function daemonEnsureStarted($: $, daemon: DaemonState) {
   if (daemon.stopped) throw new DaemonRequestError('Translator daemon is stopped', 503, 'DAEMON_STOPPED')
   if (daemon.readyPromise) return daemon.readyPromise
 
-  daemon.readyPromise = (async () => {
+  async function start() {
     const [{ socketPath, tempDir }, envApiKey, hookEnv] = await Promise.all([
       allocateSocketPath($),
       daemon.options.geminiApiKey || $.env.get('GEMINI_API_KEY').catch(() => undefined),
       $.process.hookEnv().catch(() => undefined),
     ])
-    if (daemon.stopped) throw new DaemonRequestError('Translator daemon is stopped', 503, 'DAEMON_STOPPED')
+    if (daemon.stopped || daemon.readyPromise !== starting) throw new DaemonRequestError('Translator daemon is stopped', 503, 'DAEMON_STOPPED')
     const token = crypto.randomUUID()
     const socket = { path: socketPath, authorization: `Bearer ${token}` }
     const initPayload = {
@@ -175,6 +176,8 @@ async function daemonEnsureStarted($: $, daemon: DaemonState) {
             }
             if (ev.type === 'ready') {
               settleOk()
+            } else if (ev.type === 'failover' && daemon.stream === proc) {
+              daemon.onFailover($, ev as FailoverInfo)
             } else if (ev.type === 'error') {
               settleErr(new DaemonRequestError(String(ev.message ?? 'translator daemon failed to start'), 500, 'DAEMON_START_FAILED'))
             }
@@ -207,9 +210,10 @@ async function daemonEnsureStarted($: $, daemon: DaemonState) {
     } finally {
       timer.abort()
     }
-  })()
+  }
 
-  const starting = daemon.readyPromise
+  const starting = start()
+  daemon.readyPromise = starting
   try {
     return await starting
   } catch (err) {

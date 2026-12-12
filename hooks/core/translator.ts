@@ -213,7 +213,7 @@ export const registerTranslator = (
     autoTranslate: false,
     submitChain: Promise.resolve(),
     inputAbort: new AbortController(),
-    daemon: createDaemonState(options),
+    daemon: createDaemonState(options, ($, info) => notifyFailover($, ctx, info)),
     inFlightOutputs: new Map(),
     inFlightQuestions: new Set(),
     failoverNotifiedAt: 0,
@@ -221,6 +221,7 @@ export const registerTranslator = (
 
   on('session.start', async ($, e, next) => {
     ctx.daemon.stopped = false
+    const generation = ctx.generation
     if (!commandRegistered) {
       commandRegistered = true
       await $.command.register({
@@ -232,9 +233,9 @@ export const registerTranslator = (
       }).catch(() => { commandRegistered = false })
     }
     const id = await $.session.id().catch(() => '')
-    if (id) {
+    if (id && generation === ctx.generation) {
       await beginConversation($, ctx, id, { restore: true })
-      if (options.prewarm === 'on' && (options.englishPolicy !== 'passthrough' || ctx.autoTranslate)) {
+      if (id === ctx.conversationId && options.prewarm === 'on' && (options.englishPolicy !== 'passthrough' || ctx.autoTranslate)) {
         void daemonPrime($, ctx.daemon, { conversationId: id, generation: ctx.generation }).catch(() => undefined)
       }
     }

@@ -320,3 +320,49 @@ test('manual translation of a recent turn cannot replace the conversation openin
   await submit('继续')
   assert.deepEqual(requests[0].context.filter(row => row.opening).map(row => row.text), ['row 0', 'row 2'])
 })
+
+test('a slow restore cannot prime the previous session with a new generation', async () => {
+  const { $, call, submit, requests } = host()
+  const restore = Promise.withResolvers()
+  $.store.get = async key => key === 'session:s' ? restore.promise : undefined
+  const first = call('session.start')
+  await tick()
+  await call('session.load', { id: 'new' })
+  await submit('继续')
+  restore.resolve()
+  await first
+  await tick()
+  assert.deepEqual(requests.map(r => r.conversationId), ['new'])
+})
+
+test('an invalidated daemon startup cannot replace the new process after logout', async () => {
+  const { $, call, starts, requests } = host()
+  const env = Promise.withResolvers()
+  $.env.get = async () => env.promise
+  await call('session.start')
+  await call('session.end', { reason: 'logout' })
+  $.env.get = async () => undefined
+  await call('session.start')
+  await tick()
+  env.resolve()
+  await tick()
+  assert.equal(starts.length, 1)
+  assert.deepEqual(requests.map(r => r.generation), [3])
+})
+
+test('failover during prime or batch is visible immediately and reported only once', async () => {
+  const { $, call, submit } = host()
+  const toasts = []
+  $.ui.toast = text => toasts.push(text)
+  const failover = { from: 'agy', to: 'gemini-api', reason: 'quota', at: 12 }
+  $.process.spawn = async function* () {
+    yield { stream: 'stdout', text: '{"type":"ready"}\n' + JSON.stringify({ type: 'failover', ...failover }) + '\n' }
+    await new Promise(() => {})
+  }
+  $.http.fetch = async () => ({ ok: true, text: JSON.stringify({ english: 'Continue', failover }) })
+  await call('session.start')
+  await tick()
+  assert.match(toasts[0], /switched to Gemini/)
+  await submit('继续')
+  assert.equal(toasts.length, 1)
+})
