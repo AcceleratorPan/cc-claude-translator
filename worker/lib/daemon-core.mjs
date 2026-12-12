@@ -82,20 +82,20 @@ export class TranslatorCoordinator {
     }
   }
 
-  enqueue(task, { priority = false, signal, conversation } = {}) {
+  enqueue(task, { priority = 2, signal, conversation } = {}) {
     if (this.closed) return Promise.reject(new Error('translator daemon is shutting down'))
     if (conversation?.closed) return Promise.reject(staleConversation())
     let lane = this.main
-    // Keep a single warm session until an input overlaps an output. Never replay a paid turn.
-    if (priority && (lane.active?.priority === false || this.parallel?.active || this.parallel?.queue.length)) {
+    // Keep a single warm session until input or a question overlaps an output. Never replay a paid turn.
+    if (priority < 2 && lane.active?.priority === 2) {
       lane = this.parallel ??= createLane({ ...this.config, agyCwd: undefined })
       if (conversation) conversation = conversation.parallel ??= new ConversationContext(conversation.id, this.config)
     }
     return new Promise((resolve, reject) => {
       const item = { task, resolve, reject, priority, signal, conversation }
-      const firstBackground = priority ? lane.queue.findIndex(pending => !pending.priority) : -1
-      if (firstBackground === -1) lane.queue.push(item)
-      else lane.queue.splice(firstBackground, 0, item)
+      const firstLowerPriority = lane.queue.findIndex(pending => pending.priority > priority)
+      if (firstLowerPriority === -1) lane.queue.push(item)
+      else lane.queue.splice(firstLowerPriority, 0, item)
       void this.drain(lane)
     })
   }
@@ -216,7 +216,7 @@ export class TranslatorCoordinator {
       backend => backend[method]({ ...req, conversation, signal: current }, onDelta),
       current,
       method === 'translateOutput' ? () => onDelta?.(null) : undefined,
-    ), { priority: method === 'translateInput', signal, conversation: req.conversation })
+    ), { priority: method === 'translateInput' ? 0 : method === 'translateQuestions' ? 1 : 2, signal, conversation: req.conversation })
   }
 
   translateInput(req, signal) {
@@ -285,9 +285,9 @@ export class TranslatorCoordinator {
 
   cancel(scope = 'all') {
     for (const lane of this.lanes) {
-      if (scope === 'all' || !lane.active?.priority) lane.active?.abort()
+      if (scope === 'all' || lane.active?.priority === 2) lane.active?.abort()
       lane.queue = lane.queue.filter(item => {
-        if (scope === 'output' && item.priority) return true
+        if (scope === 'output' && item.priority < 2) return true
         item.reject(cancellation())
         return false
       })

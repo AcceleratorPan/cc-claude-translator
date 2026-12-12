@@ -10,9 +10,9 @@ test('output cancellation preserves active and queued priority work', async () =
   let finishInput
   let backendCancels = 0
   const coordinator = new TranslatorCoordinator({}, { agyBackend: { cancel: () => backendCancels++ } })
-  const input = coordinator.enqueue(() => new Promise(resolve => { finishInput = resolve }), { priority: true })
+  const input = coordinator.enqueue(() => new Promise(resolve => { finishInput = resolve }), { priority: 0 })
   const output = coordinator.enqueue(() => assert.fail('cancelled output started'))
-  const nextInput = coordinator.enqueue(() => 'queued input', { priority: true })
+  const nextInput = coordinator.enqueue(() => 'queued input', { priority: 0 })
   coordinator.cancel('output')
   await assert.rejects(output, { errorCode: 'CANCELLED' })
   finishInput('active input')
@@ -50,7 +50,7 @@ test('inputs run in order alongside a single uninterrupted output', async () => 
     runs.push(i)
     await Promise.resolve()
     runs.push(-i)
-  }, { priority: true, conversation }))
+  }, { priority: 0, conversation }))
   await Promise.all(inputs)
   assert.deepEqual(runs, ['output', 1, -1, 2, -2, 3, -3])
   finish()
