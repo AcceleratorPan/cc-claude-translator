@@ -206,6 +206,7 @@ export const registerTranslator = (
     outputPumpRunning: false,
     autoTranslate: false,
     submitChain: Promise.resolve(),
+    inputAbort: new AbortController(),
     daemon: createDaemonState(options),
     inFlightOutputs: new Map(),
     inFlightQuestions: new Set(),
@@ -273,7 +274,7 @@ export const registerTranslator = (
       try {
         const timer = new AbortController()
         const refined = await Promise.race([
-          translateToStrictEnglish($, ctx, rawText, 'prompt'),
+          translateToStrictEnglish($, ctx, rawText, 'prompt', undefined, timer.signal),
           $.clock.sleep(95_000, { signal: timer.signal }).then(() => { throw new Error('Input processing timed out') }),
         ]).finally(() => timer.abort())
         if (gen !== ctx.generation) throw new StaleError()
@@ -611,6 +612,7 @@ export const registerTranslator = (
     const budget = typeof next.budget === 'number' ? next.budget : 1_000
     const { store, conversationId, generation } = ctx
     forceStopOutputs(ctx)
+    ctx.inputAbort.abort(new StaleError())
     ctx.generation++
     ctx.conversationId = ''
     ctx.inputStatus = undefined

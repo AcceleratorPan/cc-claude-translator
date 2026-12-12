@@ -223,15 +223,18 @@ async function daemonRequestJson<T>(
   daemon: DaemonState,
   method: 'GET' | 'POST',
   route: string,
-  body?: unknown,
+  body?: object,
   timeoutMs = 90_000,
+  onRequest?: (requestId: string) => void,
 ): Promise<T> {
   const deadline = Date.now() + timeoutMs
   const { path: socketPath, authorization } = await daemonEnsureStarted($, daemon)
+  const requestId = crypto.randomUUID()
+  onRequest?.(requestId)
   const res = await $.http.fetch(`http://translator${route}`, {
     method,
     headers: { authorization, ...(body !== undefined && { 'content-type': 'application/json' }) },
-    body: body !== undefined ? JSON.stringify(body) : undefined,
+    body: body !== undefined ? JSON.stringify({ ...body, requestId }) : undefined,
     socketPath,
     timeoutMs: Math.max(1, deadline - Date.now()),
   })
@@ -260,8 +263,9 @@ export function daemonTranslateInput(
     englishPolicy: EnglishPolicy
   },
   timeoutMs = 95_000,
+  onRequest?: (requestId: string) => void,
 ): Promise<TranslateInputResponse> {
-  return daemonRequestJson<TranslateInputResponse>($, daemon, 'POST', '/translate-input', params, timeoutMs)
+  return daemonRequestJson<TranslateInputResponse>($, daemon, 'POST', '/translate-input', params, timeoutMs, onRequest)
 }
 
 export function daemonTranslateOutput(
@@ -277,14 +281,14 @@ export function daemonTranslateOutput(
 }
 
 async function* daemonEvents(
-  $: $, daemon: DaemonState, route: string, body: unknown, timeoutMs: number,
+  $: $, daemon: DaemonState, route: string, body: object, timeoutMs: number,
 ) {
   const deadline = Date.now() + timeoutMs
   const { path: socketPath, authorization } = await daemonEnsureStarted($, daemon)
   const feed = $.http.stream(`http://translator${route}`, {
     method: 'POST',
     headers: { authorization, 'content-type': 'application/json' },
-    body: JSON.stringify(body),
+    body: JSON.stringify({ ...body, requestId: crypto.randomUUID() }),
     socketPath,
     timeoutMs: Math.max(1, deadline - Date.now()),
   })
@@ -377,6 +381,10 @@ async function daemonControl(
     socketPath: socket.path,
     timeoutMs,
   }).catch(() => undefined)
+}
+
+export function daemonCancelRequest($: $, daemon: DaemonState, requestId: string) {
+  return daemonControl($, daemon.socket, '/cancel', { requestId }, 2_000)
 }
 
 export async function daemonCancel($: $, daemon: DaemonState, scope: 'output' | 'all' = 'output') {

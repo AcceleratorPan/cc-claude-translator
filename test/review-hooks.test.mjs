@@ -195,3 +195,27 @@ test('session start prewarms without a translation unless disabled or passthroug
     assert.deepEqual(requests.map(r => r.route), Object.keys(options).length ? [] : ['/prime'])
   }
 })
+
+test('timeout and session changes cancel the exact in-flight input', async () => {
+  for (const event of ['timeout', 'switch']) {
+    const { $, call, submit, requests } = host({ prewarm: 'off' })
+    const timeout = Promise.withResolvers()
+    const response = Promise.withResolvers()
+    $.clock.sleep = ms => ms === 95_000 ? timeout.promise : new Promise(() => {})
+    const fetch = $.http.fetch
+    $.http.fetch = (url, options) => {
+      const res = fetch(url, options)
+      return url.endsWith('/translate-input') ? response.promise : res
+    }
+    await call('session.start')
+    const pending = submit('输入')
+    await tick()
+    if (event === 'timeout') timeout.resolve()
+    else await call('session.load', { id: 'new' })
+    await tick()
+    assert.ok(requests[0].requestId)
+    assert.deepEqual(requests[1], { route: '/cancel', requestId: requests[0].requestId })
+    response.resolve({ ok: true, text: '{"english":"late"}' })
+    assert.ok((await pending).drop)
+  }
+})

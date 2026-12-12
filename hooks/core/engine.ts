@@ -9,6 +9,7 @@ import {
 } from './cjk'
 import {
   DaemonRequestError,
+  daemonCancelRequest,
   daemonTranslateInput,
   daemonTranslateOutput,
   daemonTranslateOutputBatch,
@@ -48,6 +49,7 @@ export type TranslatorCtx = {
   activeOutputStep?: { epoch: number }
   autoTranslate: boolean
   submitChain: Promise<unknown>
+  inputAbort: AbortController
   preview?: PreviewSession
   knownFullscreen?: boolean
   daemon: DaemonState
@@ -98,6 +100,8 @@ export async function beginConversation(
   const keepAuto = !!rewind && ctx.autoTranslate
   forceStopOutputs(ctx)
   ctx.autoTranslate = keepAuto
+  ctx.inputAbort.abort(new StaleError())
+  ctx.inputAbort = new AbortController()
   ctx.generation++
   const store = rewind ? ctx.store : new BilingualStore()
   store.cursor = undefined
@@ -201,6 +205,7 @@ export async function translateToStrictEnglish(
   text: string,
   kind: InputKind,
   snapshot?: ConversationRequest,
+  timeout?: AbortSignal,
 ): Promise<{
   english: string
   action: 'translated' | 'polished' | 'unchanged'
@@ -209,20 +214,31 @@ export async function translateToStrictEnglish(
   model: string
 }> {
   const gen = ctx.generation
+  const signal = timeout ? AbortSignal.any([ctx.inputAbort.signal, timeout]) : ctx.inputAbort.signal
   const deadline = Date.now() + 95_000
   const request = snapshot ?? await conversationRequest($, ctx)
   if (request.generation !== ctx.generation) throw new StaleError()
   const remaining = deadline - Date.now()
   if (remaining <= 0) throw new DaemonRequestError('Input translation timed out', 504, 'TRANSLATION_TIMEOUT')
+  let requestId: string | undefined
+  const cancel = () => {
+    if (requestId) void daemonCancelRequest($, ctx.daemon, requestId)
+  }
   const res = await daemonTranslateInput($, ctx.daemon, {
     ...request,
     text,
     kind,
     englishPolicy: ctx.options.englishPolicy,
-  }, remaining).catch(err => {
+  }, remaining, id => {
+    signal.throwIfAborted()
+    requestId = id
+    signal.addEventListener('abort', cancel, { once: true })
+  }).catch(err => {
+    if (!signal.aborted && !(err instanceof DaemonRequestError)) cancel()
     if (gen !== ctx.generation) throw new StaleError()
     throw err
-  })
+  }).finally(() => signal.removeEventListener('abort', cancel))
+  signal.throwIfAborted()
   if (gen !== ctx.generation) throw new StaleError()
   notifyFailover($, ctx, res.failover)
   const english = assertZeroChineseOrThrow(res.english)

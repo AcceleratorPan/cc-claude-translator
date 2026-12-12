@@ -43,6 +43,7 @@ async function main() {
     onEvent: event => emit(event),
   })
 
+  const requests = new Map()
   let server
   let shuttingDown = false
   const shutdown = async (exitCode = 0) => {
@@ -71,7 +72,8 @@ async function main() {
     }
 
     if (url === '/cancel' && method === 'POST') {
-      coordinator.cancel(data?.scope === 'all' ? 'all' : 'output')
+      if (data?.requestId) requests.get(data.requestId)?.abort()
+      else coordinator.cancel(data?.scope === 'all' ? 'all' : 'output')
       return reply(200, { ok: true })
     }
 
@@ -107,32 +109,42 @@ async function main() {
       return reply(err?.httpStatus ?? 500, errorBody(err))
     }
 
-    if (url === '/translate-output-batch' || (url === '/translate-output' && req.stream)) {
-      stream.start(200)
-      try {
-        if (url === '/translate-output-batch') {
-          await coordinator.translateBatch(req, signal, item => stream.write({ type: 'item', ...item }))
-          stream.end({ type: 'done' })
-        } else {
-          const result = await coordinator.translateOutput(req, signal, delta => {
-            stream.write(delta === null ? { type: 'reset' } : { type: 'delta', text: delta })
-          })
-          stream.end({ type: 'done', ok: true, ...result })
-        }
-      } catch (err) {
-        stream.end({ type: 'error', ...errorBody(err) })
-      }
-      return
+    const { requestId } = req
+    if (requestId) {
+      const controller = new AbortController()
+      requests.set(requestId, controller)
+      signal = AbortSignal.any([signal, controller.signal])
     }
-
     try {
-      const result = url === '/translate-input' ? await coordinator.translateInput(req, signal)
-        : url === '/translate-questions' ? await coordinator.translateQuestions(req, signal)
-        : url === '/prime' ? await coordinator.prime(req, signal)
-        : await coordinator.translateOutput(req, signal)
-      return reply(200, { ok: true, ...result })
-    } catch (err) {
-      return reply(err?.httpStatus ?? 500, errorBody(err))
+      if (url === '/translate-output-batch' || (url === '/translate-output' && req.stream)) {
+        stream.start(200)
+        try {
+          if (url === '/translate-output-batch') {
+            await coordinator.translateBatch(req, signal, item => stream.write({ type: 'item', ...item }))
+            stream.end({ type: 'done' })
+          } else {
+            const result = await coordinator.translateOutput(req, signal, delta => {
+              stream.write(delta === null ? { type: 'reset' } : { type: 'delta', text: delta })
+            })
+            stream.end({ type: 'done', ok: true, ...result })
+          }
+        } catch (err) {
+          stream.end({ type: 'error', ...errorBody(err) })
+        }
+        return
+      }
+
+      try {
+        const result = url === '/translate-input' ? await coordinator.translateInput(req, signal)
+          : url === '/translate-questions' ? await coordinator.translateQuestions(req, signal)
+          : url === '/prime' ? await coordinator.prime(req, signal)
+          : await coordinator.translateOutput(req, signal)
+        return reply(200, { ok: true, ...result })
+      } catch (err) {
+        return reply(err?.httpStatus ?? 500, errorBody(err))
+      }
+    } finally {
+      if (requestId) requests.delete(requestId)
     }
   })
 
