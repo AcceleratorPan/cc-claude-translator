@@ -1,35 +1,43 @@
 import { hashText } from './cjk-guard.mjs'
 import { AgyBackend } from './agy-backend.mjs'
-import { ConversationContext } from './conversation.mjs'
-import { classifyError, protocolError } from './errors.mjs'
+import { ConversationContext, addTokens } from './conversation.mjs'
+import { classifyError, httpError, protocolError } from './errors.mjs'
 import { GeminiApiBackend } from './gemini-api-backend.mjs'
 
 const AGY_RETRY_MS = 15 * 60_000
 const outputMethods = new Set(['translateOutput', 'translateBatch'])
+const CLASSIFIED_HTTP = {
+  auth: [401, 'AUTH_REQUIRED'],
+  quota: [429, 'QUOTA_EXHAUSTED'],
+  cancelled: [499, 'CANCELLED'],
+  config: [400, 'CONFIG_ERROR'],
+}
 
 function noFallback(retryAt) {
   const seconds = Math.max(0, Math.ceil((retryAt - Date.now()) / 1000))
-  return Object.assign(new Error(
-    'AGY quota exhausted and no Gemini API key is configured. Retry in ' + seconds + 's.'
-  ), { httpStatus: 429, errorCode: 'QUOTA_EXHAUSTED_NO_FALLBACK' })
+  return httpError(
+    'AGY quota exhausted and no Gemini API key is configured. Retry in ' + seconds + 's.',
+    429,
+    'QUOTA_EXHAUSTED_NO_FALLBACK',
+  )
 }
 
 function cancellation() {
-  return Object.assign(new Error('Translation cancelled'), { httpStatus: 499, errorCode: 'CANCELLED' })
+  return httpError('Translation cancelled', 499, 'CANCELLED')
 }
 
 function staleConversation() {
-  return Object.assign(new Error('The conversation has changed'), { httpStatus: 409, errorCode: 'STALE_CONVERSATION' })
+  return httpError('The conversation has changed', 409, 'STALE_CONVERSATION')
 }
 
 function createLane(config, agy = config.backend === 'agy' ? new AgyBackend(config) : null, gemini = new GeminiApiBackend(config)) {
-  return { agy, gemini, queue: [], running: false, active: null, pendingClose: false, lastUsedAt: Date.now(), idleTimer: null }
+  return { agy, gemini, queue: [], running: false, active: null, pendingClose: false, idleTimer: null }
 }
 
 function addUsage(status, other) {
   if (!other) return
   status.turns += other.turns
-  for (const name in status.usage) status.usage[name] += other.usage[name]
+  addTokens(status.usage, other.usage)
   const { inputTokens, cachedReadTokens } = status.usage
   if (status.backend === 'gemini-api') status.cacheHitPercent = inputTokens ? Math.round(100 * cachedReadTokens / inputTokens) : 0
 }
@@ -40,16 +48,13 @@ export class TranslatorCoordinator {
       backend: config.backend === 'gemini-api' ? 'gemini-api' : 'agy',
       englishPolicy: config.englishPolicy || 'polish',
       agyModel: config.agyModel ?? 'gemini-4-hydrogen-medium',
-      agyEffort: config.agyEffort ?? 'inherit',
-      agyPath: config.agyPath || 'agy',
       agyCwd: config.agyCwd,
       socketPath: config.socketPath,
       rotateChars: config.rotateChars,
       rotateInputTokens: Number(process.env.CC_SD_ROTATE_TOKENS) || config.rotateInputTokens,
       geminiApiKey: config.geminiApiKey || '',
       geminiThinkingBudget: config.geminiThinkingBudget,
-      geminiModel: config.geminiModel || 'gemini-2.5-flash',
-      geminiBaseUrl: config.geminiBaseUrl || 'https://generativelanguage.googleapis.com',
+      geminiModel: config.geminiModel,
     }
     this.onEvent = onEvent ?? (() => {})
     this.main = createLane(this.config, agyBackend, geminiBackend)
@@ -70,7 +75,7 @@ export class TranslatorCoordinator {
 
   conversationFor({ conversationId, generation = 0 }) {
     if (typeof conversationId !== 'string' || !conversationId) {
-      throw Object.assign(new Error('conversationId is required'), { httpStatus: 400, errorCode: 'CONVERSATION_REQUIRED' })
+      throw httpError('conversationId is required', 400, 'CONVERSATION_REQUIRED')
     }
     const closedGeneration = this.closedIds.get(conversationId)
     if (closedGeneration !== undefined && generation <= closedGeneration) {
@@ -115,7 +120,8 @@ export class TranslatorCoordinator {
     clearTimeout(lane.idleTimer)
     return new Promise((resolve, reject) => {
       const abortQueued = () => {
-        lane.queue.splice(lane.queue.indexOf(item), 1)
+        const idx = lane.queue.indexOf(item)
+        if (idx >= 0) lane.queue.splice(idx, 1)
         reject(cancellation())
       }
       const item = { task, method, requestId, displayOnly, resolve, reject, priority, signal, conversation, abortQueued }
@@ -161,7 +167,6 @@ export class TranslatorCoordinator {
       }
     } finally {
       lane.running = false
-      lane.lastUsedAt = Date.now()
       if (lane === this.parallel && !lane.queue.length && !this.closed) {
         clearTimeout(lane.idleTimer)
         lane.idleTimer = setTimeout(async () => {
@@ -229,36 +234,10 @@ export class TranslatorCoordinator {
           return this.executeWithFailover(lane, runOnBackend, signal)
         }
       }
-      if (classified.kind === 'auth') {
-        throw Object.assign(new Error(classified.message), {
-          httpStatus: 401,
-          errorCode: 'AUTH_REQUIRED',
-          classified,
-        })
-      }
-      if (classified.kind === 'quota') {
-        throw Object.assign(new Error(classified.message), {
-          httpStatus: 429,
-          errorCode: 'QUOTA_EXHAUSTED',
-          classified,
-        })
-      }
-      if (classified.kind === 'cancelled') {
-        throw Object.assign(new Error(classified.message), {
-          httpStatus: 499,
-          errorCode: 'CANCELLED',
-          classified,
-        })
-      }
-      if (classified.kind === 'config') {
-        throw Object.assign(new Error(classified.message), { httpStatus: 400, errorCode: 'CONFIG_ERROR', classified })
-      }
+      const mapped = CLASSIFIED_HTTP[classified.kind]
+      if (mapped) throw httpError(classified.message, mapped[0], mapped[1], { classified })
       if (err?.errorCode === 'RED_LINE_CJK_REMAINING') throw Object.assign(err, { httpStatus: 422 })
-      throw Object.assign(new Error(classified.message), {
-        httpStatus: 500,
-        errorCode: err?.errorCode || 'TRANSLATION_FAILED',
-        classified,
-      })
+      throw httpError(classified.message, 500, err?.errorCode || 'TRANSLATION_FAILED', { classified })
     } finally {
       if (recovering) this.probing = false
     }

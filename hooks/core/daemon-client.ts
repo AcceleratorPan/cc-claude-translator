@@ -3,7 +3,6 @@ import type {
   $,
   BackendName,
   ContextEntry,
-  DaemonStatus,
   EnglishPolicy,
   FailoverInfo,
   InputKind,
@@ -78,6 +77,8 @@ export type ConversationRequest = {
   ephemeral?: boolean
 }
 
+const textEncoder = new TextEncoder()
+
 function randomName(length: number) {
   return crypto.randomUUID().replace(/-/g, '').slice(0, length)
 }
@@ -91,13 +92,13 @@ async function allocateSocketPath($: $) {
   const tempDir = tmp || '/tmp'
   const candidate = `${config || `${home}/.claude`}/.rt/${randomName(8)}/s`
   const fallback = `${tempDir}/${randomName(12)}/s`
-  const socketPath = (config || home) && new TextEncoder().encode(candidate).length <= 103
+  const socketPath = (config || home) && textEncoder.encode(candidate).length <= 103
     ? candidate
-    : new TextEncoder().encode(fallback).length <= 103 ? fallback : `/tmp/${randomName(12)}/s`
+    : textEncoder.encode(fallback).length <= 103 ? fallback : `/tmp/${randomName(12)}/s`
   return { socketPath, tempDir }
 }
 
-export function daemonReset(daemon: DaemonState) {
+function daemonReset(daemon: DaemonState) {
   daemon.socket = undefined
   daemon.readyPromise = undefined
   daemon.stream = undefined
@@ -123,12 +124,9 @@ async function daemonEnsureStarted($: $, daemon: DaemonState) {
         backend: daemon.options.backend,
         englishPolicy: daemon.options.englishPolicy,
         agyModel: daemon.options.agyModel,
-        agyEffort: daemon.options.agyEffort,
-        agyPath: daemon.options.agyPath,
         agyCwd: hookEnv?.CLAUDE_PLUGIN_DATA ? `${hookEnv.CLAUDE_PLUGIN_DATA}/w/${socketPath.split('/').at(-2)}` : `${tempDir}/${randomName(12)}`,
         geminiApiKey: daemon.options.geminiApiKey || envApiKey || '',
         geminiModel: daemon.options.geminiModel,
-        geminiBaseUrl: daemon.options.geminiBaseUrl,
       },
     }
 
@@ -225,31 +223,37 @@ async function daemonEnsureStarted($: $, daemon: DaemonState) {
   }
 }
 
+function postInit(socket: NonNullable<DaemonState['socket']>, body: unknown, timeoutMs: number) {
+  return {
+    method: 'POST' as const,
+    headers: { authorization: socket.authorization, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    socketPath: socket.path,
+    timeoutMs,
+  }
+}
+
 async function daemonRequestJson<T>(
   $: $,
   daemon: DaemonState,
-  method: 'GET' | 'POST',
   route: string,
-  body?: object,
+  body: object,
   timeoutMs = 90_000,
   signal?: AbortSignal,
 ): Promise<T> {
   const deadline = Date.now() + timeoutMs
-  const { path: socketPath, authorization } = await daemonEnsureStarted($, daemon)
+  const socket = await daemonEnsureStarted($, daemon)
   const requestId = crypto.randomUUID()
   signal?.throwIfAborted()
   const cancel = () => {
-    const body = route === '/prime' ? { queuedPrimeId: requestId } : { requestId }
-    void daemonControl($, daemon.socket, '/cancel', body, 2_000)
+    const payload = route === '/prime' ? { queuedPrimeId: requestId } : { requestId }
+    void daemonControl($, daemon.socket, '/cancel', payload, 2_000)
   }
   signal?.addEventListener('abort', cancel, { once: true })
-  const res = await $.http.fetch(`http://translator${route}`, {
-    method,
-    headers: { authorization, ...(body !== undefined && { 'content-type': 'application/json' }) },
-    body: body !== undefined ? JSON.stringify({ ...body, requestId }) : undefined,
-    socketPath,
-    timeoutMs: Math.max(1, deadline - Date.now()),
-  }).catch(err => {
+  const res = await $.http.fetch(
+    `http://translator${route}`,
+    postInit(socket, { ...body, requestId }, Math.max(1, deadline - Date.now())),
+  ).catch(err => {
     if (!signal?.aborted) cancel()
     throw err
   }).finally(() => signal?.removeEventListener('abort', cancel))
@@ -281,7 +285,7 @@ export function daemonTranslateInput(
   remaining: number | undefined,
   signal: AbortSignal,
 ): Promise<TranslateInputResponse> {
-  return daemonRequestJson<TranslateInputResponse>($, daemon, 'POST', '/translate-input', params, remaining, signal)
+  return daemonRequestJson<TranslateInputResponse>($, daemon, '/translate-input', params, remaining, signal)
 }
 
 export function daemonTranslateOutput(
@@ -293,22 +297,20 @@ export function daemonTranslateOutput(
   },
   signal: AbortSignal,
 ): Promise<TranslateOutputResponse> {
-  return daemonRequestJson<TranslateOutputResponse>($, daemon, 'POST', '/translate-output', { ...params, stream: false }, 180_000, signal)
+  return daemonRequestJson<TranslateOutputResponse>($, daemon, '/translate-output', { ...params, stream: false }, 180_000, signal)
 }
 
 async function* daemonEvents(
   $: $, daemon: DaemonState, route: string, body: object, timeoutMs: number, signal: AbortSignal,
 ) {
   const deadline = Date.now() + timeoutMs
-  const { path: socketPath, authorization } = await daemonEnsureStarted($, daemon)
+  const socket = await daemonEnsureStarted($, daemon)
   signal.throwIfAborted()
-  const feed = $.http.stream(`http://translator${route}`, {
-    method: 'POST',
-    headers: { authorization, 'content-type': 'application/json' },
-    body: JSON.stringify({ ...body, requestId: crypto.randomUUID() }),
-    socketPath,
-    timeoutMs: Math.max(1, deadline - Date.now()),
-  }, { signal })
+  const feed = $.http.stream(
+    `http://translator${route}`,
+    postInit(socket, body, Math.max(1, deadline - Date.now())),
+    { signal },
+  )
   const parse = (line: string) => {
     if (!line.trim()) return
     let event: Record<string, unknown>
@@ -375,7 +377,7 @@ export async function daemonTranslateOutputBatch(
 }
 
 export function daemonPrime($: $, daemon: DaemonState, request: ConversationRequest, signal?: AbortSignal) {
-  return daemonRequestJson<{ failover?: FailoverInfo | null }>($, daemon, 'POST', '/prime', { ...request, displayOnly: !!signal }, 95_000, signal)
+  return daemonRequestJson<{ failover?: FailoverInfo | null }>($, daemon, '/prime', { ...request, displayOnly: !!signal }, 95_000, signal)
 }
 
 export function daemonTranslateQuestions(
@@ -384,7 +386,7 @@ export function daemonTranslateQuestions(
   params: ConversationRequest & { questions: unknown[] },
   signal: AbortSignal,
 ): Promise<TranslateQuestionsResponse> {
-  return daemonRequestJson<TranslateQuestionsResponse>($, daemon, 'POST', '/translate-questions', params, 45_000, signal)
+  return daemonRequestJson<TranslateQuestionsResponse>($, daemon, '/translate-questions', params, 45_000, signal)
 }
 
 async function daemonControl(
@@ -395,13 +397,7 @@ async function daemonControl(
   timeoutMs: number,
 ) {
   if (!socket) return
-  await $.http.fetch(`http://translator${route}`, {
-    method: 'POST',
-    headers: { authorization: socket.authorization, 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-    socketPath: socket.path,
-    timeoutMs,
-  }).catch(() => undefined)
+  await $.http.fetch(`http://translator${route}`, postInit(socket, body, timeoutMs)).catch(() => undefined)
 }
 
 export async function daemonCloseConversation(
@@ -409,11 +405,6 @@ export async function daemonCloseConversation(
 ) {
   const socket = daemon.socket ?? await daemon.readyPromise?.catch(() => undefined)
   await daemonControl($, socket, '/conversation/close', { conversationId, generation }, 1_000)
-}
-
-export async function daemonStatus($: $, daemon: DaemonState): Promise<DaemonStatus> {
-  const res = await daemonRequestJson<{ ok: true; status: DaemonStatus }>($, daemon, 'GET', '/status', undefined, 10_000)
-  return res.status
 }
 
 export async function daemonShutdown($: $, daemon: DaemonState, timeoutMs = 1_200) {

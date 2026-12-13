@@ -9,7 +9,8 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 const DAEMON_PATH = fileURLToPath(new URL('../worker/translator-daemon.mjs', import.meta.url))
-const FAKE_AGY = fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url))
+const FIXTURES = fileURLToPath(new URL('./fixtures/', import.meta.url))
+const TEST_PATH = FIXTURES + path.delimiter + process.env.PATH
 
 const TOKEN = 'test-translator-token'
 
@@ -41,10 +42,10 @@ function httpUnix(socketPath, method, route, body, authorization = `Bearer ${TOK
   })
 }
 
-function spawnDaemon(initPayload, env = {}) {
-  const child = spawn(process.execPath, [DAEMON_PATH], {
+function spawnDaemon(initPayload, env = {}, nodeArgs = []) {
+  const child = spawn(process.execPath, [...nodeArgs, DAEMON_PATH], {
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...process.env, ...env },
+    env: { ...process.env, PATH: TEST_PATH, ...env },
   })
   const events = []
   let resolveReady
@@ -68,41 +69,8 @@ function spawnDaemon(initPayload, env = {}) {
   }
 }
 
-function startMockGemini() {
-  const received = []
-  const server = http.createServer(async (req, res) => {
-    req.setEncoding('utf8')
-    let body = ''
-    for await (const c of req) body += c
-    const parsed = body ? JSON.parse(body) : {}
-    received.push({ url: req.url, body: parsed })
-    res.writeHead(200, { 'content-type': 'application/json' })
-    res.end(
-      JSON.stringify({
-        candidates: [
-          {
-            finishReason: 'STOP',
-            content: {
-              parts: [{ text: JSON.stringify({ action: 'translated', english: 'Refined via Gemini API failover.', notes: '自动切换' }) }],
-            },
-          },
-        ],
-      }),
-    )
-  })
-  return new Promise(resolve => {
-    server.listen(0, '127.0.0.1', () => {
-      resolve({
-        baseUrl: `http://127.0.0.1:${server.address().port}`,
-        received,
-        close: () => new Promise(r => server.close(r)),
-      })
-    })
-  })
-}
-
 test('daemon automatically fails over from agy to gemini-api with freshly seeded conversation context on 429 quota exhaustion', async () => {
-  const mockGemini = await startMockGemini()
+  const mockGemini = new URL('./fixtures/fake-gemini.mjs', import.meta.url).href
   const sockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-tr-d1-'))
   const socketPath = path.join(sockDir, 'private', 'ctl.sock')
   const daemon = spawnDaemon(
@@ -110,14 +78,12 @@ test('daemon automatically fails over from agy to gemini-api with freshly seeded
       socketPath,
       config: {
         backend: 'agy',
-        agyPath: FAKE_AGY,
         agyModel: 'gemini-4-hydrogen-medium',
         geminiApiKey: 'failover-key',
-        geminiModel: 'gemini-2.5-flash',
-        geminiBaseUrl: mockGemini.baseUrl,
       },
     },
     { FAKE_AGY_SCENARIO: JSON.stringify({ quotaOnTurn: 2 }) },
+    ['--import', mockGemini],
   )
 
   try {
@@ -148,7 +114,9 @@ test('daemon automatically fails over from agy to gemini-api with freshly seeded
     assert.equal(p2.failover.from, 'agy')
     assert.equal(p2.failover.to, 'gemini-api')
 
-    const geminiText = JSON.stringify(mockGemini.received[0].body.contents)
+    const geminiRequest = await until(() => daemon.events.find(event => event.type === 'geminiRequest'))
+    assert.equal(geminiRequest.url, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent')
+    const geminiText = JSON.stringify(geminiRequest.body.contents)
     assert.match(geminiText, /Opening task about auth\.ts/)
     assert.match(geminiText, /Old context from the first request/)
     assert.match(geminiText, /Analyzed auth\.ts timeout/)
@@ -160,7 +128,6 @@ test('daemon automatically fails over from agy to gemini-api with freshly seeded
     assert.equal(await daemon.exited, 0)
     assert.equal(fs.existsSync(socketPath), false)
   } finally {
-    await mockGemini.close()
     daemon.child.kill()
     fs.rmSync(sockDir, { recursive: true, force: true })
   }
@@ -174,7 +141,6 @@ test('daemon returns 429 QUOTA_EXHAUSTED_NO_FALLBACK when agy hits quota and no 
       socketPath,
       config: {
         backend: 'agy',
-        agyPath: FAKE_AGY,
         agyModel: 'gemini-4-hydrogen-medium',
         geminiApiKey: '',
       },
@@ -228,7 +194,7 @@ test('daemon warms up without a prompt, overlaps input with batch and streaming 
   const logFile = path.join(dir, 'events.jsonl')
   const old = { conversationId: 'claude-1', generation: 1 }
   const fresh = { conversationId: 'claude-2', generation: 3 }
-  const daemon = spawnDaemon({ socketPath, config: { agyPath: FAKE_AGY, agyCwd } }, {
+  const daemon = spawnDaemon({ socketPath, config: { agyCwd } }, {
     FAKE_AGY_SCENARIO: JSON.stringify({ logFile, batchDelay: 350, omitBatchIndex: 1, outputDelay: 350 }),
   })
   const rpc = (route, body) => httpUnix(socketPath, 'POST', route, body)
@@ -312,7 +278,7 @@ test('daemon stops its ACP process and removes private directories when the pare
   const socketPath = path.join(dir, 'runtime', 's')
   const agyCwd = path.join(dir, 'work')
   const logFile = path.join(dir, 'events.jsonl')
-  const config = { token: TOKEN, socketPath, config: { agyPath: FAKE_AGY, agyCwd } }
+  const config = { token: TOKEN, socketPath, config: { agyCwd } }
   const pidFile = path.join(dir, 'pid')
   const parent = spawn(process.execPath, ['-e', `
     const { spawn } = require('node:child_process')
@@ -322,7 +288,7 @@ test('daemon stops its ACP process and removes private directories when the pare
     child.stdin.end(process.argv[2])
   `, DAEMON_PATH, JSON.stringify(config), pidFile], {
     stdio: ['ignore', 'pipe', 'inherit'],
-    env: { ...process.env, FAKE_AGY_SCENARIO: JSON.stringify({ logFile }) },
+    env: { ...process.env, PATH: TEST_PATH, FAKE_AGY_SCENARIO: JSON.stringify({ logFile }) },
   })
   let agyPid
   try {

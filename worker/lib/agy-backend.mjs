@@ -3,20 +3,16 @@ import os from 'node:os'
 import path from 'node:path'
 import { AcpClient, assertCompliantAgyModel, buildTranslatorAgyArgs } from './acp-client.mjs'
 import { ConversationContext, addTokens } from './conversation.mjs'
-import { classifyError, protocolError } from './errors.mjs'
+import { classifiedError, classifyError, protocolError } from './errors.mjs'
 import {
   batchChunkHandler,
-  buildInputRefinePrompt,
   buildOutputBatchPrompt,
   buildOutputTranslatePrompt,
   buildQuestionsTranslatePrompt,
-  buildRedlineRejectionPrompt,
   makeNonce,
-  MAX_REDLINE_RETRIES,
-  parseInputRefineResponse,
-  parseOutputBatchResponse,
   parseOutputTranslateResponse,
   parseQuestionsTranslateResponse,
+  runInputRefine,
   StreamingTagExtractor,
   SESSION_PRIMER,
 } from './prompts.mjs'
@@ -56,11 +52,9 @@ function denyPermissionResponse(options = []) {
 export class AgyBackend {
   constructor(config = {}) {
     this.name = 'agy'
-    this.agyPath = config.agyPath || 'agy'
     this.requestedModel = assertCompliantAgyModel(config.agyModel ?? 'gemini-4-hydrogen-medium')
-    this.requestedEffort = config.agyEffort ?? 'inherit'
     this.effectiveModel = this.requestedModel || null
-    this.effectiveEffort = this.requestedEffort === 'inherit' ? null : this.requestedEffort
+    this.effectiveEffort = null
     this.agyCwd = config.agyCwd
     this.socketPath = config.socketPath
     this.sandboxDir = null
@@ -108,7 +102,7 @@ export class AgyBackend {
     if (this.closed) throw new Error('agy backend is closed')
     const cwd = this.ensureSandboxDir()
     const args = buildTranslatorAgyArgs()
-    this.client = new AcpClient(this.agyPath, args, cwd, {
+    this.client = new AcpClient(args, cwd, {
       onNotification: (method, params) => {
         if (method !== 'session/update') return
         if (this.sessionId && params?.sessionId && params.sessionId !== this.sessionId) return
@@ -159,7 +153,7 @@ export class AgyBackend {
       const classified = classifyError(err, this.client?.stderr, 'agy')
       this.lastError = classified
       await this.closeClientOnly()
-      throw Object.assign(new Error(classified.message), { classified, cause: err })
+      throw classifiedError(classified, err)
     }
   }
 
@@ -176,8 +170,12 @@ export class AgyBackend {
     let effectiveEffort = effortOption(configOptions)?.currentValue ?? null
     let usedCompoundModel = false
 
+    const checkFatal = err => {
+      const classified = classifyError(err, client.stderr, 'agy')
+      if (classified.halt || classified.kind === 'cancelled') throw classifiedError(classified, err)
+    }
+
     const requestedModel = assertCompliantAgyModel(this.requestedModel)
-    const explicitEffort = this.requestedEffort !== 'inherit' ? this.requestedEffort : undefined
     if (requestedModel) {
       const availableModels = openRes?.models?.availableModels
       const compound = Array.isArray(availableModels)
@@ -185,7 +183,7 @@ export class AgyBackend {
         : cached?.usedCompound ?? false
       const currentModel = compound ? currentModelId ?? currentBaseModel : currentBaseModel ?? currentModelId
       const compoundEffort = compound ? COMPOUND_EFFORT_RE.exec(requestedModel)?.[1]?.toLowerCase() : undefined
-      if (requestedModel === currentModel && (explicitEffort || !compoundEffort || !effectiveEffort || compoundEffort === effectiveEffort)) {
+      if (requestedModel === currentModel && (!compoundEffort || !effectiveEffort || compoundEffort === effectiveEffort)) {
         usedCompoundModel = compound
         effectiveModel = requestedModel
         effectiveEffort ??= compoundEffort
@@ -205,26 +203,9 @@ export class AgyBackend {
             : findConfigOption(res?.configOptions, 'model')?.currentValue ?? requestedModel
           effectiveEffort = effortOption(configOptions)?.currentValue ?? compoundEffort ?? null
         } catch (err) {
-          const classified = classifyError(err, client.stderr, 'agy')
-          if (classified.halt || classified.kind === 'cancelled') throw Object.assign(new Error(classified.message), { classified, cause: err })
+          checkFatal(err)
           // Non-fatal: continue with AGY's default model if requested slug isn't listed.
         }
-      }
-    }
-
-    const effortConfigId = effortOption(configOptions)?.id ?? cached?.effortConfigId ?? 'thought_level'
-    if (explicitEffort && explicitEffort !== effectiveEffort) {
-      try {
-        const res = await client.request(
-          'session/set_config_option',
-          { sessionId, configId: effortConfigId, value: explicitEffort },
-          15_000,
-        )
-        if (Array.isArray(res?.configOptions)) configOptions = res.configOptions
-        effectiveEffort = effortOption(res?.configOptions)?.currentValue ?? explicitEffort
-      } catch (err) {
-        const classified = classifyError(err, client.stderr, 'agy')
-        if (classified.halt || classified.kind === 'cancelled') throw Object.assign(new Error(classified.message), { classified, cause: err })
       }
     }
 
@@ -233,20 +214,16 @@ export class AgyBackend {
       try {
         await client.request('session/set_config_option', { sessionId, configId: modeOpt?.id ?? 'mode', value: 'plan' }, 10_000)
       } catch (err) {
-        const classified = classifyError(err, client.stderr, 'agy')
-        if (classified.halt || classified.kind === 'cancelled') throw Object.assign(err, { classified })
+        checkFatal(err)
         if ([-32601, -32602].includes(err.rpcError?.code) || /unsupported|not supported|unknown (?:config|option)/i.test(err.rpcError?.message)) {
-          await client.request('session/set_mode', { sessionId, modeId: 'plan' }, 10_000).catch(error => {
-            const failure = classifyError(error, client.stderr, 'agy')
-            if (failure.halt || failure.kind === 'cancelled') throw Object.assign(error, { classified: failure })
-          })
+          await client.request('session/set_mode', { sessionId, modeId: 'plan' }, 10_000).catch(checkFatal)
         }
       }
     }
 
     if (effectiveModel) assertCompliantAgyModel(effectiveModel)
-    if ((!requestedModel || requestedModel === effectiveModel) && (!explicitEffort || explicitEffort === effectiveEffort)) {
-      this.sessionConfig = { modelConfigId, effortConfigId, usedCompound: usedCompoundModel }
+    if (!requestedModel || requestedModel === effectiveModel) {
+      this.sessionConfig = { modelConfigId, effortConfigId: effortOption(configOptions)?.id ?? cached?.effortConfigId, usedCompound: usedCompoundModel }
     }
     this.effectiveModel = effectiveModel
     this.effectiveEffort = effectiveEffort
@@ -270,7 +247,7 @@ export class AgyBackend {
       this.lastError = classified
       if (this.sessionId) await this.closeSession()
       else if (!classified.halt) await this.closeClientOnly()
-      throw Object.assign(new Error(classified.message), { classified, cause: err })
+      throw classifiedError(classified, err)
     }
   }
 
@@ -378,7 +355,7 @@ export class AgyBackend {
       if (client?.fatalError) this.sessionId = null
       // A timed-out turn can still emit chunks on the old session.
       if (err?.code === 'ACP_TIMEOUT') await this.closeClientOnly()
-      throw Object.assign(new Error(classified.message), { classified, cause: err })
+      throw classifiedError(classified, err)
     } finally {
       clearTimeout(cancelTimer)
       signal?.removeEventListener('abort', abort)
@@ -388,65 +365,40 @@ export class AgyBackend {
     }
   }
 
-  async translateInput(req) {
-    const nonce = makeNonce()
-    const { text, signal } = req
-    const taskPrompt = buildInputRefinePrompt({ ...req, nonce })
-    let { rawText, usage, latencyMs } = await this.runTask(taskPrompt, req)
-    let parsed = parseInputRefineResponse(rawText, { originalText: text, nonce, format: 'tags' })
-    let redlineRetries = 0
-    const autoReplacedSymbols = [...parsed.autoReplacedSymbols]
+  modelName() {
+    return this.effectiveModel || this.requestedModel || 'agy-default'
+  }
 
-    for (let attempt = 1; attempt <= MAX_REDLINE_RETRIES && parsed.needsRevision; attempt++) {
-      redlineRetries = attempt
-      const rejectionPrompt = buildRedlineRejectionPrompt({
-        analysis: parsed.forbiddenAnalysis,
-        nonce,
-        attempt,
-        maxRetries: MAX_REDLINE_RETRIES,
-        format: 'tags',
-      })
-      const retry = await this.runTurn([{ type: 'text', text: rejectionPrompt }], signal)
-      latencyMs += retry.latencyMs
-      usage = addTokens(usage, retry.usage)
-      parsed = parseInputRefineResponse(retry.rawText, { originalText: text, nonce, format: 'tags' })
-      if (parsed.autoReplacedSymbols.length) autoReplacedSymbols.push(...parsed.autoReplacedSymbols)
-    }
-
-    if (parsed.needsRevision) {
-      throw Object.assign(
-        new Error(
-          `Translation blocked after ${MAX_REDLINE_RETRIES} retries. The result still contains restricted content (${parsed.forbiddenSummary}).`,
-        ),
-        {
-          errorCode: 'RED_LINE_CJK_REMAINING',
-          retriesAttempted: MAX_REDLINE_RETRIES,
-          forbidden: parsed.forbidden,
-        },
-      )
-    }
-
-    return {
-      action: parsed.action,
-      english: parsed.english,
-      notes: parsed.notes,
-      usage,
-      latencyMs,
-      redlineRetries,
-      autoReplacedSymbols,
-      model: this.effectiveModel || this.requestedModel || 'agy-default',
-    }
+  translateInput(req) {
+    return runInputRefine({
+      text: req.text,
+      kind: req.kind,
+      englishPolicy: req.englishPolicy,
+      format: 'tags',
+      sendInitial: async prompt => {
+        const res = await this.runTask(prompt, req)
+        return { ...res, text: res.rawText }
+      },
+      sendRetry: async prompt => {
+        const res = await this.runTurn([{ type: 'text', text: prompt }], req.signal)
+        return { ...res, text: res.rawText }
+      },
+      getModel: () => this.modelName(),
+    })
   }
 
   async translateOutput(req, onDelta) {
     const nonce = makeNonce()
     const taskPrompt = buildOutputTranslatePrompt({ ...req, nonce })
     const extractor = onDelta ? new StreamingTagExtractor(nonce) : null
-    const { rawText, usage, latencyMs } = await this.runTask(taskPrompt, req, chunk => {
-      if (!extractor) return
-      const piece = extractor.push(chunk)
-      if (piece) onDelta(piece)
-    })
+    const { rawText, usage, latencyMs } = await this.runTask(
+      taskPrompt,
+      req,
+      extractor ? chunk => {
+        const piece = extractor.push(chunk)
+        if (piece) onDelta(piece)
+      } : undefined,
+    )
     let zh
     if (extractor) {
       const fin = extractor.finish()
@@ -460,7 +412,7 @@ export class AgyBackend {
       zh,
       usage,
       latencyMs,
-      model: this.effectiveModel || this.requestedModel || 'agy-default',
+      model: this.modelName(),
     }
   }
 
@@ -473,7 +425,7 @@ export class AgyBackend {
       items,
       usage,
       latencyMs,
-      model: this.effectiveModel || this.requestedModel || 'agy-default',
+      model: this.modelName(),
     }
   }
 
@@ -483,8 +435,9 @@ export class AgyBackend {
 
   async translateBatch(req, onItem) {
     const nonce = makeNonce()
-    const { rawText } = await this.runTask(buildOutputBatchPrompt(req.blocks, nonce), req, batchChunkHandler(nonce, onItem))
-    const items = parseOutputBatchResponse(rawText, nonce)
+    const onChunk = batchChunkHandler(nonce, onItem)
+    const { rawText } = await this.runTask(buildOutputBatchPrompt(req.blocks, nonce), req, onChunk)
+    const items = onChunk.finish(rawText, req.blocks.length)
     for (const block of req.blocks) {
       if (items.has(block.id)) this.conversation.deliveredText('assistant', block.englishText)
     }
@@ -502,7 +455,7 @@ export class AgyBackend {
     return {
       backend: 'agy',
       model: this.effectiveModel || this.requestedModel || '(default)',
-      effort: this.effectiveEffort || this.requestedEffort || 'inherit',
+      effort: this.effectiveEffort || 'inherit',
       ready: Boolean(this.client && !this.client.fatalError && this.sessionId),
       turns: this.turns,
       cacheHitPercent: null, // ACP reports raw counters without a common denominator.

@@ -15,13 +15,9 @@ export type TranslatorOptions = {
   confirmMode: ConfirmMode
   englishPolicy: EnglishPolicy
   polishMinWords: number
-  prewarm: 'on' | 'off'
   agyModel: string
-  agyEffort: 'inherit' | 'low' | 'medium' | 'high' | 'xhigh'
-  agyPath: string
   geminiApiKey: string
   geminiModel: string
-  geminiBaseUrl: string
 }
 
 export type ContextEntry = { id?: string; blockIds?: string[]; opening?: true; role: 'user' | 'assistant' | 'summary'; text: string }
@@ -66,40 +62,11 @@ export type QuestionRecord = {
   ts: number
 }
 
-export type UsageStats = {
-  inputTokens: number
-  cachedReadTokens: number
-  cachedWriteTokens?: number
-  thoughtsTokenCount?: number
-  outputTokens: number
-}
-
-export type BackendStatus = {
-  backend: BackendName
-  model: string
-  effort: string | null
-  ready: boolean
-  turns: number
-  cacheHitPercent: number | null
-  usage: UsageStats
-  lastLatencyMs: number
-  lastError: string | null
-}
-
 export type FailoverInfo = {
   from: 'agy'
   to: 'gemini-api'
   reason: string
   at: number
-}
-
-export type DaemonStatus = {
-  activeBackend: BackendName
-  configuredBackend: BackendName
-  failover: FailoverInfo | null
-  geminiApiConfigured: boolean
-  agy: BackendStatus | null
-  geminiApi: BackendStatus
 }
 
 export type PreviewSession = {

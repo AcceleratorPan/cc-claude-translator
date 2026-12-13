@@ -15,9 +15,26 @@ export function containsForbiddenChinese(text: string): boolean {
   return typeof text === 'string' && FORBIDDEN_CHINESE_RE.test(text)
 }
 
-const fencedCode = /^[ \t]*(`{3,}(?=[^`\n]*\n)|~{3,}(?!~))[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$/gm
+const FENCED_CODE_RE = /^[ \t]*(`{3,}(?=[^`\n]*\n)|~{3,}(?!~))[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$/gm
+const INLINE_CODE_RE = /(?<!`)(`+)(?!`)([^\n]*?[^`\n])\1(?!`)/g
+const THREE_ALPHA_RE = /[a-z][^a-z]*[a-z][^a-z]*[a-z]/i
+const LINE_PROMPT_RE = /^[$>] /
+const TYPOGRAPHY_RE = /[\u2013\u2014\u2018-\u201F\u2026\u00A0]|\r\n/g
+const TYPOGRAPHY_MAP: Record<string, string> = {
+  '\u2018': "'", '\u2019': "'", '\u201A': "'", '\u201B': "'",
+  '\u201C': '"', '\u201D': '"', '\u201E': '"', '\u201F': '"',
+  '\u2026': '...', '\u2013': ' - ', '\u2014': ' - ', '\u00A0': ' ', '\r\n': '\n',
+}
+const RAW_PREFIX_RE = /^(?:::|!)raw(?:[ \t]+|\r?\n)([\s\S]*)$/i
+const REJECTION_RE = /^\s*(?:<tool_use_error>\s*)?(?:(?:the )?user (?:doesn't want to proceed|rejected|declined|denied|interrupted)|rejected by user)\b/i
+const REJECTION_PREFIX_RE = /^[\s\S]*?(?:reason|feedback|message|instead|said|told you|wants to tell you|following|rejected by user|user rejected|user declined):[ \t\r\n]*/i
 
 export function splitCodeSegments(text: string) {
+  if (!text) return []
+  const hasTick = text.includes('`')
+  const hasFence = (hasTick && text.includes('```')) || text.includes('~~~')
+  if (!hasTick && !hasFence) return [{ isCode: false, text, start: 0, end: text.length }]
+
   const segments: { isCode: boolean; text: string; start: number; end: number }[] = []
   let start = 0
   function append(end: number, isCode: boolean) {
@@ -25,42 +42,55 @@ export function splitCodeSegments(text: string) {
     start = end
   }
   function inline(end: number) {
+    if (!hasTick) return append(end, false)
     const offset = start
-    for (const match of text.slice(start, end).matchAll(/(?<!`)(`+)(?!`)([^\n]*?[^`\n])\1(?!`)/g)) {
+    for (const match of text.slice(start, end).matchAll(INLINE_CODE_RE)) {
       const index = offset + match.index
       append(index, false)
       append(index + match[0].length, true)
     }
     append(end, false)
   }
-  for (const match of text.matchAll(fencedCode)) {
-    inline(match.index)
-    append(match.index + match[0].length, true)
+  if (hasFence) {
+    for (const match of text.matchAll(FENCED_CODE_RE)) {
+      inline(match.index)
+      append(match.index + match[0].length, true)
+    }
   }
   inline(text.length)
   return segments
 }
 
 export function maskCodeForGuard(text: string) {
-  return splitCodeSegments(text).map(part => part.isCode ? part.text.replace(/[^\n]/g, ' ') : part.text).join('')
+  if (!text.includes('`') && !text.includes('~~~')) return text
+  return splitCodeSegments(text)
+    .map(part => !part.isCode ? part.text : part.text.includes('\n') ? part.text.replace(/[^\n]/g, ' ') : ' '.repeat(part.text.length))
+    .join('')
 }
 
 export function mostlyCodeOrCommands(text: string) {
-  const lines = text.replace(fencedCode, block => block.replace(/^/gm, '> ')).split('\n')
-  return lines.filter(line => /^[$>] /.test(line)).length >= lines.length * 0.6
+  const normalized = text.includes('```') || text.includes('~~~')
+    ? text.replace(FENCED_CODE_RE, block => block.replace(/^/gm, '> '))
+    : text
+  const lines = normalized.split('\n')
+  let count = 0
+  for (const line of lines) if (LINE_PROMPT_RE.test(line)) count++
+  return count >= lines.length * 0.6
 }
 
 export function needsOutputTranslation(text: string) {
   const prose = maskCodeForGuard(text)
-  return !containsForbiddenChinese(prose) && /[a-z][^a-z]*[a-z][^a-z]*[a-z]/i.test(prose)
+  return !containsForbiddenChinese(prose) && THREE_ALPHA_RE.test(prose)
 }
 
 export function restrictedInput(text: string) {
-  return containsForbiddenChinese(maskCodeForGuard(text))
+  if (!containsForbiddenChinese(text)) return false
+  const masked = maskCodeForGuard(text)
+  return masked === text || containsForbiddenChinese(masked)
 }
 
 export function findForbiddenChinese(text: string, limit = 8, { skipCode = true } = {}): ForbiddenMatch[] {
-  if (typeof text !== 'string' || !text) return []
+  if (!containsForbiddenChinese(text)) return []
   const matches: ForbiddenMatch[] = []
   const target = skipCode ? maskCodeForGuard(text) : text
   FORBIDDEN_CHINESE_GLOBAL_RE.lastIndex = 0
@@ -83,18 +113,16 @@ export function formatForbiddenSummary(matches: readonly ForbiddenMatch[]): stri
 }
 
 export function normalizeEnglishAsciiTypography(text: string): string {
-  return splitCodeSegments(text).map(part => part.isCode ? part.text : part.text
-    .replace(/[\u2018\u2019\u201A\u201B]/g, "'")
-    .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
-    .replace(/\u2026/g, '...')
-    .replace(/[\u2013\u2014]/g, ' - ')
-    .replace(/\u00A0/g, ' ')
-    .replace(/\r\n/g, '\n')
-  ).join('').trim()
+  TYPOGRAPHY_RE.lastIndex = 0
+  if (!TYPOGRAPHY_RE.test(text)) return text.trim()
+  return splitCodeSegments(text)
+    .map(part => part.isCode ? part.text : part.text.replace(TYPOGRAPHY_RE, ch => TYPOGRAPHY_MAP[ch]!))
+    .join('')
+    .trim()
 }
 
 export function parseRawPrefix(text: string): { isRaw: boolean; body: string } {
-  const match = /^(?:::|!)raw(?:[ \t]+|\r?\n)([\s\S]*)$/i.exec(text.trimStart())
+  const match = RAW_PREFIX_RE.exec(text.trimStart())
   if (!match) return { isRaw: false, body: text }
   return { isRaw: true, body: match[1] ?? '' }
 }
@@ -104,7 +132,7 @@ export function parseRawPrefix(text: string): { isRaw: boolean; body: string } {
  * transcript text blocks across ui.render, turn.step, and persisted bilingual cache.
  */
 export function hashText(text: string): string {
-  const normalized = text.replace(/\r\n/g, '\n').trim()
+  const normalized = (text.includes('\r') ? text.replace(/\r\n/g, '\n') : text).trim()
   let h1 = 0x811c9dc5
   let h2 = 0x050c5d1f
   for (let i = 0; i < normalized.length; i++) {
@@ -117,18 +145,34 @@ export function hashText(text: string): string {
   return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`
 }
 
+const MAX_HASH_ENTRIES = 512
+const MAX_HASH_CHARS = 2 * 1024 * 1024
+const MAX_HASH_KEY_CHARS = 256 * 1024
 const hashes = new Map<string, string>()
+let cachedHashChars = 0
 
 export function clearHashCache() {
   hashes.clear()
+  cachedHashChars = 0
 }
 
 export function hashTextCached(text: string): string {
-  if (text.length > 4096) return hashText(text)
-  const hash = hashes.get(text) ?? hashText(text)
-  hashes.delete(text)
+  if (text.length > MAX_HASH_KEY_CHARS) return hashText(text)
+  let hash = hashes.get(text)
+  if (hash !== undefined) {
+    hashes.delete(text)
+    hashes.set(text, hash)
+    return hash
+  }
+  hash = hashText(text)
   hashes.set(text, hash)
-  if (hashes.size > 512) hashes.delete(hashes.keys().next().value!)
+  cachedHashChars += text.length
+  while (hashes.size > MAX_HASH_ENTRIES || cachedHashChars > MAX_HASH_CHARS) {
+    const oldest = hashes.keys().next().value
+    if (oldest === undefined) break
+    hashes.delete(oldest)
+    cachedHashChars -= oldest.length
+  }
   return hash
 }
 
@@ -185,18 +229,22 @@ export function isLocalNonPromptCommand(name: string): boolean {
   return LOCAL_NON_PROMPT_COMMANDS.has(name.toLowerCase())
 }
 
+const USER_SOURCE_KINDS = new Set([
+  'composer', 'bridge', 'sdk', 'unclassified', 'scheduled-trigger', 'slack-ping', 'channel',
+  'projects-relay', 'auto-continuation',
+])
+
 export function userSource(origin: { kind: string; asUser?: boolean }) {
-  return ['composer', 'bridge', 'sdk', 'unclassified', 'scheduled-trigger', 'slack-ping', 'channel',
-    'projects-relay', 'auto-continuation'].includes(origin.kind) || origin.asUser === true
+  return USER_SOURCE_KINDS.has(origin.kind) || origin.asUser === true
 }
 
 export function isUserRejection(text: string) {
-  return /^\s*(?:<tool_use_error>\s*)?(?:(?:the )?user (?:doesn't want to proceed|rejected|declined|denied|interrupted)|rejected by user)\b/i.test(text)
+  return REJECTION_RE.test(text)
 }
 
 export function extractUserRejectionFeedback(text: string): { prefix: string; feedback: string } | null {
   if (!isUserRejection(text) || !restrictedInput(text)) return null
-  const prefix = /^[\s\S]*?(?:reason|feedback|message|instead|said|told you|wants to tell you|following|rejected by user|user rejected|user declined):[ \t\r\n]*/i.exec(text)?.[0]
+  const prefix = REJECTION_PREFIX_RE.exec(text)?.[0]
   if (!prefix || restrictedInput(prefix)) return { prefix: '', feedback: text }
   return { prefix, feedback: text.slice(prefix.length) }
 }

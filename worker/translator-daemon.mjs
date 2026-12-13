@@ -8,6 +8,7 @@ import { TranslatorCoordinator } from './lib/daemon-core.mjs'
 import { cleanStaleDirectories, listenUnixSocket } from './lib/socket-server.mjs'
 
 process.title = 'node'
+const POST_ROUTES = new Set(['/translate-input', '/translate-questions', '/translate-output', '/translate-output-batch', '/prime'])
 
 function errorBody(err) {
   return {
@@ -95,7 +96,7 @@ async function main() {
       return reply(200, { ok: true })
     }
 
-    if (method !== 'POST' || !['/translate-input', '/translate-questions', '/translate-output', '/translate-output-batch', '/prime'].includes(url)) {
+    if (method !== 'POST' || !POST_ROUTES.has(url)) {
       return reply(404, { ok: false, errorCode: 'NOT_FOUND', message: `unknown route ${method} ${url}` })
     }
 

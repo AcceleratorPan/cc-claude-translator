@@ -157,7 +157,6 @@ test('parseInputRefineResponse handles XML tags, JSON, unchanged verbatim, auto 
   assert.doesNotMatch(mixedLeaked.forbiddenSummary, /U\+FF0C/)
   assert.equal(parseInputRefineResponse('Plain text').english, 'Plain text')
   assert.equal(parseInputRefineResponse('{"english":"Clean structured response."}').english, 'Clean structured response.')
-
 })
 
 test('StreamingTagExtractor strips split open/close tags without flashing wrapper tags', () => {

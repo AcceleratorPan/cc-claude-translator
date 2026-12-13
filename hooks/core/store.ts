@@ -7,6 +7,12 @@ export function outputKey(hash: string, isSummary?: boolean) {
 
 const MAX_RECORDS = 400
 const MAX_WRITE_BYTES = 4 * 1024 * 1024
+const textEncoder = new TextEncoder()
+const textDecoder = new TextDecoder()
+
+function trimMap<K, V>(map: Map<K, V>, max: number) {
+  while (map.size > max) map.delete(map.keys().next().value!)
+}
 
 type SerializedStore = {
   version: 2
@@ -61,6 +67,7 @@ export class BilingualStore {
   }
 
   getInputByText(englishText: string): PromptRecord | undefined {
+    if (!this.inputs.size) return undefined
     return this.inputs.get(hashTextCached(englishText))
   }
 
@@ -89,22 +96,10 @@ export class BilingualStore {
     if (record.status === 'done') this.dirty = true
   }
 
-  getQuestionsByKey(key: string): QuestionRecord | undefined {
-    return this.questions.get(key)
-  }
-
   private trim() {
-    while (this.inputs.size > MAX_RECORDS) {
-      const oldest = this.inputs.keys().next().value
-      if (oldest === undefined) break
-      this.inputs.delete(oldest)
-    }
-    while (this.outputs.size > MAX_RECORDS) this.outputs.delete(this.outputs.keys().next().value!)
-    while (this.questions.size > 100) {
-      const oldest = this.questions.keys().next().value
-      if (oldest === undefined) break
-      this.questions.delete(oldest)
-    }
+    trimMap(this.inputs, MAX_RECORDS)
+    trimMap(this.outputs, MAX_RECORDS)
+    trimMap(this.questions, 100)
   }
 
   pruneToMessages(messages: readonly { role: string; text: string }[]) {
@@ -164,14 +159,16 @@ export class BilingualStore {
 function encodeSnapshot(snapshot: SerializedStore) {
   const json = JSON.stringify(snapshot)
   if (json.length * 3 <= MAX_WRITE_BYTES) return json
-  const encoder = new TextEncoder()
-  let excess = encoder.encode(json).length - MAX_WRITE_BYTES
+  let excess = textEncoder.encode(json).length - MAX_WRITE_BYTES
   if (excess <= 0) return json
   // Drop older views from the disk copy first, preserving original drafts where possible.
   for (const records of [snapshot.outputs, snapshot.questions, snapshot.inputs]) {
-    while (excess > 0 && records.length) {
-      excess -= encoder.encode(JSON.stringify(records.shift())).length + (records.length ? 1 : 0)
+    let drop = 0
+    while (excess > 0 && drop < records.length) {
+      const item = records[drop++]
+      excess -= textEncoder.encode(JSON.stringify(item)).length + (drop < records.length ? 1 : 0)
     }
+    if (drop) records.splice(0, drop)
   }
   return JSON.stringify(snapshot)
 }
@@ -186,9 +183,10 @@ async function readSnapshot($: $, file: string): Promise<string | undefined> {
     const bytes = new Uint8Array(stat.size)
     for (let offset = 0; offset < bytes.length; offset += chunkSize) {
       const { base64 } = await $.fs.read(file, { as: 'bytes', offset, length: chunkSize })
-      bytes.set(Uint8Array.from(atob(base64), char => char.charCodeAt(0)), offset)
+      const bin = atob(base64)
+      for (let i = 0; i < bin.length; i++) bytes[offset + i] = bin.charCodeAt(i)
     }
-    return new TextDecoder().decode(bytes)
+    return textDecoder.decode(bytes)
   }
 }
 

@@ -47,7 +47,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
         },
       }
     }) as Parameters<typeof register>[0],
-    { prewarm: 'off', ...rawOptions },
+    rawOptions,
   )
 
   let sessionId = 'sess-1'
@@ -456,7 +456,7 @@ test('session.compact, session.load, and tool rejection red-line guards work end
   const compact = { command: 'compact', args: '保留登录超时改造细节' }
   const prepared = await h.handlers.get('command.run')!.fn(h.host, compact, async (e: any) => e)
   expect(prepared.args).toBe('Investigate the login timeout in src/auth.ts.')
-  expect(h.daemonRequests[0]?.body.kind).toBe('compact')
+  expect(h.daemonRequests.find(req => req.route === '/translate-input')?.body.kind).toBe('compact')
   let passedInstructions: string | undefined
   await h.handlers.get('session.compact')!.fn(
     h.host,
@@ -467,7 +467,7 @@ test('session.compact, session.load, and tool rejection red-line guards work end
     },
   )
   expect(passedInstructions).toBe('Investigate the login timeout in src/auth.ts.')
-  expect(h.daemonRequests.length).toBe(1)
+  expect(h.daemonRequests.filter(req => req.route === '/translate-input')).toHaveLength(1)
   h.setMessages([{ role: 'user', text: 'Compacted summary of login fix.' }])
   await h.handlers.get('prompt.submit')!.fn(
     h.host, { text: '继续', origin: { kind: 'composer' } }, async (e: any) => ({ text: e.text }),
@@ -760,7 +760,7 @@ test('concurrent classic renders only start one output translation', async () =>
 
 
 test('a daemon that never signals ready is stopped and the next prompt starts it again', async () => {
-  const h = createHarness()
+  const h = createHarness({ englishPolicy: 'passthrough' })
   await h.start()
   h.stallDaemon(true)
   const submit = () => h.handlers.get('prompt.submit')!.fn(
@@ -853,7 +853,7 @@ test('/tr ignores programmatic and unattested invocations before reading the ses
   }
   expect(h.toasts).toEqual([])
   expect(h.messageReads).toEqual([])
-  expect(h.daemonRequests).toEqual([])
+  expect(h.daemonRequests.map(req => req.route)).toEqual(['/prime'])
   expect(await h.tr('off')).toEqual({ isTextDisplayOnly: true })
   expect(h.toasts).toEqual(['Automatic display is already off.'])
 })
@@ -868,7 +868,7 @@ test('auto translation starts with new output and off discards late streaming da
   }, async () => ({ type: 'engine', ref: 2 }))
   await h.output(before)
   expect(await render(before)).toEqual({ type: 'engine', ref: 2 })
-  expect(h.daemonRequests.length).toBe(0)
+  expect(h.daemonRequests.map(req => req.route)).toEqual(['/prime'])
 
   let finish!: () => void
   let streaming!: () => void

@@ -25,6 +25,7 @@ import {
   displayMessage,
   forceStopOutputs,
   PREVIEW_PANE_ID,
+  raceWithTimeout,
   rememberOpening,
   runPreviewDialog,
   showLocalText,
@@ -56,6 +57,9 @@ import {
   renderUserMessage,
 } from './ui'
 
+const LOCAL_STDOUT_RE = /^<local-command-stdout>\s*(?:cc-gemini-translator|session-display):\s*([\s\S]*)<\/local-command-stdout>$/i
+const TR_COMMAND_ECHO_RE = /^(?:<command-message>[\s\S]*?<\/command-message>\s*)?<command-name>\/tr<\/command-name>(?:\s*<command-(message|args)>[\s\S]*?<\/command-\1>)*$/
+
 function blockedCommand({ command, text }: Args<'prompt.submit'>, registered: boolean) {
   return command && ((registered && command.name === 'tr') || restrictedInput(command.name) || restrictedInput(command.args) || restrictedInput(text))
 }
@@ -63,18 +67,25 @@ function blockedCommand({ command, text }: Args<'prompt.submit'>, registered: bo
 function selectedLabels(value: string, question: Questions[number], translations?: string[]) {
   const options = question.options ?? []
   if (options.some(option => option.label === value)) return value
+  const candidates = options.map(({ label }, index) => {
+    const translated = translations?.[index]
+    const names = new Set<string>()
+    for (const candidate of [label, translated, translated?.split('\n')[0]?.trim()]) {
+      if (candidate) names.add(candidate)
+    }
+    return { label, names: [...names] }
+  })
   const matches = new Set<string>()
   function match(rest: string, chosen: string[]) {
-    options.forEach(({ label }, index) => {
-      if (chosen.includes(label)) return
-      const translated = translations?.[index]
-      for (const name of new Set([label, translated, translated?.split('\n')[0]?.trim()])) {
-        if (!name || !rest.startsWith(name)) continue
+    for (const { label, names } of candidates) {
+      if (chosen.includes(label)) continue
+      for (const name of names) {
+        if (!rest.startsWith(name)) continue
         const labels = [...chosen, label]
         if (rest === name) matches.add(labels.join(', '))
         else if (question.multiSelect && rest[name.length] === ',') match(rest.slice(name.length + 1).trimStart(), labels)
       }
-    })
+    }
   }
   match(value, [])
   return matches.size === 1 ? matches.values().next().value : undefined
@@ -133,9 +144,9 @@ function cleanCommandRow($: $, e: Append, log = true): Append {
   const content = e.message.content.filter(block => {
     if (block.type !== 'text' || typeof block.text !== 'string') return true
     const text = block.text.trim()
-    const stdout = /^<local-command-stdout>\s*(?:cc-gemini-translator|session-display):\s*([\s\S]*)<\/local-command-stdout>$/i.exec(text)
+    const stdout = LOCAL_STDOUT_RE.exec(text)
     if (log && stdout) showLocalText($, stdout[1]!)
-    return !stdout && !/^(?:<command-message>[\s\S]*?<\/command-message>\s*)?<command-name>\/tr<\/command-name>(?:\s*<command-(message|args)>[\s\S]*?<\/command-\1>)*$/.test(text)
+    return !stdout && !TR_COMMAND_ECHO_RE.test(text)
   })
   return content.length === e.message.content.length ? e : { ...e, message: { ...e.message, content } }
 }
@@ -164,26 +175,15 @@ function parseOptions(raw: Record<string, unknown> = {}): TranslatorOptions {
   const confirmMode: ConfirmMode = raw.confirmMode === 'preview' ? 'preview' : 'auto'
   const englishPolicy: EnglishPolicy =
     raw.englishPolicy === 'minimal' || raw.englishPolicy === 'passthrough' ? raw.englishPolicy : 'polish'
-  const agyEffort =
-    raw.agyEffort === 'low' || raw.agyEffort === 'medium' || raw.agyEffort === 'high' || raw.agyEffort === 'xhigh'
-      ? raw.agyEffort
-      : 'inherit'
   return {
     backend,
     displayMode,
     confirmMode,
     englishPolicy,
-    prewarm: raw.prewarm === 'off' ? 'off' : 'on',
     polishMinWords: Number(raw.polishMinWords) || 0,
     agyModel: typeof raw.agyModel === 'string' ? raw.agyModel.trim() : 'gemini-4-hydrogen-medium',
-    agyEffort,
-    agyPath: typeof raw.agyPath === 'string' && raw.agyPath.trim() ? raw.agyPath.trim() : 'agy',
     geminiApiKey: typeof raw.geminiApiKey === 'string' ? raw.geminiApiKey.trim() : '',
-    geminiModel: typeof raw.geminiModel === 'string' && raw.geminiModel.trim() ? raw.geminiModel.trim() : 'gemini-2.5-flash',
-    geminiBaseUrl:
-      typeof raw.geminiBaseUrl === 'string' && raw.geminiBaseUrl.trim()
-        ? raw.geminiBaseUrl.trim()
-        : 'https://generativelanguage.googleapis.com',
+    geminiModel: typeof raw.geminiModel === 'string' && raw.geminiModel.trim() ? raw.geminiModel.trim() : 'gemini-3.5-flash-lite',
   }
 }
 
@@ -195,10 +195,8 @@ export const registerTranslator = (
   const options = parseOptions(rawOptions)
   const ctx: TranslatorCtx = {
     options,
-    confirmMode: options.confirmMode,
     store: new BilingualStore(),
     liveBlockHashes: new Set(),
-    displayMode: options.displayMode,
     conversationId: '',
     generation: 0,
     outputEpoch: 0,
@@ -232,7 +230,7 @@ export const registerTranslator = (
     const id = await $.session.id().catch(() => '')
     if (id && generation === ctx.generation) {
       await beginConversation($, ctx, id, { restore: true })
-      if (id === ctx.conversationId && options.prewarm === 'on' && (options.englishPolicy !== 'passthrough' || ctx.autoTranslate)) {
+      if (id === ctx.conversationId && (options.englishPolicy !== 'passthrough' || ctx.autoTranslate)) {
         void daemonPrime($, ctx.daemon, { conversationId: id, generation: ctx.generation }).catch(() => undefined)
       }
     }
@@ -270,8 +268,9 @@ export const registerTranslator = (
         const { englishPolicy, polishMinWords } = ctx.options
         if (englishPolicy === 'passthrough') return next(e)
         if (englishPolicy === 'minimal' || polishMinWords > 0) {
+          if (rawText.length < 8) return next(e)
           const words = rawText.trim().split(/\s+/).length
-          if (rawText.length < 8 || (englishPolicy === 'minimal' ? words <= 12 : words < polishMinWords) ||
+          if ((englishPolicy === 'minimal' ? words <= 12 : words < polishMinWords) ||
               mostlyCodeOrCommands(rawText)) return next(e)
         }
       }
@@ -296,7 +295,7 @@ export const registerTranslator = (
         setInputStatus($, ctx)
 
         finalText = refined.english
-        if (ctx.confirmMode === 'preview' && (hasForbidden || finalText !== rawText)) {
+        if (ctx.options.confirmMode === 'preview' && (hasForbidden || finalText !== rawText)) {
           const decision = await runPreviewDialog($, ctx, rawText, refined)
           if (gen !== ctx.generation) throw new StaleError()
           if (decision.action === 'cancel') {
@@ -310,7 +309,7 @@ export const registerTranslator = (
         setInputStatus($, ctx)
         if (next.signal?.aborted) return { drop: 'Sending canceled.' }
         const msg = displayMessage(err)
-        if (hasForbidden || ctx.confirmMode === 'preview') {
+        if (hasForbidden || ctx.options.confirmMode === 'preview') {
           $.ui.toast(`Prompt blocked. ${msg}`, { timeoutMs: 7_000 })
           if (!hasForbidden) return { drop: 'Prompt review failed. Nothing was sent.' }
           return { drop: `Prompt blocked because it contains restricted characters. ${msg}` }
@@ -336,7 +335,7 @@ export const registerTranslator = (
     setInputStatus($, ctx)
     if (next.called) return next(e)
     if (e.command) return blockedCommand(e, commandRegistered) ? { drop: 'This command cannot be sent.' } : next(e)
-    if (restrictedInput(e.text) || ctx.confirmMode === 'preview') {
+    if (restrictedInput(e.text) || ctx.options.confirmMode === 'preview') {
       const reason = displayMessage(next.error?.message || next.error?.kind || 'hook error')
       $.ui.toast(`Prompt blocked because input processing failed. ${reason}`, { timeoutMs: 7_000 })
       return { drop: `Prompt blocked because input processing failed. ${reason}` }
@@ -554,15 +553,23 @@ export const registerTranslator = (
   }).catch(($, e, next) => next.called || !restrictedInput(e.text) ? next(e) : { text: null })
 
   on('session.append', { door: 'response' }, ($, e, next) => {
-    if (!e.agentId && e.uuid) {
-      const ids = e.message.content.flatMap(block => block.type === 'text' && typeof block.text === 'string' ? [hashTextCached(block.text)] : [])
-      if (ids.length > 1) rememberRow(ctx, e.uuid, ids)
-    }
+    const trackRow = !e.agentId && Boolean(e.uuid)
     // Classic draws stored blocks before turn.step sees the next text index.
-    if (!e.agentId && ctx.knownFullscreen === false && ctx.activeOutputStep?.epoch === ctx.outputEpoch) {
+    const trackLive = !e.agentId && ctx.knownFullscreen === false && ctx.activeOutputStep?.epoch === ctx.outputEpoch
+    if (trackRow || trackLive) {
+      const ids: string[] | undefined = trackRow ? [] : undefined
       for (const block of e.message.content) {
-        if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) trackLiveBlock(ctx, block.text)
+        if (block.type !== 'text' || typeof block.text !== 'string') continue
+        const hasText = trackLive && Boolean(block.text.trim())
+        if (!ids && !hasText) continue
+        const hash = hashTextCached(block.text)
+        ids?.push(hash)
+        if (hasText) {
+          ctx.liveBlockHashes.add(hash)
+          if (ctx.liveBlockHashes.size > 400) ctx.liveBlockHashes.delete(ctx.liveBlockHashes.values().next().value!)
+        }
       }
+      if (ids && ids.length > 1) rememberRow(ctx, e.uuid!, ids)
     }
     return next(e)
   }).catch(($, e, next) => next.called ? undefined : next(e))
@@ -591,11 +598,14 @@ export const registerTranslator = (
       while (!current.done) {
         const chunk = current.value as TurnStepChunk
         if (chunk.kind === 'text') {
-          for (const prevIdx of textBuffers.keys()) {
-            if (prevIdx !== chunk.index) finishBlock(prevIdx)
+          const existing = textBuffers.get(chunk.index)
+          if (textBuffers.size > (existing === undefined ? 0 : 1)) {
+            for (const prevIdx of textBuffers.keys()) {
+              if (prevIdx !== chunk.index) finishBlock(prevIdx)
+            }
           }
-          textBuffers.set(chunk.index, (textBuffers.get(chunk.index) ?? '') + chunk.text)
-        } else if (chunk.kind === 'tool' || chunk.kind === 'stop') {
+          textBuffers.set(chunk.index, (existing ?? '') + chunk.text)
+        } else if ((chunk.kind === 'tool' || chunk.kind === 'stop') && textBuffers.size) {
           for (const idx of textBuffers.keys()) finishBlock(idx)
         }
         yield chunk
@@ -625,7 +635,8 @@ export const registerTranslator = (
   }).catch(($, e, next) => next.called ? undefined : next(e))
 
   on('session.end', async ($, e, next) => {
-    const permanent = !['clear', 'resume'].includes(String(e.reason))
+    const reason = String(e.reason)
+    const permanent = reason !== 'clear' && reason !== 'resume'
     const remaining = next.budget?.remainingMs
     const budget = Math.max(0, (Number.isFinite(remaining) ? remaining : 1_000) - 50)
     const { store, conversationId, generation } = ctx
@@ -639,14 +650,7 @@ export const registerTranslator = (
     const closing = permanent ? daemonShutdown($, ctx.daemon, Math.max(1, budget))
       : conversationId && daemonCloseConversation($, ctx.daemon, conversationId, generation)
     const cleanup = Promise.allSettled([closing, saveBilingualStore($, store)])
-    if (budget > 0) {
-      const timer = new AbortController()
-      try {
-        await Promise.race([cleanup, $.clock.sleep(budget, { signal: timer.signal })])
-      } finally {
-        timer.abort()
-      }
-    }
+    if (budget > 0) await raceWithTimeout($, cleanup, budget)
     return next(e)
   }).catch(($, e, next) => next(e))
 

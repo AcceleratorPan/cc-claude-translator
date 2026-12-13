@@ -23,22 +23,22 @@ import { BilingualStore, loadBilingualStore, outputKey, saveBilingualStore, sche
 import type {
   $,
   BackendName,
-  ConfirmMode,
   ContextEntry,
-  DisplayMode,
   InputKind,
   PreviewSession,
   TranslatorOptions,
 } from './types'
 
 export const PREVIEW_PANE_ID = 'prompt-preview'
+const PREAMBLE_RE = /^here(?: is|'s) (?:the |your )?(?:english |chinese )?(?:translation|translated (?:prompt|text)):\s*/i
+const GLOBAL_ERROR_CODES = new Set([
+  'QUOTA_EXHAUSTED', 'QUOTA_EXHAUSTED_NO_FALLBACK', 'AUTH_REQUIRED', 'CONFIG_ERROR', 'DAEMON_START_FAILED',
+])
 
 export type TranslatorCtx = {
   options: TranslatorOptions
-  confirmMode: ConfirmMode
   store: BilingualStore
   liveBlockHashes: Set<string>
-  displayMode: DisplayMode
   conversationId: string
   generation: number
   reading?: { cursor?: string; promise: Promise<ContextEntry[]> }
@@ -62,7 +62,21 @@ export type TranslatorCtx = {
   inputStatus?: string
 }
 
+export async function raceWithTimeout($: $, work: Promise<unknown>, ms: number) {
+  const timer = new AbortController()
+  try {
+    await Promise.race([work, $.clock.sleep(ms, { signal: timer.signal })])
+  } finally {
+    timer.abort()
+  }
+}
+
 export function showLocalText($: $, text: string) {
+  if (!text) return
+  if (text.length <= 1000) {
+    $.ui.log(text)
+    return
+  }
   let part = ''
   for (const line of text.split(/(?<=\n)/)) {
     if (part && part.length + line.length > 1000) {
@@ -73,12 +87,21 @@ export function showLocalText($: $, text: string) {
       part += line
       continue
     }
-    for (const char of line) {
-      if (part.length + char.length > 1000) {
-        $.ui.log(part)
-        part = ''
+    let offset = 0
+    while (offset < line.length) {
+      const room = 1000 - part.length
+      if (line.length - offset <= room) {
+        part += line.slice(offset)
+        break
       }
-      part += char
+      let end = offset + room
+      const code = line.charCodeAt(end - 1)
+      const next = line.charCodeAt(end)
+      if (code >= 0xd800 && code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--
+      part += line.slice(offset, end)
+      $.ui.log(part)
+      part = ''
+      offset = end
     }
   }
   if (part) $.ui.log(part)
@@ -137,8 +160,6 @@ export async function beginConversation(
   store.cursor = undefined
   store.recent = []
   ctx.store = store
-  ctx.inFlightOutputs = new Map()
-  ctx.liveBlockHashes = new Set()
   if (ctx.preview) void cancelPreview($).catch(() => undefined)
   ctx.preview = undefined
   ctx.inputStatus = undefined
@@ -161,11 +182,16 @@ export function contextExcerpt(text: string, limit: number): string {
 ${clean.slice(-(limit - head - 3))}`
 }
 
-export function rememberOpening(store: BilingualStore, rows: readonly { role: string; text: string; toolResults?: readonly unknown[] }[]) {
+export function rememberOpening<T extends { role: string; text: string; toolResults?: readonly unknown[] }>(
+  store: BilingualStore,
+  rows: readonly T[],
+  filter?: (row: T) => boolean,
+) {
   const opening = [...store.opening]
   for (const row of rows) {
     if (opening.length >= 2) break
-    if (row.role !== 'user' || row.toolResults?.length || !row.text?.trim() || contextExcerpt(row.text, 2_000) === store.summary) continue
+    if ((filter && !filter(row)) || row.role !== 'user' || row.toolResults?.length || !row.text?.trim()) continue
+    if (store.summary && contextExcerpt(row.text, 2_000) === store.summary) continue
     const text = contextExcerpt(row.text, 1_200)
     if (!opening.some(entry => entry.text === text)) opening.push({ id: 'u:' + hashTextCached(row.text), role: 'user', text })
   }
@@ -188,21 +214,31 @@ async function readPromptContext($: $, ctx: TranslatorCtx): Promise<ContextEntry
   const rows = Array.isArray(added) ? added : await $.session.messages({ last }).catch(() => [])
   if (generation !== ctx.generation) throw new StaleError()
   if (!Array.isArray(rows) || store.cursor !== cursor) return []
-  const visible = rows.filter(row => !row.uuid || ctx.rowBlocks.get(row.uuid) !== null)
+  const isVisible = (row: { uuid?: string }) => !row.uuid || ctx.rowBlocks.get(row.uuid) !== null
   if (!Array.isArray(added)) store.truncated = rows.length >= last
   if (store.opening.length < 2 && !store.truncated) {
-    rememberOpening(store, visible)
+    rememberOpening(store, rows, isVisible)
     scheduleSave($, store)
   }
   const opening = store.opening.map(row => ({ ...row, id: row.id?.startsWith('u:') ? row.id : 'u:' + (row.id ?? hashTextCached(row.text)), opening: true as const }))
   const summary = store.summary ? { id: 's:' + hashTextCached(store.summary), role: 'summary' as const, text: store.summary } : undefined
-  const recent = visible.filter(hasContextText).slice(-8).flatMap(({ role, text, uuid }) => {
+  const tail: typeof rows = []
+  for (let i = rows.length - 1; i >= 0 && tail.length < 8; i--) {
+    const row = rows[i]!
+    if (isVisible(row) && hasContextText(row)) tail.push(row)
+  }
+  tail.reverse()
+  const recent: ContextEntry[] = []
+  for (const { role, text, uuid } of tail) {
     const id = role[0] + ':' + hashTextCached(text)
-    if (role === 'user' && opening.some(entry => entry.id === id || entry.text === contextExcerpt(text, 1_200))) return []
-    if (summary && contextExcerpt(text, 2_000) === summary.text) return []
+    if (role === 'user' && opening.length) {
+      const openingText = contextExcerpt(text, 1_200)
+      if (opening.some(entry => entry.id === id || entry.text === openingText)) continue
+    }
+    if (summary && contextExcerpt(text, 2_000) === summary.text) continue
     const blockIds = uuid && ctx.rowBlocks.get(uuid)
-    return [{ id, role, text: contextExcerpt(text, 1_500), ...(blockIds && { blockIds }) }]
-  })
+    recent.push({ id, role, text: contextExcerpt(text, 1_500), ...(blockIds && { blockIds }) })
+  }
   const window = Array.isArray(added) ? [...store.recent, ...recent].slice(-8) : recent
   store.cursor = rows.at(-1)?.uuid ?? (Array.isArray(added) ? cursor : undefined)
   store.recent = window
@@ -266,10 +302,9 @@ export async function translateToStrictEnglish(
   signal.throwIfAborted()
   if (request.generation !== ctx.generation) throw new StaleError()
   notifyFailover($, ctx.daemon, res.failover)
-  const preamble = /^here(?: is|'s) (?:the |your )?(?:english |chinese )?(?:translation|translated (?:prompt|text)):\s*/i
   if (typeof res.english !== 'string' || !res.english.trim()) throw new Error('The prepared prompt was empty.')
   const draft = res.action === 'unchanged' && !restrictedInput(text) ? text : res.english
-  const english = assertZeroChineseOrThrow(preamble.test(text.trimStart()) ? draft : draft.replace(preamble, ''))
+  const english = assertZeroChineseOrThrow(PREAMBLE_RE.test(text.trimStart()) ? draft : draft.replace(PREAMBLE_RE, ''))
   return {
     english,
     action: res.action,
@@ -400,13 +435,18 @@ function startOutputs(
         if (group.length === 1 && (!manual || first.englishText.length > 12_000)) {
           const { id, englishText, isSummary } = first
           const params = { ...request, englishText, isSummary }
+          const activeKey = outputKey(id, isSummary)
           let streamed = ''
           const result = classicSync
             ? await daemonTranslateOutput($, ctx.daemon, params, signal)
             : await daemonTranslateOutputStream($, ctx.daemon, params, signal, chunk => {
                 if (signal.aborted) return
                 streamed = chunk === null ? '' : streamed + chunk
-                store.setOutput({ ...store.active.get(outputKey(id, isSummary))!, zh: streamed, status: streamed ? 'streaming' : 'pending' })
+                const rec = store.active.get(activeKey)
+                if (rec) {
+                  rec.zh = streamed
+                  rec.status = streamed ? 'streaming' : 'pending'
+                }
                 invalidateThrottled($, ctx)
               })
           if (signal.aborted) return
@@ -424,8 +464,7 @@ function startOutputs(
           queue.forEach(discard)
           return
         }
-        const global = ['QUOTA_EXHAUSTED', 'QUOTA_EXHAUSTED_NO_FALLBACK', 'AUTH_REQUIRED', 'CONFIG_ERROR',
-          'DAEMON_START_FAILED'].includes(code)
+        const global = GLOBAL_ERROR_CODES.has(code)
         const failed = [...pending.values()]
         if (global) {
           failed.push(...queue.splice(0))
@@ -469,17 +508,28 @@ export async function translateRounds($: $, ctx: TranslatorCtx, count: number | 
   const { store, outputEpoch: epoch, inFlightOutputs } = ctx
   const current = () => epoch === ctx.outputEpoch
   ctx.manualReads++
-  const rounds: BatchBlock[][] = []
+  const rounds: string[][] = []
   try {
     const last = count === 'all' ? 4096 : Math.min(4096, count * 40)
     const rows = await $.session.messages({ as: 'api', last })
     if (!current()) return
     for (const row of rows) {
-      const texts = row.content.flatMap(block => block.type === 'text' && typeof block.text === 'string' && block.text.trim() ? [block.text] : [])
       if (row.role === 'user') {
-        if (texts.length && !row.content.some(block => block.type === 'tool_result')) rounds.push([])
+        let hasText = false
+        let hasToolResult = false
+        for (const block of row.content) {
+          if (block.type === 'tool_result') { hasToolResult = true; break }
+          if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) hasText = true
+        }
+        if (hasText && !hasToolResult) rounds.push([])
       } else {
-        for (const englishText of texts) rounds.at(-1)?.push({ id: hashTextCached(englishText), englishText })
+        const round = rounds.at(-1)
+        if (!round) continue
+        for (const block of row.content) {
+          if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+            round.push(block.text)
+          }
+        }
       }
     }
     if (rows.length >= last && (count === 'all' || rounds.length < count)) {
@@ -488,11 +538,11 @@ export async function translateRounds($: $, ctx: TranslatorCtx, count: number | 
       if (!Array.isArray(all)) {
         $.ui.toast('Only the most recent ' + rows.length + ' messages are available.', { timeoutMs: 4_000 })
       } else {
-        const earlier: BatchBlock[][] = []
+        const earlier: string[][] = []
         for (const row of all) {
           if (!hasContextText(row)) continue
           if (row.role === 'user') earlier.push([])
-          else earlier.at(-1)?.push({ id: hashTextCached(row.text), englishText: row.text })
+          else earlier.at(-1)?.push(row.text)
         }
         rounds.unshift(...earlier.slice(0, Math.max(0, earlier.length - rounds.length)))
       }
@@ -500,7 +550,12 @@ export async function translateRounds($: $, ctx: TranslatorCtx, count: number | 
   } finally {
     if (current()) ctx.manualReads--
   }
-  const selected = (count === 'all' ? rounds : rounds.slice(-count)).flat().filter(block => needsOutputTranslation(block.englishText))
+  const selected: BatchBlock[] = []
+  for (const round of count === 'all' ? rounds : rounds.slice(-count)) {
+    for (const englishText of round) {
+      if (needsOutputTranslation(englishText)) selected.push({ id: hashTextCached(englishText), englishText })
+    }
+  }
   const pending = new Map<string, BatchBlock>()
   const translated = new Map<string, string>()
   const jobs = new Set<Promise<void>>()

@@ -1,25 +1,22 @@
 import { ConversationContext, addTokens } from './conversation.mjs'
-import { classifyError, protocolError } from './errors.mjs'
+import { classifiedError, classifyError, protocolError } from './errors.mjs'
 import {
   batchChunkHandler,
-  buildInputRefinePrompt,
   buildOutputBatchPrompt,
   buildOutputTranslatePrompt,
   buildQuestionsTranslatePrompt,
-  buildRedlineRejectionPrompt,
   INPUT_REFINE_SCHEMA,
   makeNonce,
-  MAX_REDLINE_RETRIES,
-  parseInputRefineResponse,
-  parseOutputBatchResponse,
   parseQuestionsTranslateResponse,
   QUESTIONS_TRANSLATE_SCHEMA,
+  runInputRefine,
   SESSION_PRIMER,
 } from './prompts.mjs'
 
 const DEFAULT_BASE_URL = 'https://generativelanguage.googleapis.com'
-const DEFAULT_MODEL = 'gemini-2.5-flash'
+const DEFAULT_MODEL = 'gemini-3.5-flash-lite'
 const REQUEST_TIMEOUT_MS = 60_000
+const SSE_META_RE = /^(?:event|id|retry):/
 
 const message = (role, text) => ({ role, parts: [{ text }] })
 
@@ -52,8 +49,13 @@ function extractGeminiText(payload, streaming = false) {
   const reason = candidate?.finishReason
   const intermediate = streaming && (!reason || reason === 'FINISH_REASON_UNSPECIFIED')
   if (!intermediate && reason !== 'STOP') throw protocolError('Gemini did not complete the response')
-  const parts = candidate?.content?.parts ?? []
-  const text = parts.map(p => p?.thought !== true && typeof p?.text === 'string' ? p.text : '').join('')
+  const parts = candidate?.content?.parts
+  let text = ''
+  if (parts) {
+    for (const p of parts) {
+      if (p?.thought !== true && typeof p?.text === 'string') text += p.text
+    }
+  }
   return { text, done: reason === 'STOP' }
 }
 
@@ -62,23 +64,16 @@ export class GeminiApiBackend {
     this.name = 'gemini-api'
     this.apiKey = String(config.geminiApiKey || process.env.GEMINI_API_KEY || '').trim()
     this.model = String(config.geminiModel || DEFAULT_MODEL).trim()
-    this.baseUrl = String(config.geminiBaseUrl || DEFAULT_BASE_URL).trim().replace(/\/+$/, '')
-    this.thinkingBudget = Number.isFinite(config.geminiThinkingBudget) ? config.geminiThinkingBudget : 0
-    this.thinkingConfig = /^gemini-2\.5-pro/.test(this.model) && this.thinkingBudget === 0
-      ? undefined : { thinkingBudget: this.thinkingBudget }
+    // Google's legacy 2.5 Flash endpoint now routes to 3.5 Flash-Lite.
+    this.useModelDefaults = /^gemini-(?:3\.|4[.-])/.test(this.model) ||
+      this.model === 'gemini-2.5-flash'
+    const thinkingBudget = Number.isFinite(config.geminiThinkingBudget) ? config.geminiThinkingBudget : 0
+    this.thinkingConfig = this.useModelDefaults || (/^gemini-2\.5-pro/.test(this.model) && thinkingBudget === 0)
+      ? undefined : { thinkingBudget }
     this.fetchImpl = config.fetchImpl ?? globalThis.fetch
     this.turns = 0
     this.lastLatencyMs = 0
     this.lastError = null
-    let endpoint
-    try {
-      endpoint = new URL(this.baseUrl)
-    } catch {}
-    if (endpoint?.protocol !== 'https:' &&
-        !(endpoint?.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(endpoint.hostname))) {
-      this.apiKey = ''
-      this.lastError = { kind: 'config', message: 'Gemini API requires HTTPS except on localhost or 127.0.0.1' }
-    }
     this.usageTotals = { inputTokens: 0, cachedReadTokens: 0, outputTokens: 0, thoughtsTokenCount: 0 }
     this.activeAbort = null
   }
@@ -88,7 +83,7 @@ export class GeminiApiBackend {
   }
 
   async ensureReady() {
-    if (this.lastError?.kind === 'config') throw Object.assign(new Error(this.lastError.message), { classified: this.lastError })
+    if (this.lastError?.kind === 'config') throw classifiedError(this.lastError)
     if (!this.apiKey) {
       throw Object.assign(new Error('Gemini API key is not configured (set geminiApiKey in /config or GEMINI_API_KEY env var)'), {
         classified: { kind: 'auth', halt: true, message: 'Gemini API key is not configured' },
@@ -99,7 +94,7 @@ export class GeminiApiBackend {
   endpoint(method, sse = false) {
     const encodedModel = encodeURIComponent(this.model)
     const suffix = sse ? '?alt=sse' : ''
-    return `${this.baseUrl}/v1beta/models/${encodedModel}:${method}${suffix}`
+    return `${DEFAULT_BASE_URL}/v1beta/models/${encodedModel}:${method}${suffix}`
   }
 
   async post(body, controller, signal, stream = false) {
@@ -121,19 +116,19 @@ export class GeminiApiBackend {
     throw geminiError(payload?.error, response.status)
   }
 
-  async callGenerate({ contents, responseSchema, temperature = 0.1, signal }) {
+  async executeGenerate({ contents, responseSchema, temperature, signal, stream, timeoutMsg }, handleResponse) {
     await this.ensureReady()
     signal?.throwIfAborted()
     const startedAt = performance.now()
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(new Error('Gemini API request timed out')), REQUEST_TIMEOUT_MS)
+    const timer = setTimeout(() => controller.abort(new Error(timeoutMsg)), REQUEST_TIMEOUT_MS)
     this.activeAbort = controller
 
     const body = {
       systemInstruction: { parts: [{ text: SESSION_PRIMER }] },
       contents,
       generationConfig: {
-        temperature,
+        temperature: this.useModelDefaults ? undefined : temperature,
         thinkingConfig: this.thinkingConfig,
         ...(responseSchema
           ? { responseMimeType: 'application/json', responseSchema }
@@ -142,84 +137,72 @@ export class GeminiApiBackend {
     }
 
     try {
-      const response = await this.post(body, controller, signal)
-      const data = parseResponse(await response.text())
-      const { text } = extractGeminiText(data)
-      const usage = mapGeminiUsage(data.usageMetadata)
+      const response = await this.post(body, controller, signal, stream)
+      const { text, usage } = await handleResponse(response)
       this.recordMetrics(usage, performance.now() - startedAt)
       return { text, usage, latencyMs: this.lastLatencyMs }
     } catch (err) {
       if (err?.errorCode === 'INVALID_RESPONSE') throw err
       const classified = err?.classified ?? classifyError(err, '', 'gemini-api')
       this.lastError = classified
-      throw Object.assign(new Error(classified.message), { classified, cause: err })
+      throw classifiedError(classified, err)
     } finally {
       clearTimeout(timer)
       if (this.activeAbort === controller) this.activeAbort = null
     }
   }
 
-  async callStreamGenerate({ contents, temperature = 0.2, signal }, onDelta) {
-    await this.ensureReady()
-    signal?.throwIfAborted()
-    const startedAt = performance.now()
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(new Error('Gemini API stream timed out')), REQUEST_TIMEOUT_MS)
-    this.activeAbort = controller
+  callGenerate({ contents, responseSchema, temperature = 0.1, signal }) {
+    return this.executeGenerate(
+      { contents, responseSchema, temperature, signal, stream: false, timeoutMsg: 'Gemini API request timed out' },
+      async response => {
+        const data = parseResponse(await response.text())
+        const { text } = extractGeminiText(data)
+        return { text, usage: mapGeminiUsage(data.usageMetadata) }
+      },
+    )
+  }
 
-    const body = {
-      systemInstruction: { parts: [{ text: SESSION_PRIMER }] },
-      contents,
-      generationConfig: { temperature, thinkingConfig: this.thinkingConfig },
-    }
-
-    try {
-      const response = await this.post(body, controller, signal, true)
-      let fullText = ''
-      let lastUsage = null
-      let stopped = false
-      const parse = chunk => {
-        for (const rawLine of chunk.split('\n')) {
-          const line = rawLine.trim()
-          if (!line || line.startsWith(':') || /^(?:event|id|retry):/.test(line)) continue
-          if (!line.startsWith('data:')) throw protocolError()
-          const data = line.slice(5).trim()
-          if (!data || data === '[DONE]') continue
-          const payload = parseResponse(data)
-          const { text, done } = extractGeminiText(payload, true)
-          if (stopped && payload.candidates?.length) throw protocolError()
-          stopped ||= done
-          lastUsage = mapGeminiUsage(payload.usageMetadata) ?? lastUsage
-          if (text) {
-            fullText += text
-            onDelta?.(text)
+  callStreamGenerate({ contents, temperature = 0.2, signal }, onDelta) {
+    return this.executeGenerate(
+      { contents, temperature, signal, stream: true, timeoutMsg: 'Gemini API stream timed out' },
+      async response => {
+        let fullText = ''
+        let lastUsage = null
+        let stopped = false
+        const parse = chunk => {
+          for (const rawLine of chunk.split('\n')) {
+            const line = rawLine.trim()
+            if (!line || line.startsWith(':') || SSE_META_RE.test(line)) continue
+            if (!line.startsWith('data:')) throw protocolError()
+            const data = line.slice(5).trim()
+            if (!data || data === '[DONE]') continue
+            const payload = parseResponse(data)
+            const { text, done } = extractGeminiText(payload, true)
+            if (stopped && payload.candidates?.length) throw protocolError()
+            stopped ||= done
+            lastUsage = mapGeminiUsage(payload.usageMetadata) ?? lastUsage
+            if (text) {
+              fullText += text
+              onDelta?.(text)
+            }
           }
         }
-      }
-      const decoder = new TextDecoder()
-      let buffer = ''
-      for await (const chunk of response.body) {
-        buffer += decoder.decode(chunk, { stream: true })
-        const end = buffer.lastIndexOf('\n') + 1
-        if (end) {
-          parse(buffer.slice(0, end))
-          buffer = buffer.slice(end)
+        const decoder = new TextDecoder()
+        let buffer = ''
+        for await (const chunk of response.body) {
+          buffer += decoder.decode(chunk, { stream: true })
+          const end = buffer.lastIndexOf('\n') + 1
+          if (end) {
+            parse(buffer.slice(0, end))
+            buffer = buffer.slice(end)
+          }
         }
-      }
-      parse(buffer + decoder.decode())
-      if (!stopped) throw protocolError('Gemini stream ended early')
-
-      this.recordMetrics(lastUsage, performance.now() - startedAt)
-      return { text: fullText, usage: lastUsage, latencyMs: this.lastLatencyMs }
-    } catch (err) {
-      if (err?.errorCode === 'INVALID_RESPONSE') throw err
-      const classified = err?.classified ?? classifyError(err, '', 'gemini-api')
-      this.lastError = classified
-      throw Object.assign(new Error(classified.message), { classified, cause: err })
-    } finally {
-      clearTimeout(timer)
-      if (this.activeAbort === controller) this.activeAbort = null
-    }
+        parse(buffer + decoder.decode())
+        if (!stopped) throw protocolError('Gemini stream ended early')
+        return { text: fullText, usage: lastUsage }
+      },
+    )
   }
 
   recordMetrics(usage, elapsedMs) {
@@ -250,57 +233,15 @@ export class GeminiApiBackend {
   }
 
   translateInput(req) {
-    const nonce = makeNonce()
-    return this.runTask(req, send => this.refineInput(req, send, nonce))
-  }
-
-  async refineInput({ text, kind = 'prompt', englishPolicy = 'polish' }, send, nonce) {
-    const taskPrompt = buildInputRefinePrompt({ text, kind, englishPolicy, nonce, format: 'json' })
-    const initial = await send(taskPrompt, { responseSchema: INPUT_REFINE_SCHEMA })
-    let parsed = parseInputRefineResponse(initial.text, { originalText: text, nonce, format: 'json' })
-    let { usage, latencyMs } = initial
-    let redlineRetries = 0
-    const autoReplacedSymbols = [...parsed.autoReplacedSymbols]
-
-    for (let attempt = 1; attempt <= MAX_REDLINE_RETRIES && parsed.needsRevision; attempt++) {
-      redlineRetries = attempt
-      const rejectionPrompt = buildRedlineRejectionPrompt({
-        analysis: parsed.forbiddenAnalysis,
-        nonce,
-        attempt,
-        maxRetries: MAX_REDLINE_RETRIES,
-        format: 'json',
-      })
-      const retry = await send(rejectionPrompt, { responseSchema: INPUT_REFINE_SCHEMA, temperature: 0 })
-      latencyMs += retry.latencyMs
-      usage = addTokens(usage, retry.usage)
-      parsed = parseInputRefineResponse(retry.text, { originalText: text, nonce, format: 'json' })
-      if (parsed.autoReplacedSymbols.length) autoReplacedSymbols.push(...parsed.autoReplacedSymbols)
-    }
-
-    if (parsed.needsRevision) {
-      throw Object.assign(
-        new Error(
-          `Translation blocked after ${MAX_REDLINE_RETRIES} retries. The result still contains restricted content (${parsed.forbiddenSummary}).`,
-        ),
-        {
-          errorCode: 'RED_LINE_CJK_REMAINING',
-          retriesAttempted: MAX_REDLINE_RETRIES,
-          forbidden: parsed.forbidden,
-        },
-      )
-    }
-
-    return {
-      action: parsed.action,
-      english: parsed.english,
-      notes: parsed.notes,
-      usage,
-      latencyMs,
-      redlineRetries,
-      autoReplacedSymbols,
-      model: this.model,
-    }
+    return this.runTask(req, send => runInputRefine({
+      text: req.text,
+      kind: req.kind,
+      englishPolicy: req.englishPolicy,
+      format: 'json',
+      sendInitial: prompt => send(prompt, { responseSchema: INPUT_REFINE_SCHEMA }),
+      sendRetry: prompt => send(prompt, { responseSchema: INPUT_REFINE_SCHEMA, temperature: 0 }),
+      getModel: () => this.model,
+    }))
   }
 
   async translateOutput(req, onDelta) {
@@ -328,9 +269,9 @@ export class GeminiApiBackend {
   async translateBatch(req, onItem) {
     const nonce = makeNonce()
     return this.runTask(req, async send => {
-      const { text } = await send(buildOutputBatchPrompt(req.blocks, nonce), {}, batchChunkHandler(nonce, onItem))
-      const items = parseOutputBatchResponse(text, nonce)
-      return { items }
+      const onChunk = batchChunkHandler(nonce, onItem)
+      const { text } = await send(buildOutputBatchPrompt(req.blocks, nonce), {}, onChunk)
+      return { items: onChunk.finish(text, req.blocks.length) }
     })
   }
 

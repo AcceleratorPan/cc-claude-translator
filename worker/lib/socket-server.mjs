@@ -4,6 +4,8 @@ import http from 'node:http'
 import net from 'node:net'
 import path from 'node:path'
 
+const HASH_DIR_RE = /^[a-f0-9]{8}(?:[a-f0-9]{4})?$/
+
 function socketActive(file) {
   return new Promise(resolve => {
     const socket = net.createConnection(file)
@@ -11,7 +13,7 @@ function socketActive(file) {
       socket.destroy()
       resolve(true)
     })
-    socket.once('error', err => resolve(!['ENOENT', 'ECONNREFUSED'].includes(err.code)))
+    socket.once('error', err => resolve(err.code !== 'ENOENT' && err.code !== 'ECONNREFUSED'))
   })
 }
 
@@ -23,7 +25,7 @@ export async function cleanStaleDirectories(socketPath, agyCwd) {
     if (!root || path.basename(root) !== name) continue
     const entries = await fs.promises.readdir(root, { withFileTypes: true }).catch(() => [])
     for (const entry of entries) {
-      if (!entry.isDirectory() || !/^[a-f0-9]{8}(?:[a-f0-9]{4})?$/.test(entry.name)) continue
+      if (!entry.isDirectory() || !HASH_DIR_RE.test(entry.name)) continue
       const dir = path.join(root, entry.name)
       try {
         if ((await fs.promises.stat(dir)).mtimeMs >= cutoff) continue
@@ -82,9 +84,6 @@ export function listenUnixSocket(socketPath, token, onRequest) {
         if (finalObj !== undefined) this.write(finalObj)
         if (!started) this.start(200)
         response.end()
-      },
-      get closed() {
-        return response.destroyed || response.writableEnded
       },
     }
 

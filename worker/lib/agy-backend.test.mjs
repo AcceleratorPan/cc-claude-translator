@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import test from 'node:test'
+import test, { after, before } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   assertCompliantAgyArgs,
@@ -14,7 +14,10 @@ import { AgyBackend } from './agy-backend.mjs'
 import { hashText } from './cjk-guard.mjs'
 import { SESSION_PRIMER } from './prompts.mjs'
 
-const FAKE_AGY = fileURLToPath(new URL('../../test/fixtures/fake-agy.mjs', import.meta.url))
+const fixtures = fileURLToPath(new URL('../../test/fixtures/', import.meta.url))
+const originalPath = process.env.PATH
+before(() => { process.env.PATH = fixtures + path.delimiter + originalPath })
+after(() => { process.env.PATH = originalPath })
 
 function makeTempLog() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-tr-test-'))
@@ -49,14 +52,14 @@ test('compliance guards enforce documented 1x ACP flags and standalone Gemini mo
   assert.throws(() => assertCompliantAgyModel('claude-opus-5-5-high'), /non-Gemini/)
   assert.throws(() => assertCompliantAgyModel('gpt-5'), /non-Gemini/)
   assert.throws(() => assertCompliantAgyModel('gemini-pro-orchestrator'), /orchestrator/)
-  assert.throws(() => new AgyBackend({ agyPath: FAKE_AGY, agyModel: 'claude-sonnet-5-5-medium' }), /non-Gemini/)
+  assert.throws(() => new AgyBackend({ agyModel: 'claude-sonnet-5-5-medium' }), /non-Gemini/)
 })
 
 test('AgyBackend runs in isolated empty sandbox, sets gemini-4-hydrogen-medium, denies all permissions, and streams Chinese', async () => {
   const { dir, logFile } = makeTempLog()
   const prevScenario = process.env.FAKE_AGY_SCENARIO
   process.env.FAKE_AGY_SCENARIO = JSON.stringify({ logFile, attemptPermissionOnTurn: 1 })
-  const backend = new AgyBackend({ agyPath: FAKE_AGY, agyModel: 'gemini-4-hydrogen-medium', agyEffort: 'inherit' })
+  const backend = new AgyBackend({ agyModel: 'gemini-4-hydrogen-medium' })
   try {
     await backend.prime({})
     assert.deepEqual(readLogs(logFile).filter(e => e.type === 'rpc').map(e => e.method), ['initialize'])
@@ -147,7 +150,7 @@ test('AgyBackend directly replaces simple fullwidth symbols without retrying Gem
   // Case 0: Only simple fullwidth/CJK symbols -> fixed directly in 1 turn (0 retries!)
   const run0 = makeTempLog()
   process.env.FAKE_AGY_SCENARIO = JSON.stringify({ logFile: run0.logFile, leakSimpleSymbolsOnly: true })
-  const backend0 = new AgyBackend({ agyPath: FAKE_AGY })
+  const backend0 = new AgyBackend()
   try {
     const clean = await backend0.translateInput({ text: '检查 auth.ts 第42行登录流程', kind: 'prompt' })
     assert.equal(clean.english, 'Check `src/auth.ts`: line 42, and inspect the [Login] flow(v2)!')
@@ -167,7 +170,7 @@ test('AgyBackend directly replaces simple fullwidth symbols without retrying Gem
     leakCjkCount: 2,
     finalReplyWithFullwidthComma: true,
   })
-  const backend1 = new AgyBackend({ agyPath: FAKE_AGY })
+  const backend1 = new AgyBackend()
   try {
     const fixed = await backend1.translateInput({ text: '修一下登录和设置的问题', kind: 'prompt' })
     // Even the final Retry 2 reply's stray fullwidth comma is auto-replaced cleanly!
@@ -199,7 +202,7 @@ test('AgyBackend directly replaces simple fullwidth symbols without retrying Gem
   // Case 2: All 3 attempts (initial + 2 retries) still contain Han -> fail closed with RED_LINE_CJK_REMAINING.
   const run2 = makeTempLog()
   process.env.FAKE_AGY_SCENARIO = JSON.stringify({ logFile: run2.logFile, alwaysLeakCjk: true })
-  const backend2 = new AgyBackend({ agyPath: FAKE_AGY })
+  const backend2 = new AgyBackend()
   try {
     await assert.rejects(
       () => backend2.translateInput({ text: '修一下登录', kind: 'prompt' }),
@@ -227,7 +230,7 @@ test('tool notifications cancel the turn and reset the session, unrelated creden
   const saved = { ...process.env }
   for (const key of keys) process.env[key] = 'synthetic'
   process.env.FAKE_AGY_SCENARIO = JSON.stringify({ logFile, keys, toolOnTurn: 1 })
-  const backend = new AgyBackend({ agyPath: FAKE_AGY })
+  const backend = new AgyBackend()
   t.after(async () => {
     await backend.close()
     for (const key of [...keys, 'FAKE_AGY_SCENARIO']) {

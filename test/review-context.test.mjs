@@ -39,13 +39,15 @@ test('Gemini bounds the context and never replays unconfirmed drafts', async () 
   assert.equal(conversation.fed.size, 0)
 })
 
-test('Gemini request and stream honor the thinking budget including the Pro exception', async () => {
+test('Gemini request and stream use model defaults for Flash-Lite and its official legacy alias', async () => {
   const configs = []
-  for (const [geminiModel, geminiThinkingBudget] of [[undefined], ['gemini-2.5-pro'], ['gemini-2.5-pro', 256]]) {
+  const cases = [[undefined], ['gemini-2.5-flash'], ['gemini-2.5-pro'], ['gemini-2.5-pro', 256]]
+  for (const [geminiModel, geminiThinkingBudget] of cases) {
     const gemini = new GeminiApiBackend({
       geminiApiKey: 'mock', geminiModel, geminiThinkingBudget,
       async fetchImpl(_, { body }) {
-        configs.push(JSON.parse(body).generationConfig.thinkingConfig?.thinkingBudget)
+        const { temperature, thinkingConfig } = JSON.parse(body).generationConfig
+        configs.push([temperature, thinkingConfig?.thinkingBudget])
         const reply = '{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"OK"}]}}]}'
         return new Response(_.includes('streamGenerateContent') ? 'data: ' + reply : reply)
       },
@@ -53,39 +55,32 @@ test('Gemini request and stream honor the thinking budget including the Pro exce
     await gemini.callGenerate({ contents: [] })
     await gemini.callStreamGenerate({ contents: [] })
   }
-  assert.deepEqual(configs, [0, 0, undefined, undefined, 256, 256])
-})
-
-test('Gemini rejects insecure remote URLs before transmitting the API key', async () => {
-  for (const geminiBaseUrl of ['http://remote.test', 'http://localhost.example', 'not a URL']) {
-    const gemini = new GeminiApiBackend({ geminiBaseUrl, geminiApiKey: 'key', fetchImpl: () => assert.fail() })
-    assert.equal(gemini.isConfigured(), false)
-    assert.match(gemini.getStatus().lastError, /HTTPS/)
-    await assert.rejects(gemini.callGenerate({ contents: [] }), /HTTPS/)
-  }
-  for (const geminiBaseUrl of ['https://remote.test', 'http://localhost:8080', 'http://127.0.0.1']) {
-    assert.ok(new GeminiApiBackend({ geminiBaseUrl, geminiApiKey: 'key' }).isConfigured())
-  }
+  assert.deepEqual(configs, [
+    [undefined, undefined], [undefined, undefined],
+    [undefined, undefined], [undefined, undefined],
+    [0.1, undefined], [0.2, undefined],
+    [0.1, 256], [0.2, 256],
+  ])
 })
 
 test('agy reuses option IDs and skips matching settings on rotated sessions', async () => {
   const agyModel = 'gemini-2.5-flash'
-  const agy = new AgyBackend({ agyModel, agyEffort: 'low' })
+  const agy = new AgyBackend({ agyModel })
   const calls = []
   const client = { request: async (_, { configId }) => calls.push(configId) }
   const mode = { id: 'mode', currentValue: 'plan' }
   await agy.applySessionConfig(client, 'one', { configOptions: [
     { id: 'm', category: 'model' }, { id: 'e', category: 'thought_level' }, mode,
   ] })
-  assert.deepEqual(calls, ['m', 'e'])
+  assert.deepEqual(calls, ['m'])
   await agy.applySessionConfig(client, 'two', { configOptions: [
     { id: 'm', currentValue: agyModel }, { id: 'e', currentValue: 'low' }, mode,
   ] })
-  assert.deepEqual(calls, ['m', 'e'])
+  assert.deepEqual(calls, ['m'])
   const blank = new AgyBackend({ agyModel: '' })
   await blank.applySessionConfig(client, 'three', { models: { currentModelId: agyModel }, configOptions: [mode] })
   assert.equal(blank.getStatus().model, agyModel)
-  assert.deepEqual(calls, ['m', 'e'])
+  assert.deepEqual(calls, ['m'])
 })
 
 test('Gemini retains assistant context and intervening deltas without replaying translations', async () => {
@@ -135,14 +130,14 @@ test('a provider change seeds the destination with recent context in both direct
   assert.ok(apiPrompt.includes('Next step.'))
 })
 
-test('a cached compound model respects a matching explicit effort on rotation', async () => {
+test('a cached compound model keeps the matching model effort on rotation', async () => {
   const agyModel = 'gemini-4-hydrogen-medium'
-  const agy = new AgyBackend({ agyModel, agyEffort: 'low' })
+  const agy = new AgyBackend({ agyModel })
   const calls = []
   const client = { request: async method => calls.push(method) }
   const configOptions = [
     { id: 'model', currentValue: agyModel },
-    { id: 'thought_level', currentValue: 'low' },
+    { id: 'thought_level', currentValue: 'medium' },
     { id: 'mode', currentValue: 'plan' },
   ]
   await agy.applySessionConfig(client, 'one', {
@@ -150,7 +145,7 @@ test('a cached compound model respects a matching explicit effort on rotation', 
   })
   await agy.applySessionConfig(client, 'two', { configOptions })
   assert.deepEqual(calls, [])
-  assert.equal(agy.getStatus().effort, 'low')
+  assert.equal(agy.getStatus().effort, 'medium')
 })
 
 test('same text keeps both roles and ephemeral feedback cannot seed the main ring', async () => {

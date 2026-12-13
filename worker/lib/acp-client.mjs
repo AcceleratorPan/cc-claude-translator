@@ -4,17 +4,20 @@ import { createInterface } from 'node:readline'
 export const AGENT_FLAGS = ['--agent', '-agent']
 
 const DISALLOWED_COMPLIANCE_FLAGS = [
-  { flags: ['--agent', '-agent'], reason: 'custom agent flag violates 1x standard tier guardrail' },
   { flags: ['--override_user_agent_name', '-override_user_agent_name'], reason: 'client user-agent spoofing is prohibited' },
   { flags: ['--cloud_code_endpoint', '-cloud_code_endpoint'], reason: 'custom internal endpoint override is prohibited' },
   { flags: ['--dangerously-skip-permissions'], reason: 'translator sandbox must never auto-approve tool permissions' },
   { flags: ['--include-default-customizations'], reason: 'must invoke unmodified Antigravity runtime via documented ACP flags only' },
 ]
 
+function matchesFlag(arg, flags) {
+  return flags.some(flag => arg === flag || arg.startsWith(`${flag}=`))
+}
+
 /** Enforces 1x standard AGY tier: never pass --agent / -agent flags. */
 export function assertNoAgentFlag(argv) {
   for (const arg of argv) {
-    if (AGENT_FLAGS.includes(arg) || AGENT_FLAGS.some(flag => arg.startsWith(`${flag}=`))) {
+    if (matchesFlag(arg, AGENT_FLAGS)) {
       throw new Error('refusing to start agy with a custom agent flag (must remain on 1x standard tier)')
     }
   }
@@ -32,7 +35,7 @@ export function assertCompliantAgyArgs(argv) {
   assertNoAgentFlag(argv)
   for (const arg of argv) {
     for (const rule of DISALLOWED_COMPLIANCE_FLAGS) {
-      if (rule.flags.includes(arg) || rule.flags.some(flag => arg.startsWith(`${flag}=`))) {
+      if (matchesFlag(arg, rule.flags)) {
         throw new Error(`refusing non-compliant agy flag "${arg}": ${rule.reason}`)
       }
     }
@@ -61,8 +64,13 @@ export function buildTranslatorAgyArgs() {
   return assertCompliantAgyArgs(['acp', '--stdio', '--sandbox'])
 }
 
+const STRIPPED_ENV_KEYS = [
+  'GEMINI_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN',
+  'OPENAI_API_KEY', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN',
+]
+
 export class AcpClient {
-  constructor(agyPath, args, cwd, { onNotification, onRequest } = {}) {
+  constructor(args, cwd, { onNotification, onRequest } = {}) {
     assertCompliantAgyArgs(args)
     this.nextId = 1
     this.pending = new Map()
@@ -74,11 +82,8 @@ export class AcpClient {
     this.stderr = ''
 
     const env = { ...process.env }
-    for (const key of [
-      'GEMINI_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN',
-      'OPENAI_API_KEY', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN',
-    ]) delete env[key]
-    this.child = spawn(agyPath, args, {
+    for (const key of STRIPPED_ENV_KEYS) delete env[key]
+    this.child = spawn('agy', args, {
       cwd,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],

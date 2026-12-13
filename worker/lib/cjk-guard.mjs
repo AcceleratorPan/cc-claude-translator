@@ -19,85 +19,46 @@ const ASCII_DIGIT_RE = /[0-9]/
  * Han characters, Bopomofo, halfwidth Katakana/Hangul, and currency symbols (e.g. ￥)
  * are intentionally excluded and must be handled by Gemini or blocked.
  */
-const SIMPLE_SYMBOL_SPECS = new Map([
-  // CJK symbols & punctuation (U+3000..U+303F)
-  ['\u3000', { ascii: ' ', space: 'none' }],
-  ['、', { ascii: ',', space: 'comma' }],
-  ['。', { ascii: '.', space: 'period' }],
-  ['〈', { ascii: '<', space: 'none' }],
-  ['〉', { ascii: '>', space: 'none' }],
-  ['《', { ascii: '"', space: 'open' }],
-  ['》', { ascii: '"', space: 'close' }],
-  ['「', { ascii: '"', space: 'open' }],
-  ['」', { ascii: '"', space: 'close' }],
-  ['『', { ascii: "'", space: 'open' }],
-  ['』', { ascii: "'", space: 'close' }],
-  ['【', { ascii: '[', space: 'open' }],
-  ['】', { ascii: ']', space: 'close' }],
-  ['〔', { ascii: '[', space: 'open' }],
-  ['〕', { ascii: ']', space: 'close' }],
-  ['〖', { ascii: '[', space: 'open' }],
-  ['〗', { ascii: ']', space: 'close' }],
-  ['〘', { ascii: '[', space: 'open' }],
-  ['〙', { ascii: ']', space: 'close' }],
-  ['〚', { ascii: '[', space: 'open' }],
-  ['〛', { ascii: ']', space: 'close' }],
-  ['〜', { ascii: '~', space: 'none' }],
-  ['〝', { ascii: '"', space: 'open' }],
-  ['〞', { ascii: '"', space: 'close' }],
-  ['〟', { ascii: '"', space: 'close' }],
-  ['〰', { ascii: '~', space: 'none' }],
-
-  // Fullwidth white parens & halfwidth CJK punctuation (U+FF5F..U+FF65, U+FFE3..U+FFE4)
-  ['｟', { ascii: '(', space: 'none' }],
-  ['｠', { ascii: ')', space: 'none' }],
-  ['｡', { ascii: '.', space: 'period' }],
-  ['｢', { ascii: '"', space: 'open' }],
-  ['｣', { ascii: '"', space: 'close' }],
-  ['､', { ascii: ',', space: 'comma' }],
-  ['･', { ascii: '-', space: 'none' }],
-  ['￣', { ascii: '~', space: 'none' }],
-  ['￤', { ascii: '|', space: 'none' }],
-
-  // Small form variants (U+FE50..U+FE6B)
-  ['﹐', { ascii: ',', space: 'comma' }],
-  ['﹑', { ascii: ',', space: 'comma' }],
-  ['﹒', { ascii: '.', space: 'period' }],
-  ['﹔', { ascii: ';', space: 'trail' }],
-  ['﹕', { ascii: ':', space: 'colon' }],
-  ['﹖', { ascii: '?', space: 'trail' }],
-  ['﹗', { ascii: '!', space: 'trail' }],
-  ['﹘', { ascii: '-', space: 'none' }],
-  ['﹙', { ascii: '(', space: 'none' }],
-  ['﹚', { ascii: ')', space: 'none' }],
-  ['﹛', { ascii: '{', space: 'none' }],
-  ['﹜', { ascii: '}', space: 'none' }],
-  ['﹝', { ascii: '[', space: 'none' }],
-  ['﹞', { ascii: ']', space: 'none' }],
-  ['﹟', { ascii: '#', space: 'none' }],
-  ['﹠', { ascii: '&', space: 'none' }],
-  ['﹡', { ascii: '*', space: 'none' }],
-  ['﹢', { ascii: '+', space: 'none' }],
-  ['﹣', { ascii: '-', space: 'none' }],
-  ['﹤', { ascii: '<', space: 'none' }],
-  ['﹥', { ascii: '>', space: 'none' }],
-  ['﹦', { ascii: '=', space: 'none' }],
-  ['﹨', { ascii: '\\', space: 'none' }],
-  ['﹪', { ascii: '%', space: 'none' }],
-  ['﹫', { ascii: '@', space: 'none' }],
-
-  // Vertical presentation forms (U+FE10..U+FE19)
-  ['︐', { ascii: ',', space: 'comma' }],
-  ['︑', { ascii: ',', space: 'comma' }],
-  ['︒', { ascii: '.', space: 'period' }],
-  ['︓', { ascii: ':', space: 'colon' }],
-  ['︔', { ascii: ';', space: 'trail' }],
-  ['︕', { ascii: '!', space: 'trail' }],
-  ['︖', { ascii: '?', space: 'trail' }],
-  ['︗', { ascii: '[', space: 'open' }],
-  ['︘', { ascii: ']', space: 'close' }],
-  ['︙', { ascii: '...', space: 'none' }],
-])
+const SIMPLE_SYMBOL_SPECS = new Map()
+for (const [chars, ascii, space] of [
+  // CJK symbols & punctuation, halfwidth/fullwidth, small & vertical forms
+  ['\u3000', ' ', 'none'],
+  ['、､﹐﹑︐︑', ',', 'comma'],
+  ['。｡﹒︒', '.', 'period'],
+  ['﹕︓', ':', 'colon'],
+  ['﹔︔', ';', 'trail'],
+  ['﹖︖', '?', 'trail'],
+  ['﹗︕', '!', 'trail'],
+  ['《「〝｢', '"', 'open'],
+  ['》」〞〟｣', '"', 'close'],
+  ['『', "'", 'open'],
+  ['』', "'", 'close'],
+  ['【〔〖〘〚︗', '[', 'open'],
+  ['】〕〗〙〛︘', ']', 'close'],
+  ['〈﹤', '<', 'none'],
+  ['〉﹥', '>', 'none'],
+  ['〜〰￣', '~', 'none'],
+  ['｟﹙', '(', 'none'],
+  ['｠﹚', ')', 'none'],
+  ['･﹘﹣', '-', 'none'],
+  ['￤', '|', 'none'],
+  ['﹛', '{', 'none'],
+  ['﹜', '}', 'none'],
+  ['﹝', '[', 'none'],
+  ['﹞', ']', 'none'],
+  ['﹟', '#', 'none'],
+  ['﹠', '&', 'none'],
+  ['﹡', '*', 'none'],
+  ['﹢', '+', 'none'],
+  ['﹦', '=', 'none'],
+  ['﹨', '\\', 'none'],
+  ['﹪', '%', 'none'],
+  ['﹫', '@', 'none'],
+  ['︙', '...', 'none'],
+]) {
+  const spec = { ascii, space }
+  for (const ch of chars) SIMPLE_SYMBOL_SPECS.set(ch, spec)
+}
 
 function getSimpleSymbolSpec(ch) {
   const direct = SIMPLE_SYMBOL_SPECS.get(ch)
@@ -152,21 +113,28 @@ export function replaceSimpleForbiddenSymbols(text, { skipCode = true } = {}) {
 
   const segments = skipCode ? splitCodeSegments(text) : [{ text, isCode: false }]
   for (const part of segments) {
-    if (part.isCode) {
+    if (part.isCode || !FORBIDDEN_CHINESE_RE.test(part.text)) {
       out += part.text
       continue
     }
-    const chars = Array.from(part.text)
-    for (let i = 0; i < chars.length; i++) {
-      const ch = chars[i]
+    FORBIDDEN_CHINESE_GLOBAL_RE.lastIndex = 0
+    let cursor = 0
+    let m
+    while ((m = FORBIDDEN_CHINESE_GLOBAL_RE.exec(part.text)) !== null) {
+      const ch = m[0]
       const spec = getSimpleSymbolSpec(ch)
-      if (!spec) {
-        out += ch
-        continue
-      }
+      if (!spec) continue
 
+      out += part.text.slice(cursor, m.index)
+      const nextIdx = m.index + ch.length
       const prevOut = out.length > 0 ? out[out.length - 1] : ''
-      const rawNext = chars[i + 1] ?? text[part.end] ?? ''
+      let rawNext = ''
+      if (nextIdx < part.text.length) {
+        const cp = part.text.codePointAt(nextIdx)
+        rawNext = cp > 0xffff ? part.text.slice(nextIdx, nextIdx + 2) : part.text[nextIdx]
+      } else {
+        rawNext = text[part.end] ?? ''
+      }
       const nextResolved = rawNext ? getSimpleSymbolSpec(rawNext)?.ascii?.[0] ?? rawNext : ''
 
       let piece = spec.ascii
@@ -185,6 +153,7 @@ export function replaceSimpleForbiddenSymbols(text, { skipCode = true } = {}) {
       }
 
       out += piece
+      cursor = nextIdx
       replacedCount++
 
       const existing = recordMap.get(ch)
@@ -199,6 +168,7 @@ export function replaceSimpleForbiddenSymbols(text, { skipCode = true } = {}) {
         })
       }
     }
+    if (cursor < part.text.length) out += part.text.slice(cursor)
   }
 
   return {
@@ -225,9 +195,21 @@ export function containsForbiddenChinese(text) {
   return typeof text === 'string' && FORBIDDEN_CHINESE_RE.test(text)
 }
 
-const fencedCode = /^[ \t]*(`{3,}(?=[^`\n]*\n)|~{3,}(?!~))[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$/gm
+const FENCED_CODE_RE = /^[ \t]*(`{3,}(?=[^`\n]*\n)|~{3,}(?!~))[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$/gm
+const INLINE_CODE_RE = /(?<!`)(`+)(?!`)([^\n]*?[^`\n])\1(?!`)/g
+const TYPOGRAPHY_RE = /[\u2013\u2014\u2018-\u201F\u2026\u00A0]|\r\n/g
+const TYPOGRAPHY_MAP = {
+  '\u2018': "'", '\u2019': "'", '\u201A': "'", '\u201B': "'",
+  '\u201C': '"', '\u201D': '"', '\u201E': '"', '\u201F': '"',
+  '\u2026': '...', '\u2013': ' - ', '\u2014': ' - ', '\u00A0': ' ', '\r\n': '\n',
+}
 
 export function splitCodeSegments(text) {
+  if (!text) return []
+  const hasTick = text.includes('`')
+  const hasFence = (hasTick && text.includes('```')) || text.includes('~~~')
+  if (!hasTick && !hasFence) return [{ isCode: false, text, start: 0, end: text.length }]
+
   const segments = []
   let start = 0
   function append(end, isCode) {
@@ -235,32 +217,40 @@ export function splitCodeSegments(text) {
     start = end
   }
   function inline(end) {
+    if (!hasTick) return append(end, false)
     const offset = start
-    for (const match of text.slice(start, end).matchAll(/(?<!`)(`+)(?!`)([^\n]*?[^`\n])\1(?!`)/g)) {
+    for (const match of text.slice(start, end).matchAll(INLINE_CODE_RE)) {
       const index = offset + match.index
       append(index, false)
       append(index + match[0].length, true)
     }
     append(end, false)
   }
-  for (const match of text.matchAll(fencedCode)) {
-    inline(match.index)
-    append(match.index + match[0].length, true)
+  if (hasFence) {
+    for (const match of text.matchAll(FENCED_CODE_RE)) {
+      inline(match.index)
+      append(match.index + match[0].length, true)
+    }
   }
   inline(text.length)
   return segments
 }
 
 export function maskCodeForGuard(text, allowed) {
-  return splitCodeSegments(text).map(part => part.isCode && (!allowed || allowed.has(part.text)) ? part.text.replace(/[^\n]/g, ' ') : part.text).join('')
+  if (!text.includes('`') && !text.includes('~~~')) return text
+  return splitCodeSegments(text)
+    .map(part => !(part.isCode && (!allowed || allowed.has(part.text))) ? part.text : part.text.includes('\n') ? part.text.replace(/[^\n]/g, ' ') : ' '.repeat(part.text.length))
+    .join('')
 }
 
 export function restrictedInput(text) {
-  return containsForbiddenChinese(maskCodeForGuard(text))
+  if (!containsForbiddenChinese(text)) return false
+  const masked = maskCodeForGuard(text)
+  return masked === text || containsForbiddenChinese(masked)
 }
 
 export function findForbiddenChinese(text, limit = 8, { skipCode = true } = {}) {
-  if (typeof text !== 'string' || !text) return []
+  if (!containsForbiddenChinese(text)) return []
   const matches = []
   const target = skipCode ? maskCodeForGuard(text) : text
   FORBIDDEN_CHINESE_GLOBAL_RE.lastIndex = 0
@@ -286,7 +276,7 @@ export function findForbiddenChinese(text, limit = 8, { skipCode = true } = {}) 
  * with context snippets so a rejection prompt can pinpoint every violation cleanly.
  */
 export function analyzeForbiddenChinese(text, { charLimit = 16, spanLimit = 8, skipCode = true, allowedCode } = {}) {
-  if (typeof text !== 'string' || !text) {
+  if (!containsForbiddenChinese(text)) {
     return { totalCount: 0, matches: [], uniqueChars: [], spans: [], summary: '' }
   }
   const matches = []
@@ -295,6 +285,18 @@ export function analyzeForbiddenChinese(text, { charLimit = 16, spanLimit = 8, s
   let totalCount = 0
   let activeSpan = null
 
+  const flushSpan = () => {
+    if (activeSpan && spans.length < spanLimit) {
+      spans.push({
+        text: activeSpan.text,
+        start: activeSpan.start,
+        end: activeSpan.end,
+        codePoints: activeSpan.codePoints,
+        snippet: makeSnippet(text, activeSpan.start, activeSpan.end),
+      })
+    }
+  }
+
   const target = skipCode ? maskCodeForGuard(text, allowedCode) : text
   FORBIDDEN_CHINESE_GLOBAL_RE.lastIndex = 0
   let m
@@ -302,56 +304,46 @@ export function analyzeForbiddenChinese(text, { charLimit = 16, spanLimit = 8, s
     const ch = m[0]
     const start = m.index
     const end = start + ch.length
-    const codePoint = formatCodePoint(ch)
-    const category = classifyForbiddenChar(ch)
-    const asciiHint = getAsciiHint(ch)
     totalCount++
+
+    let item = uniqueMap.get(ch)
+    if (item) {
+      item.count++
+    } else {
+      item = {
+        char: ch,
+        codePoint: formatCodePoint(ch),
+        category: classifyForbiddenChar(ch),
+        asciiHint: getAsciiHint(ch),
+        count: 1,
+      }
+      uniqueMap.set(ch, item)
+    }
 
     if (matches.length < charLimit) {
       matches.push({
         char: ch,
-        codePoint,
+        codePoint: item.codePoint,
         index: start,
-        category,
-        asciiHint,
+        category: item.category,
+        asciiHint: item.asciiHint,
         snippet: makeSnippet(text, start, end),
       })
     }
 
-    const existing = uniqueMap.get(ch)
-    if (existing) {
-      existing.count++
-    } else {
-      uniqueMap.set(ch, { char: ch, codePoint, category, asciiHint, count: 1 })
-    }
-
-    if (activeSpan && start === activeSpan.end) {
-      activeSpan.end = end
-      activeSpan.text += ch
-      activeSpan.codePoints.push(codePoint)
-    } else {
-      if (activeSpan && spans.length < spanLimit) {
-        spans.push({
-          text: activeSpan.text,
-          start: activeSpan.start,
-          end: activeSpan.end,
-          codePoints: activeSpan.codePoints,
-          snippet: makeSnippet(text, activeSpan.start, activeSpan.end),
-        })
+    if (spans.length < spanLimit) {
+      if (activeSpan && start === activeSpan.end) {
+        activeSpan.end = end
+        activeSpan.text += ch
+        activeSpan.codePoints.push(item.codePoint)
+      } else {
+        flushSpan()
+        activeSpan = spans.length < spanLimit ? { text: ch, start, end, codePoints: [item.codePoint] } : null
       }
-      activeSpan = { text: ch, start, end, codePoints: [codePoint] }
     }
   }
 
-  if (activeSpan && spans.length < spanLimit) {
-    spans.push({
-      text: activeSpan.text,
-      start: activeSpan.start,
-      end: activeSpan.end,
-      codePoints: activeSpan.codePoints,
-      snippet: makeSnippet(text, activeSpan.start, activeSpan.end),
-    })
-  }
+  flushSpan()
 
   const uniqueChars = Array.from(uniqueMap.values())
   const summary = formatForbiddenSummary(uniqueChars.slice(0, charLimit))
@@ -393,14 +385,12 @@ export function formatForbiddenDiagnostics(analysis) {
  */
 export function normalizeEnglishAsciiTypography(text) {
   if (typeof text !== 'string') return ''
-  return splitCodeSegments(text).map(part => part.isCode ? part.text : part.text
-    .replace(/[\u2018\u2019\u201A\u201B]/g, "'")
-    .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
-    .replace(/\u2026/g, '...')
-    .replace(/[\u2013\u2014]/g, ' - ')
-    .replace(/\u00A0/g, ' ')
-    .replace(/\r\n/g, '\n')
-  ).join('').trim()
+  TYPOGRAPHY_RE.lastIndex = 0
+  if (!TYPOGRAPHY_RE.test(text)) return text.trim()
+  return splitCodeSegments(text)
+    .map(part => part.isCode ? part.text : part.text.replace(TYPOGRAPHY_RE, ch => TYPOGRAPHY_MAP[ch]))
+    .join('')
+    .trim()
 }
 
 /**
@@ -408,7 +398,7 @@ export function normalizeEnglishAsciiTypography(text) {
  * transcript text blocks across ui.render, turn.step, and persisted bilingual cache.
  */
 export function hashText(text) {
-  const normalized = text.replace(/\r\n/g, '\n').trim()
+  const normalized = (text.includes('\r') ? text.replace(/\r\n/g, '\n') : text).trim()
   let h1 = 0x811c9dc5
   let h2 = 0x050c5d1f
   for (let i = 0; i < normalized.length; i++) {

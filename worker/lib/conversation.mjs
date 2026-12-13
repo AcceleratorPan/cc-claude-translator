@@ -5,6 +5,13 @@ export function excerpt(text) {
   return text.slice(0, 1050) + '\n…\n' + text.slice(-447)
 }
 
+const VALID_ROLES = new Set(['user', 'assistant', 'summary'])
+const SNAPSHOT_WRAPPER_LEN = '<context kind="snapshot">\n\n</context>'.length
+
+function entryLength(entry) {
+  return entry.role.length + 4 + entry.text.length
+}
+
 function contextBlock(kind, entries, omitted = 0) {
   const lines = entries.map(({ role, text }) => `[${role}]: ${text}`)
   if (omitted) lines.unshift(`[${omitted} earlier messages omitted]`)
@@ -45,7 +52,8 @@ export class ConversationContext {
   }
 
   remember(entry) {
-    this.ring = this.ring.filter(row => row.id !== entry.id)
+    const idx = this.ring.findIndex(row => row.id === entry.id)
+    if (idx >= 0) this.ring.splice(idx, 1)
     this.ring.push(entry)
     if (this.ring.length > 40) this.ring.shift()
   }
@@ -63,7 +71,7 @@ export class ConversationContext {
       this.summary = null
     }
     for (const row of context) {
-      if (!['user', 'assistant', 'summary'].includes(row?.role) || typeof row.text !== 'string' || !row.text.trim()) continue
+      if (!VALID_ROLES.has(row?.role) || typeof row.text !== 'string' || !row.text.trim()) continue
       const prefix = row.role[0] + ':'
       const id = row.id?.startsWith(prefix) ? row.id : prefix + (row.id || hashText(row.text))
       const entry = { id, role: row.role, text: excerpt(row.text) }
@@ -104,13 +112,19 @@ export class ConversationContext {
     const supplied = suppliedIds(request)
     const selected = [...this.opening, ...(this.summary ? [this.summary] : [])].filter(entry => !supplied.has(entry.id))
     const ids = new Set(selected.map(entry => entry.id))
+    let totalLen = selected.length ? SNAPSHOT_WRAPPER_LEN - 2 : 0
+    for (const entry of selected) totalLen += 2 + entryLength(entry)
     const recent = []
     for (let i = this.ring.length - 1; i >= 0 && recent.length < 8; i--) {
       const entry = this.ring[i]
       if (ids.has(entry.id) || supplied.has(entry.id)) continue
-      if (contextBlock('snapshot', [...selected, entry, ...recent]).length > 12_000) break
-      recent.unshift(entry)
+      const len = entryLength(entry)
+      const nextLen = totalLen ? totalLen + 2 + len : SNAPSHOT_WRAPPER_LEN + len
+      if (nextLen > 12_000) break
+      totalLen = nextLen
+      recent.push(entry)
     }
+    recent.reverse()
     return contextBlock('snapshot', [...selected, ...recent])
   }
 

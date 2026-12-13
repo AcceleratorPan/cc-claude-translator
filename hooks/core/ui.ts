@@ -1,9 +1,10 @@
 import type { BuiltinToolInputs, RenderInput } from 'claude-code'
-import { restrictedInput, findForbiddenChinese, formatForbiddenSummary, hashTextCached, userSource } from './cjk'
+import { findForbiddenChinese, formatForbiddenSummary, hashTextCached, userSource } from './cjk'
 import {
   cancelPreview,
   confirmPreview,
   displayMessage,
+  raceWithTimeout,
   retranslatePreview,
   showLocalText,
   startQuestionTranslation,
@@ -25,7 +26,7 @@ export async function renderUserMessage(
   next: (ev: RenderInput<'UserMessage'>) => Promise<unknown>,
 ) {
   if (e.surface === 'terminal' && typeof e.viewport?.isFullscreen === 'boolean') ctx.knownFullscreen = e.viewport.isFullscreen
-  const mode = ctx.displayMode
+  const mode = ctx.options.displayMode
 
   if (e.props.task || e.props.from || !e.props.origin || !userSource(e.props.origin)) return next(e)
   const record = ctx.store.getInputByText(e.props.text)
@@ -49,15 +50,6 @@ export async function renderUserMessage(
   return next({ ...e, props: { ...e.props, text: bilingual } })
 }
 
-async function waitForClassic($: $, job: Promise<void>) {
-  const timer = new AbortController()
-  try {
-    await Promise.race([job, $.clock.sleep(20_000, { signal: timer.signal })])
-  } finally {
-    timer.abort()
-  }
-}
-
 export async function renderAssistantMessage(
   $: $,
   ctx: TranslatorCtx,
@@ -65,10 +57,13 @@ export async function renderAssistantMessage(
   next: (ev: RenderInput<'AssistantMessage'>) => Promise<unknown>,
 ) {
   if (e.surface === 'terminal' && typeof e.viewport?.isFullscreen === 'boolean') ctx.knownFullscreen = e.viewport.isFullscreen
-  const mode = ctx.displayMode
+  const mode = ctx.options.displayMode
 
   const rawText = e.props.text
   if (!rawText || !rawText.trim()) return next(e)
+  if (!ctx.store.outputs.size && !ctx.store.active.size && (!ctx.autoTranslate || !ctx.liveBlockHashes.size)) {
+    return next(e)
+  }
 
   const hash = hashTextCached(rawText)
   let record = ctx.store.getOutput(hash, e.props.isSummary)
@@ -83,7 +78,7 @@ export async function renderAssistantMessage(
         })
       : ctx.inFlightOutputs.get(key)
     if (isClassic && job) {
-      await waitForClassic($, job)
+      await raceWithTimeout($, job, 20_000)
       // Classic cannot redraw a row after its render deadline. Only the starting render prints late results.
       if (!record && ctx.inFlightOutputs.get(key) === job) {
         void job.then(() => {
@@ -97,30 +92,15 @@ export async function renderAssistantMessage(
 
   if (!record || record.model === 'skip') return next(e)
 
-  if (mode === 'zh-only') {
-    if ((record.status === 'done' || record.status === 'streaming') && record.zh) {
-      return next({ ...e, props: { ...e.props, text: record.zh } })
-    }
-    if (record.status === 'error') {
-      const { Box, Text } = $.ui.resolve(e)
-      const original = await next(e)
-      return Box({
-        flexDirection: 'column',
-        children: [original as never, Text({ dimColor: true, children: [`[Alternate view unavailable (${clipLine(record.error || 'unknown error', 64)})]`] })],
-      })
-    }
-    const { Box, Text } = $.ui.resolve(e)
-    const original = await next(e)
-    return Box({
-      flexDirection: 'column',
-      children: [original as never, Text({ dimColor: true, children: ['[Preparing alternate view…]'] })],
-    })
+  const hasZh = (record.status === 'done' || record.status === 'streaming') && record.zh
+  if (mode === 'zh-only' && hasZh) {
+    return next({ ...e, props: { ...e.props, text: record.zh } })
   }
 
   const { Box, Text, Markdown } = $.ui.resolve(e)
   const original = await next(e)
 
-  if ((record.status === 'done' || record.status === 'streaming') && record.zh) {
+  if (mode !== 'zh-only' && hasZh) {
     return Box({
       flexDirection: 'column',
       children: [
@@ -139,19 +119,12 @@ export async function renderAssistantMessage(
     })
   }
 
-  if (record.status === 'error') {
-    return Box({
-      flexDirection: 'column',
-      children: [
-        original as never,
-        Text({ dimColor: true, children: [`[Could not prepare the alternate view (${clipLine(record.error || 'unknown error', 64)})]`] }),
-      ],
-    })
-  }
-
+  const label = record.status === 'error'
+    ? `[${mode === 'zh-only' ? 'Alternate view unavailable' : 'Could not prepare the alternate view'} (${clipLine(record.error || 'unknown error', 64)})]`
+    : '[Preparing alternate view…]'
   return Box({
     flexDirection: 'column',
-    children: [original as never, Text({ dimColor: true, children: ['[Preparing alternate view…]'] })],
+    children: [original as never, Text({ dimColor: true, children: [label] })],
   })
 }
 
@@ -197,9 +170,10 @@ export async function renderAskUserQuestion(
 ) {
   const questions = e.props.questions as BuiltinToolInputs['AskUserQuestion']['questions']
   if (!Array.isArray(questions) || questions.length === 0) return next(e)
+  if (!ctx.autoTranslate && !ctx.store.questions.size) return next(e)
 
   const key = questionKey(questions)
-  const record = ctx.store.getQuestionsByKey(key)
+  const record = ctx.store.questions.get(key)
   const instance = e.props.tool_use_id || e.requestId
   if (ctx.autoTranslate && (!record || (record.status === 'error' && instance !== record.instance))) {
     startQuestionTranslation($, ctx, key, questions.map(({ question, options }) => ({
@@ -220,9 +194,7 @@ export async function renderPreviewPane($: $, ctx: TranslatorCtx, e: RenderInput
     return Text({ dimColor: true, children: ['No prompt is awaiting confirmation.'] })
   }
 
-  const draftForbidden = restrictedInput(preview.draft)
-    ? formatForbiddenSummary(findForbiddenChinese(preview.draft, 8, { skipCode: true }))
-    : ''
+  const draftForbidden = formatForbiddenSummary(findForbiddenChinese(preview.draft, 8, { skipCode: true }))
 
   return Box({
     flexDirection: 'column',

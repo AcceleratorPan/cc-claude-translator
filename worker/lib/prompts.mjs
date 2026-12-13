@@ -1,7 +1,9 @@
+import { addTokens } from './conversation.mjs'
 import { protocolError } from './errors.mjs'
 import { randomBytes } from 'node:crypto'
 import {
   analyzeForbiddenChinese,
+  containsForbiddenChinese,
   formatForbiddenDiagnostics,
   normalizeEnglishAsciiTypography,
   replaceSimpleForbiddenSymbols,
@@ -21,6 +23,7 @@ Developer to Claude (English output):
 - When the input mentions a UI label, menu item or other on-screen text that is not in English, refer to it by its meaning instead of copying it.
 - The result must read as if it had been written in English from the start: plain ASCII text with no CJK characters or fullwidth punctuation outside code blocks and inline code, and no preamble or commentary.
 - Do not add remarks about the developer's language or about the text having been converted; when the source itself discusses languages, keep that content as is.
+- Omit redundant instructions asking Claude to reply or explain to you in English, since Claude is already being addressed in English; keep mentions of English when they are part of the actual task or subject matter (such as UI copy, commit messages, emails).
 
 Claude to developer (Chinese output):
 - Write natural, idiomatic Simplified Chinese, the way an experienced Chinese engineer would explain it. Keep English technical terms that Chinese developers normally use as is (API, commit, token and the like).
@@ -96,7 +99,7 @@ function escapeRe(text) {
 function tagged(text, nonce, name, legacy) {
   for (const tag of nonce ? [`${name}_${nonce}`, legacy] : [legacy]) {
     const match = new RegExp(escapeRe(`<${tag}>`) + '([\\s\\S]*)' + escapeRe(`</${tag}>`), 'i').exec(text)
-    if (match) return { body: match[1], after: text.slice(match.index + match[0].length) }
+    if (match) return match[1]
   }
 }
 
@@ -141,25 +144,13 @@ export function buildOutputTranslatePrompt({ englishText, isSummary = false, for
 export function buildQuestionsTranslatePrompt({ questions, format = 'tags', nonce = makeNonce() }) {
   const payload = JSON.stringify(questions)
   const instruction = 'Claude is asking the developer the questions below. Render each question and each option in concise, natural Chinese. Keep the number and order of questions and options unchanged, and preserve explicit line breaks, blank lines, indentation and Markdown in every question and description. In each optionsZh string, write the option label first; if the option has a description, put it on a new line after the label.'
-  if (format === 'json') {
-    return task(nonce, [
-      `[TASK: QUESTIONS_TRANSLATE]`,
-      instruction,
-      `Return valid JSON in this shape, with no other text: {"items":[{"questionZh":"...","optionsZh":["..."]}]}`,
-      `<<<QUESTIONS_JSON_${nonce}`,
-      payload,
-      `QUESTIONS_JSON_${nonce}>>>`,
-    ].join('\n'))
-  }
-
+  const formatSpec = format === 'json'
+    ? 'Return valid JSON in this shape, with no other text: {"items":[{"questionZh":"...","optionsZh":["..."]}]}'
+    : `Reply with exactly these tags and nothing else:\n<q_${nonce}>\n{"items":[{"questionZh":"...","optionsZh":["..."]}]}\n</q_${nonce}>\n`
   return task(nonce, [
-    `[TASK: QUESTIONS_TRANSLATE]`,
+    '[TASK: QUESTIONS_TRANSLATE]',
     instruction,
-    `Reply with exactly these tags and nothing else:`,
-    `<q_${nonce}>`,
-    `{"items":[{"questionZh":"...","optionsZh":["..."]}]}`,
-    `</q_${nonce}>`,
-    ``,
+    formatSpec,
     `<<<QUESTIONS_JSON_${nonce}`,
     payload,
     `QUESTIONS_JSON_${nonce}>>>`,
@@ -195,20 +186,43 @@ export function parseOutputBatchResponse(rawText, nonce) {
 
 export function batchChunkHandler(nonce, onItem) {
   const close = `</b_${nonce}>`
+  const items = new Map()
   let buffer = ''
-  return chunk => {
+  let unmatched = false
+  const push = chunk => {
+    if (!chunk) return
+    const scanFrom = Math.max(0, buffer.length - close.length + 1)
     buffer += chunk
+    if (buffer.indexOf(close, scanFrom) < 0) return
     const end = buffer.lastIndexOf(close)
-    if (end < 0) return
     const complete = buffer.slice(0, end + close.length)
     buffer = buffer.slice(complete.length)
-    for (const [id, zh] of parseOutputBatchResponse(complete, nonce)) onItem?.(id, zh)
+    const parsed = parseOutputBatchResponse(complete, nonce)
+    if (!parsed.size) {
+      unmatched = true
+      return
+    }
+    for (const [id, zh] of parsed) {
+      items.set(id, zh)
+      onItem?.(id, zh)
+    }
   }
+  push.finish = (rawText, expectedCount) =>
+    !unmatched && !buffer.trim() && items.size === expectedCount ? items : parseOutputBatchResponse(rawText, nonce)
+  return push
 }
+
+const OUTER_FENCE_RE = /^```(?:json|markdown|md|text)?\s*\n([\s\S]*?)\n```$/i
+const JSON_OBJECT_START_RE = /^\{\s*"(?:action|english|notes)"\s*:/
+const WRAPPER_MARKER_RE = /<\/?(?:en_[a-z0-9]{6}|translated_prompt|meta(?:_[a-z0-9]{6})?)(?:>|$)/i
+const LEGACY_OPEN_RE = /^<translated_prompt>/i
+const PREAMBLE_RE = /^(?:here(?: is|'s) (?:the |your )?)?(?:english |chinese )?(?:translation|translated (?:prompt|text)):\s*/i
+const TAG_LINE_BREAKS_RE = /^\r?\n|\r?\n$/g
+const VALID_ACTIONS = new Set(['translated', 'polished', 'unchanged'])
 
 function stripOuterFence(text) {
   const trimmed = String(text ?? '').trim()
-  const match = /^```(?:json|markdown|md|text)?\s*\n([\s\S]*?)\n```$/i.exec(trimmed)
+  const match = OUTER_FENCE_RE.exec(trimmed)
   return match ? match[1].trim() : trimmed
 }
 
@@ -218,7 +232,7 @@ export function parseInputRefineResponse(rawText, { originalText = '', format = 
   let notes = ''
 
   const cleaned = stripOuterFence(rawText)
-  if (format === 'json' || /^\{\s*"(?:action|english|notes)"\s*:/.test(cleaned)) {
+  if (format === 'json' || JSON_OBJECT_START_RE.test(cleaned)) {
     let parsed
     try {
       parsed = JSON.parse(cleaned)
@@ -226,31 +240,30 @@ export function parseInputRefineResponse(rawText, { originalText = '', format = 
       throw protocolError('Incomplete input refinement response')
     }
     if (typeof parsed?.english !== 'string' || !parsed.english.trim()) throw protocolError()
-    action = ['translated', 'polished', 'unchanged'].includes(parsed.action) ? parsed.action : 'translated'
+    action = VALID_ACTIONS.has(parsed.action) ? parsed.action : 'translated'
     english = parsed.english
     notes = typeof parsed.notes === 'string' ? parsed.notes.trim() : ''
   } else {
-    const marker = /<\/?(?:en_[a-z0-9]{6}|translated_prompt|meta(?:_[a-z0-9]{6})?)(?:>|$)/i
-    const start = cleaned.search(marker)
+    const start = cleaned.search(WRAPPER_MARKER_RE)
     if (start === -1) {
       english = cleaned
     } else {
       const wrapper = cleaned.slice(start)
-      const tag = /^<translated_prompt>/i.test(wrapper) ? 'translated_prompt' : 'en_' + nonce
+      const tag = LEGACY_OPEN_RE.test(wrapper) ? 'translated_prompt' : 'en_' + nonce
       const meta = tag === 'translated_prompt' ? 'meta' : 'meta_' + nonce
       const match = new RegExp('^<' + tag + '>([\\s\\S]*)</' + tag + '>', 'i').exec(wrapper)
       if (!match || match[1].toLowerCase().includes('<' + tag + '>')) throw protocolError('Incomplete input refinement response')
       english = match[1]
       const after = wrapper.slice(match[0].length)
-      if (marker.test(after)) {
+      if (WRAPPER_MARKER_RE.test(after)) {
         const metadata = new RegExp('^\\s*<' + meta + '>([\\s\\S]*?)</' + meta + '>\\s*$', 'i').exec(after)
         if (!metadata) throw protocolError()
         try {
           const data = JSON.parse(stripOuterFence(metadata[1]))
-          if (['translated', 'polished', 'unchanged'].includes(data?.action)) action = data.action
+          if (VALID_ACTIONS.has(data?.action)) action = data.action
           if (typeof data?.notes === 'string') notes = data.notes.trim()
         } catch {
-          if (marker.test(metadata[1])) throw protocolError()
+          if (WRAPPER_MARKER_RE.test(metadata[1])) throw protocolError()
         }
       }
     }
@@ -259,11 +272,11 @@ export function parseInputRefineResponse(rawText, { originalText = '', format = 
   english = normalizeEnglishAsciiTypography(english)
   if (!english) throw protocolError('Translator returned an empty English prompt')
 
-  if (action === 'unchanged' && originalText && !restrictedInput(originalText)) {
-    english = originalText
-  } else if (originalText && !restrictedInput(originalText) && english === normalizeEnglishAsciiTypography(originalText)) {
-    english = originalText
-    action = 'unchanged'
+  if (originalText && !restrictedInput(originalText)) {
+    if (action === 'unchanged' || english === normalizeEnglishAsciiTypography(originalText)) {
+      english = originalText
+      action = 'unchanged'
+    }
   }
 
   // Stage 1: Scan -> mechanically replace simple fullwidth/halfwidth/CJK symbols -> re-scan.
@@ -277,11 +290,13 @@ export function parseInputRefineResponse(rawText, { originalText = '', format = 
     }
   }
 
-  const preamble = /^(?:here(?: is|'s) (?:the |your )?)?(?:english |chinese )?(?:translation|translated (?:prompt|text)):\s*/i
-  if (action !== 'unchanged' && !preamble.test(originalText.trimStart())) english = english.replace(preamble, '')
+  if (action !== 'unchanged' && !PREAMBLE_RE.test(originalText.trimStart())) english = english.replace(PREAMBLE_RE, '')
   if (!english.trim()) throw protocolError('Translator returned an empty English prompt')
-  const allowedCode = new Set(splitCodeSegments(originalText).filter(part => part.isCode).map(part => part.text))
-  const forbiddenAnalysis = analyzeForbiddenChinese(english, { allowedCode })
+  const forbiddenAnalysis = containsForbiddenChinese(english)
+    ? analyzeForbiddenChinese(english, {
+        allowedCode: new Set(splitCodeSegments(originalText).filter(part => part.isCode).map(part => part.text)),
+      })
+    : analyzeForbiddenChinese('')
   return {
     action,
     english,
@@ -294,15 +309,66 @@ export function parseInputRefineResponse(rawText, { originalText = '', format = 
   }
 }
 
+export async function runInputRefine({
+  text, kind = 'prompt', englishPolicy = 'polish', format = 'tags', nonce = makeNonce(), sendInitial, sendRetry, getModel,
+}) {
+  const taskPrompt = buildInputRefinePrompt({ text, kind, englishPolicy, nonce, format })
+  const initial = await sendInitial(taskPrompt)
+  let parsed = parseInputRefineResponse(initial.text, { originalText: text, nonce, format })
+  let { usage, latencyMs } = initial
+  let redlineRetries = 0
+  const autoReplacedSymbols = [...parsed.autoReplacedSymbols]
+
+  for (let attempt = 1; attempt <= MAX_REDLINE_RETRIES && parsed.needsRevision; attempt++) {
+    redlineRetries = attempt
+    const rejectionPrompt = buildRedlineRejectionPrompt({
+      analysis: parsed.forbiddenAnalysis,
+      nonce,
+      attempt,
+      maxRetries: MAX_REDLINE_RETRIES,
+      format,
+    })
+    const retry = await sendRetry(rejectionPrompt)
+    latencyMs += retry.latencyMs
+    usage = addTokens(usage, retry.usage)
+    parsed = parseInputRefineResponse(retry.text, { originalText: text, nonce, format })
+    if (parsed.autoReplacedSymbols.length) autoReplacedSymbols.push(...parsed.autoReplacedSymbols)
+  }
+
+  if (parsed.needsRevision) {
+    throw Object.assign(
+      new Error(
+        `Translation blocked after ${MAX_REDLINE_RETRIES} retries. The result still contains restricted content (${parsed.forbiddenSummary}).`,
+      ),
+      {
+        errorCode: 'RED_LINE_CJK_REMAINING',
+        retriesAttempted: MAX_REDLINE_RETRIES,
+        forbidden: parsed.forbidden,
+      },
+    )
+  }
+
+  return {
+    action: parsed.action,
+    english: parsed.english,
+    notes: parsed.notes,
+    usage,
+    latencyMs,
+    redlineRetries,
+    autoReplacedSymbols,
+    model: getModel(),
+  }
+}
+
 function stripTagLineBreaks(text) {
-  return text.replace(/^\r?\n|\r?\n$/g, '')
+  return text.replace(TAG_LINE_BREAKS_RE, '')
 }
 
 export function parseOutputTranslateResponse(rawText, { format = 'tags', nonce } = {}) {
   const text = String(rawText ?? '')
   if (format === 'plain') return text
-  const match = tagged(text, nonce, 'zh', 'zh_translation')
-  if (match) return stripTagLineBreaks(match.body)
+  const body = tagged(text, nonce, 'zh', 'zh_translation')
+  if (body !== undefined) return stripTagLineBreaks(body)
   const open = nonce && text.includes(`<zh_${nonce}>`) ? `<zh_${nonce}>` : '<zh_translation>'
   const index = text.toLowerCase().indexOf(open)
   return index < 0 ? text : stripTagLineBreaks(text.slice(index + open.length))
@@ -312,25 +378,45 @@ export class StreamingTagExtractor {
   constructor(nonce) {
     this.nonce = nonce
     this.tag = nonce ? `zh_${nonce}` : 'zh_translation'
+    this.open = `<${this.tag}>`.toLowerCase()
+    this.closeTag = `</${this.tag}>`.toLowerCase()
     this.buffer = ''
     this.emitted = ''
     this.close = undefined
+    this.lastCloseIndex = -1
   }
 
   push(chunk) {
+    if (!chunk) return ''
+    const prevLen = this.buffer.length
     this.buffer += chunk
     if (!this.close) {
-      const open = `<${this.tag}>`
-      const index = this.buffer.toLowerCase().indexOf(open)
-      if (index < 0) return ''
-      this.buffer = this.buffer.slice(index + open.length)
-      this.close = `</${this.tag}>`
+      if (this.buffer.length < this.open.length) return ''
+      const scanFrom = Math.max(0, prevLen - this.open.length + 1)
+      const window = this.buffer.slice(scanFrom)
+      if (!window.includes('<')) return ''
+      const rel = window.toLowerCase().indexOf(this.open)
+      if (rel < 0) return ''
+      this.buffer = this.buffer.slice(scanFrom + rel + this.open.length)
+      this.close = this.closeTag
+      this.lastCloseIndex = this.buffer.length >= this.close.length && this.buffer.includes('<')
+        ? this.buffer.toLowerCase().lastIndexOf(this.close)
+        : -1
+    } else if (this.buffer.length >= this.close.length) {
+      const scanFrom = Math.max(0, prevLen - this.close.length + 1)
+      const window = this.buffer.slice(scanFrom)
+      if (window.includes('<')) {
+        const rel = window.toLowerCase().lastIndexOf(this.close)
+        if (rel >= 0) this.lastCloseIndex = scanFrom + rel
+      }
     }
     // Hold a possible closing tag until we know whether another follows it.
-    const index = this.buffer.toLowerCase().lastIndexOf(this.close)
-    const end = index >= 0 ? index : Math.max(0, this.buffer.length - this.close.length + 1)
+    const end = this.lastCloseIndex >= 0
+      ? this.lastCloseIndex
+      : Math.max(0, this.buffer.length - this.close.length + 1)
     const piece = this.buffer.slice(0, end)
     this.buffer = this.buffer.slice(end)
+    if (this.lastCloseIndex >= 0) this.lastCloseIndex -= end
     this.emitted += piece
     return piece
   }
@@ -340,8 +426,7 @@ export class StreamingTagExtractor {
       const full = parseOutputTranslateResponse(this.buffer, { nonce: this.nonce })
       return { tail: full, full }
     }
-    const end = this.buffer.toLowerCase().lastIndexOf(this.close)
-    const tail = end < 0 ? this.buffer : this.buffer.slice(0, end)
+    const tail = this.lastCloseIndex < 0 ? this.buffer : this.buffer.slice(0, this.lastCloseIndex)
     const full = this.emitted + tail
     return { tail, full: stripTagLineBreaks(full) }
   }
@@ -349,7 +434,7 @@ export class StreamingTagExtractor {
 
 export function parseQuestionsTranslateResponse(rawText, { format = 'tags', nonce, questions } = {}) {
   let body = String(rawText ?? '').trim()
-  if (format !== 'json') body = tagged(body, nonce, 'q', 'questions_zh')?.body ?? body
+  if (format !== 'json') body = tagged(body, nonce, 'q', 'questions_zh') ?? body
   let parsed
   try {
     parsed = JSON.parse(stripOuterFence(body))

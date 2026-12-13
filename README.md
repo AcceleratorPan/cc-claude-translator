@@ -9,7 +9,7 @@ Session display and input refinement for [Claude Code](https://code.claude.com).
 - **Model context** receives the prepared prompt. The configured provider processes the source text. The plugin stores the original draft in its local display cache and registers no model tools, skills, or subagents.
 - **Provider context** draws from two opening prompts, the latest summary and eight recent text messages. Each Antigravity session starts with up to four recent excerpts and receives only new context after that. Gemini API requests include up to 12,000 characters of confirmed context. Drafts and revision prompts stay within the current request. A live Antigravity session may retain drafts until it rotates.
 - **Concurrent input** starts in a second provider session when a reply is still being processed. Each session needs its own initial context. The reply keeps streaming without cancellation or replay.
-- **Prewarming** starts the agy process and initializes ACP on session start or `/tr on`. The first translation opens the model session, which can take a few extra seconds. Set `prewarm` to `off` to disable startup prewarming.
+- **Prewarming** starts the agy process and initializes ACP on session start or `/tr on`. The model session opens with the first translation request.
 - **Resume** restores original drafts and completed views from `CLAUDE_PLUGIN_DATA/sessions`. Automatic display starts off in each new or resumed conversation.
 
 Prompts made entirely of fenced or inline code skip polishing. A provider cannot exempt prose by adding backticks. Set `polishMinWords` to `6` to skip short English prompts and mostly code or command input under `polish`. The default of `0` keeps standard refinement enabled. The `minimal` policy skips English prompts of up to 12 words.
@@ -28,10 +28,10 @@ The plugin recognizes user feedback by the host's rejection prefixes. Other tool
 ## Provider access and limits
 
 - The plugin launches `agy acp --stdio --sandbox` in a separate working directory with no MCP servers, filesystem access through the client, or terminal capability. It declines permission and form requests and cancels a turn on tool-call notifications. A notification can arrive after an operation has started.
-- The default model is `gemini-4-hydrogen-medium`. The plugin requests a single Gemini model without `--agent` and rejects orchestrator model names. Availability and billing depend on the account and provider.
+- The default local model is `gemini-4-hydrogen-medium`, with the reasoning level included in its ID. The plugin requests a single Gemini model without `--agent` and rejects orchestrator model names. Availability and billing depend on the account and provider.
 - The local daemon uses a per-window authenticated Unix socket in an owner-only directory. The display cache stores original prompts and translations as plain text.
 - An agy quota error starts a 15-minute cooldown. A new translation request after that interval tests recovery. During cooldown, requests use the configured Gemini API if a key is available.
-- Set the API key through `/plugin configure session-display@session-display` or `GEMINI_API_KEY`. The address in `geminiBaseUrl` receives both the key and translation requests, including automatic fallback requests.
+- Set the API key through `/plugin configure session-display@session-display` or `GEMINI_API_KEY`. The plugin uses the official Gemini Developer API at `generativelanguage.googleapis.com` and defaults to `gemini-3.5-flash-lite`, including for automatic fallback.
 
 ## Requirements
 

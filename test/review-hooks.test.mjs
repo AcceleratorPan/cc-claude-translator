@@ -187,8 +187,8 @@ test('a burst of 100 deltas schedules only one delayed render', async () => {
   assert.ok(renders >= 1 && renders <= 5)
 })
 
-test('session start prewarms without a translation unless disabled or passthrough', async () => {
-  for (const options of [{}, { prewarm: 'off' }, { englishPolicy: 'passthrough' }]) {
+test('session start prewarms without a translation when input processing is active', async () => {
+  for (const options of [{}, { englishPolicy: 'passthrough' }]) {
     const { call, requests } = host(options)
     await call('session.start')
     await tick()
@@ -198,7 +198,7 @@ test('session start prewarms without a translation unless disabled or passthroug
 
 test('timeout and session changes cancel the exact in-flight input', async () => {
   for (const event of ['timeout', 'switch']) {
-    const { $, call, submit, requests } = host({ prewarm: 'off' })
+    const { $, call, submit, requests } = host()
     const timeout = Promise.withResolvers()
     const response = Promise.withResolvers()
     $.clock.sleep = ms => ms === 95_000 ? timeout.promise : new Promise(() => {})
@@ -213,8 +213,9 @@ test('timeout and session changes cancel the exact in-flight input', async () =>
     if (event === 'timeout') timeout.resolve()
     else await call('session.load', { id: 'new' })
     await tick()
-    assert.ok(requests[0].requestId)
-    assert.deepEqual(requests[1], { route: '/cancel', requestId: requests[0].requestId })
+    const input = requests.find(request => request.route === '/translate-input')
+    assert.ok(input?.requestId)
+    assert.deepEqual(requests.find(request => request.route === '/cancel'), { route: '/cancel', requestId: input.requestId })
     response.resolve({ ok: true, text: '{"english":"late"}' })
     assert.ok((await pending).drop)
   }
@@ -263,7 +264,7 @@ test('display commands recognize current and legacy stdout prefixes', async () =
 })
 
 test('the prompt budget includes time spent reading the conversation', async t => {
-  const { $, call, submit } = host({ prewarm: 'off' })
+  const { $, call, submit } = host()
   await call('session.start')
   let now = 0
   t.mock.method(Date, 'now', () => now)
@@ -302,16 +303,16 @@ test('local display groups full lines and does not split surrogate pairs in a lo
 })
 
 test('dialog code exemption stays inside each answer and preserves multiline fences', async () => {
-  const { call, requests } = host({ prewarm: 'off' })
+  const { call, requests } = host()
   await call('session.start')
   const answers = { a: 'Use `', b: '修改', c: '`', code: '~~~js\n// 注释\n~~~' }
   const result = await call('tool.call', { tool: 'AskUserQuestion' }, () => ({ result: { answers } }))
   assert.deepEqual(result.result.answers, { ...answers, b: 'Fix it.' })
-  assert.deepEqual(requests.map(r => r.text), ['修改'])
+  assert.deepEqual(requests.filter(r => r.route === '/translate-input').map(r => r.text), ['修改'])
 })
 
 test('manual translation of a recent turn cannot replace the conversation opening', async () => {
-  const { $, call, submit, requests } = host({ prewarm: 'off' })
+  const { $, call, submit, requests } = host()
   const rows = Array.from({ length: 100 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', text: 'row ' + i, uuid: String(i) }))
   $.session.messages = async ({ last, as }) => as === 'api'
     ? rows.slice(-last).map(({ role, text }) => ({ role, content: [{ type: 'text', text }] }))
@@ -321,7 +322,7 @@ test('manual translation of a recent turn cannot replace the conversation openin
   await call('command.run', { command: 'tr', args: '1', origin: composer })
   await tick()
   await submit('继续')
-  assert.deepEqual(requests[0].context.filter(row => row.opening).map(row => row.text), ['row 0', 'row 2'])
+  assert.deepEqual(requests.find(r => r.route === '/translate-input').context.filter(row => row.opening).map(row => row.text), ['row 0', 'row 2'])
 })
 
 test('a slow restore cannot prime the previous session with a new generation', async () => {
@@ -404,7 +405,7 @@ test('an intentional language label survives prompt submission and preview edits
 })
 
 test('dialog feedback is isolated, preserves choices and keeps successful results on failure', async () => {
-  const { $, call, auto, requests } = host({ prewarm: 'off' })
+  const { $, call, auto, requests } = host()
   await call('session.start')
   await auto()
   const questions = ['A, B', 'C'].map(label => ({ question: label + '?', multiSelect: true, options: [{ label }, { label: 'D' }] }))
@@ -434,7 +435,7 @@ test('dialog feedback is isolated, preserves choices and keeps successful result
 })
 
 test('a dropped or failed submission cannot save the draft or call downstream again', async () => {
-  const { call } = host({ prewarm: 'off' })
+  const { call } = host()
   await call('session.start')
   const event = { origin: composer, text: 'Original English' }
   let calls = 0
@@ -446,18 +447,18 @@ test('a dropped or failed submission cannot save the draft or call downstream ag
 })
 
 test('raw prompts bypass polishing and a registration conflict leaves /tr alone', async () => {
-  const { $, call, submit, requests } = host({ prewarm: 'off' })
+  const { $, call, submit, requests } = host()
   $.command.register = async () => { throw new Error('taken') }
   await call('session.start')
   assert.equal((await submit('::raw ::raw Keep')).text, '::raw Keep')
   assert.ok((await submit('::raw docs/说明.md')).drop)
   const event = { command: 'tr', args: 'on', origin: composer }
   assert.equal(await call('command.run', event), event)
-  assert.equal(requests.length, 0)
+  assert.deepEqual(requests.map(r => r.route), ['/prime'])
 })
 
 test('pure code skips refinement and English around Chinese comments still translates', async () => {
-  const { $, call, submit, auto, requests } = host({ prewarm: 'off' })
+  const { $, call, submit, auto, requests } = host()
   await call('session.start')
   const code = '~~~js\n// 中文\n~~~'
   assert.equal((await submit(code)).text, code)
@@ -473,7 +474,7 @@ test('pure code skips refinement and English around Chinese comments still trans
 })
 
 test('display off invalidates a manual read, and manual display batches API text blocks only', async () => {
-  const { $, call } = host({ prewarm: 'off', displayMode: 'zh-only' })
+  const { $, call } = host({ displayMode: 'zh-only' })
   await call('session.start')
   const manual = args => call('command.run', { command: 'tr', origin: composer, args, presentation: { isFullscreen: true } })
   const reading = Promise.withResolvers()
@@ -503,7 +504,7 @@ test('display off invalidates a manual read, and manual display batches API text
 })
 
 test('a classic timeout prints the eventual result once and ignores non-user lookalikes', async () => {
-  const { $, call, auto, submit } = host({ prewarm: 'off', displayMode: 'zh-only' })
+  const { $, call, auto, submit } = host({ displayMode: 'zh-only' })
   await call('session.start')
   await submit('修改')
   for (const props of [{ origin: { kind: 'plugin' } }, { origin: composer, from: {} }, { origin: composer, task: {} }]) {
@@ -527,7 +528,7 @@ test('a classic timeout prints the eventual result once and ignores non-user loo
 })
 
 test('bad frames and empty results never promote streamed text to a saved view', async () => {
-  const { $, call, auto } = host({ prewarm: 'off', displayMode: 'zh-only' })
+  const { $, call, auto } = host({ displayMode: 'zh-only' })
   await call('session.start')
   await auto()
   $.ui.resolve = () => ({ Box: props => props, Text: props => props })
@@ -540,7 +541,7 @@ test('bad frames and empty results never promote streamed text to a saved view',
 })
 
 test('a shared context read cannot repopulate a rewound session', async () => {
-  const { $, call, submit, requests } = host({ prewarm: 'off' })
+  const { $, call, submit, requests } = host()
   await call('session.start')
   const release = Promise.withResolvers()
   let reads = 0
@@ -558,7 +559,7 @@ test('a shared context read cannot repopulate a rewound session', async () => {
 })
 
 test('an input aborted by the host cancels its exact request and queued aborts never start', async () => {
-  const { $, call, requests } = host({ prewarm: 'off' })
+  const { $, call, requests } = host()
   await call('session.start')
   const response = Promise.withResolvers()
   const fetch = $.http.fetch
@@ -574,12 +575,12 @@ test('an input aborted by the host cancels its exact request and queued aborts n
   controller.abort()
   response.resolve({ ok: true, text: '{"english":"late"}' })
   assert.ok((await active).drop && (await queued).drop)
-  assert.deepEqual(requests.map(r => r.route), ['/translate-input', '/cancel'])
-  assert.equal(requests[0].requestId, requests[1].requestId)
+  assert.deepEqual(requests.map(r => r.route), ['/prime', '/translate-input', '/cancel'])
+  assert.equal(requests[1].requestId, requests[2].requestId)
 })
 
 test('shutdown starts saving and closing together within the remaining budget', async () => {
-  const { $, call, submit, requests } = host({ prewarm: 'off' })
+  const { $, call, submit, requests } = host()
   $.process.hookEnv = async () => ({ CLAUDE_PLUGIN_DATA: '/mock' })
   const write = Promise.withResolvers()
   let writing = false
@@ -602,7 +603,7 @@ test('shutdown starts saving and closing together within the remaining budget', 
 })
 
 test('partial question translation keeps the mismatched question and retries in the next dialog', async () => {
-  const { $, call, auto } = host({ prewarm: 'off' })
+  const { $, call, auto } = host()
   await call('session.start')
   await auto()
   await tick()
@@ -624,7 +625,7 @@ test('partial question translation keeps the mismatched question and retries in 
 })
 
 test('a manual all request keeps delivered blocks on quota and stops later groups', async () => {
-  const { $, call } = host({ prewarm: 'off' })
+  const { $, call } = host()
   await call('session.start')
   const content = Array.from({ length: 23 }, (_, i) => ({ type: 'text', text: 'Output ' + i }))
   $.session.messages = async ({ as }) => as === 'api' ? [
@@ -645,7 +646,7 @@ test('a manual all request keeps delivered blocks on quota and stops later group
 })
 
 test('a mixed command row removes only the registered command echo and known stdout', async () => {
-  const { $, call } = host({ prewarm: 'off' })
+  const { $, call } = host()
   await call('session.start')
   $.ui.log = () => {}
   const kept = ['<command-name>/translator</command-name>', 'session-display 中文日志', '<bash-stdout>中文</bash-stdout>']
@@ -657,18 +658,18 @@ test('a mixed command row removes only the registered command echo and known std
 })
 
 test('unknown localized question keys are translated once for answers and annotations', async () => {
-  const { call, requests } = host({ prewarm: 'off' })
+  const { call, requests } = host()
   await call('session.start')
   const result = { answers: { '题面': 'OK' }, annotations: { '题面': 'Note' } }
   const reply = await call('tool.call', { tool: 'AskUserQuestion', questions: [] }, () => ({ result, ref: 2 }))
   assert.deepEqual(reply.result.answers, { 'Fix it.': 'OK' })
   assert.deepEqual(reply.result.annotations, { 'Fix it.': 'Note' })
-  assert.deepEqual(requests.map(req => req.text), ['题面'])
+  assert.deepEqual(requests.filter(req => req.route === '/translate-input').map(req => req.text), ['题面'])
 })
 
 test('daemon cancellation and stale replies silently release the current view and keep queued work', async () => {
   for (const errorCode of ['CANCELLED', 'STALE_CONVERSATION']) {
-    const { $, call, auto } = host({ prewarm: 'off', displayMode: 'zh-only' })
+    const { $, call, auto } = host({ displayMode: 'zh-only' })
     await call('session.start')
     await auto()
     const notices = []
@@ -686,7 +687,7 @@ test('daemon cancellation and stale replies silently release the current view an
 })
 
 test('failed context preparation releases the view for a later attempt', async () => {
-  const { $, call, auto } = host({ prewarm: 'off', displayMode: 'zh-only' })
+  const { $, call, auto } = host({ displayMode: 'zh-only' })
   await call('session.start')
   await auto()
   $.session.messages = () => { throw new Error('context failed') }
@@ -700,7 +701,7 @@ test('failed context preparation releases the view for a later attempt', async (
 })
 
 test('repeating a fullscreen selection joins the existing request without reporting zero blocks', async () => {
-  const { $, call } = host({ prewarm: 'off' })
+  const { $, call } = host()
   await call('session.start')
   const toasts = []
   $.ui.toast = text => toasts.push(text)
