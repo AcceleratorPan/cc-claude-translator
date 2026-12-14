@@ -3,6 +3,7 @@ import { hashTextCached, restrictedInput, userSource } from './cjk'
 import {
   cancelPreview,
   confirmPreview,
+  ensureConversation,
   finishRewind,
   raceWithTimeout,
   retranslatePreview,
@@ -22,6 +23,7 @@ function clipLine(text: string, max = 90): string {
 export const REWIND_PANE_ID = 'rewind-drafts'
 
 export async function openRewind($: $, ctx: TranslatorCtx) {
+  await ensureConversation($, ctx)
   const { generation, conversationId: id, store } = ctx
   const rows = await $.session.messages({ id })
   if (generation !== ctx.generation) return

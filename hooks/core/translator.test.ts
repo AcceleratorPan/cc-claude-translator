@@ -337,6 +337,70 @@ test('the Enabled setting controls hook registration', () => {
   expect(createHarness({ enabled: true }).handlers.has('session.start')).toBe(true)
 })
 
+test('config.set flushes dirty cache, clears status, stops in-flight outputs, and shuts down daemon on disable', async () => {
+  const files = new Map<string, string>()
+  const h = createHarness({}, files)
+  await h.start()
+
+  // Unrelated config key or unchanged value does not disrupt active state
+  await h.tr('on')
+  const sameRes = await h.handlers.get('config.set')!.fn(
+    h.host,
+    { key: 'session-display.enabled', value: true, previous: true },
+    async (e: any) => ({ value: e.value }),
+  )
+  expect(sameRes).toEqual({ value: true })
+  const otherRes = await h.handlers.get('config.set')!.fn(
+    h.host,
+    { key: 'theme', value: 'dark', previous: 'light' },
+    async (e: any) => ({ value: e.value }),
+  )
+  expect(otherRes).toEqual({ value: 'dark' })
+
+  // Submit a prompt (dirty store within 800ms debounce) and start a slow output (ui.status active)
+  await h.handlers.get('prompt.submit')!.fn(
+    h.host,
+    { text: '排查问题', origin: { kind: 'composer' } },
+    async (e: any) => ({ text: e.text }),
+  )
+  let finish!: () => void
+  const gate = new Promise<void>(r => { finish = r })
+  h.setTranslateOutput(async function* () {
+    yield JSON.stringify({ type: 'delta', text: '正在处理' }) + '\n'
+    await gate
+    yield JSON.stringify({ type: 'done', ok: true, zh: '完成' }) + '\n'
+  })
+  await h.output('Slow reply while disabling')
+  await new Promise<void>(r => setTimeout(() => r(), 10))
+  expect(h.statuses.at(-1)).toBe('Preparing the alternate view…')
+
+  // Denied config.set leaves in-flight work and status untouched
+  const denied = await h.handlers.get('config.set')!.fn(
+    h.host,
+    { key: 'session-display.enabled', value: false, previous: true },
+    async () => ({ deny: 'locked' }),
+  )
+  expect(denied).toEqual({ deny: 'locked' })
+  expect(h.streamSignals.at(-1)?.aborted).toBe(false)
+  expect(h.getStoppedDaemons()).toBe(0)
+
+  // Disabling flushes the snapshot, aborts streams, clears status, and shuts down daemon
+  const disabled = await h.handlers.get('config.set')!.fn(
+    h.host,
+    { key: 'session-display.enabled', value: false, previous: true },
+    async (e: any) => ({ value: e.value }),
+  )
+  expect(disabled).toEqual({ value: false })
+  expect(h.streamSignals.at(-1)?.aborted).toBe(true)
+  expect(h.statuses.at(-1)).toBeUndefined()
+  expect(h.getStoppedDaemons()).toBe(1)
+  expect(h.daemonRequests.some(req => req.route === '/shutdown')).toBe(true)
+  const saved = files.get('/private/plugin-data/sessions/sess-1.json')
+  expect(saved).toBeDefined()
+  expect(JSON.parse(saved!).inputs.length).toBe(1)
+  finish()
+})
+
 test('prompt.submit translates Chinese to pure English, enforces strict red-line drop on quota/CJK leak, and honors !raw', async () => {
   const h = createHarness()
   await h.start()

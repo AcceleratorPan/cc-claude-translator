@@ -60,7 +60,7 @@ claude plugin install session-display --marketplace AcceleratorPan/cc-claude-tra
 
 Start a new Claude Code session so the hooks load. If Claude Code asks whether you trust the workspace, accept the prompt for a workspace you trust. To change the provider, use `/plugin configure session-display@session-display`.
 
-The **Enabled** switch under Session Display in `/config` defaults to on. Turn it off and start a new Claude Code session to turn off input processing, session display, and `/tr`.
+The **Enabled** switch under Session Display in `/config` defaults to on. Turn it off to disable input processing, session display, and `/tr` immediately and in future sessions. Options set in `/config` persist across sessions independently of `/tr on`, which always starts off in each new or resumed conversation.
 
 To update or remove it:
 

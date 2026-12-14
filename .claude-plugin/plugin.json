@@ -10,7 +10,7 @@
     "enabled": {
       "type": "boolean",
       "title": "Enabled",
-      "description": "Apply these settings to new sessions.",
+      "description": "Enable input processing, session display, and /tr across sessions.",
       "default": true
     },
     "backend": {

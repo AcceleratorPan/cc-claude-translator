@@ -21,8 +21,10 @@ import {
 import {
   assertZeroChineseOrThrow,
   beginConversation,
+  cancelPreview,
   contextExcerpt,
   displayMessage,
+  ensureConversation,
   forceStopOutputs,
   finishRewind,
   PREVIEW_PANE_ID,
@@ -224,26 +226,62 @@ export const registerTranslator = (
   on('session.start', async ($, e, next) => {
     ctx.daemon.stopped = false
     const generation = ctx.generation
-    if (!commandRegistered) {
-      await $.command.register({
-        name: 'tr',
-        description: 'Display controls',
-        immediate: true,
-        isHidden: true,
-        isTerminalOnly: true,
-      }).then(() => { commandRegistered = true }).catch(() => {
-        $.ui.toast('Display controls are unavailable.', { timeoutMs: 5_000 })
-      })
-    }
-    const id = await $.session.id().catch(() => '')
-    if (id && generation === ctx.generation) {
-      await beginConversation($, ctx, id, { restore: true })
-      if (id === ctx.conversationId && (options.englishPolicy !== 'passthrough' || ctx.autoTranslate)) {
-        void daemonPrime($, ctx.daemon, { conversationId: id, generation: ctx.generation, agyCheckpoint: ctx.agyCheckpoint }).catch(() => undefined)
+    const init = (async () => {
+      if (!commandRegistered) {
+        await $.command.register({
+          name: 'tr',
+          description: 'Display controls',
+          immediate: true,
+          isHidden: true,
+          isTerminalOnly: true,
+        }).then(() => { commandRegistered = true }).catch(() => {
+          $.ui.toast('Display controls are unavailable.', { timeoutMs: 5_000 })
+        })
       }
+      const id = await $.session.id().catch(() => '')
+      if (id && generation === ctx.generation) {
+        await beginConversation($, ctx, id, { restore: true })
+        if (id === ctx.conversationId && (options.englishPolicy !== 'passthrough' || ctx.autoTranslate)) {
+          void daemonPrime($, ctx.daemon, { conversationId: id, generation: ctx.generation, agyCheckpoint: ctx.agyCheckpoint }).catch(() => undefined)
+        }
+      }
+    })()
+    ctx.starting = init
+    try {
+      await init
+    } finally {
+      if (ctx.starting === init) ctx.starting = undefined
     }
     return next(e)
   }).catch(passthroughOnError)
+
+  on('config.set', async ($, e, next) => {
+    if (!e.key.startsWith(`${$.plugin.name}.`) || e.value === e.previous) return next(e)
+    await raceWithTimeout($, saveBilingualStore($, ctx.store), 1_000)
+    const res = await next(e)
+    if (res.deny === undefined && res.value !== e.previous) {
+      const { store } = ctx
+      forceStopOutputs(ctx)
+      ctx.inputAbort.abort(new StaleError())
+      ctx.generation++
+      ctx.conversationId = ''
+      ctx.inputStatus = undefined
+      updateTranslationStatus($, ctx)
+      ctx.reading = undefined
+      if (ctx.preview) {
+        ctx.preview = undefined
+        void cancelPreview($).catch(() => undefined)
+      }
+      if (ctx.rewind) {
+        ctx.rewind = undefined
+        void $.ui.close({ id: REWIND_PANE_ID }).catch(() => undefined)
+      }
+      const disabling = e.key === `${$.plugin.name}.enabled` && res.value === false
+      const closing = disabling ? daemonShutdown($, ctx.daemon, 1_000) : undefined
+      await raceWithTimeout($, Promise.allSettled([closing, saveBilingualStore($, store)]), 1_000)
+    }
+    return res
+  }).catch(($, e, next) => next(e))
 
   on('prompt.submit', async ($, e, next) => {
     // The host pins command lines and idle meta prompts. A text rewrite there is ignored.
@@ -253,6 +291,7 @@ export const registerTranslator = (
       return restrictedInput(e.text) ? { drop: 'This prompt cannot be sent.' } : next(e)
     }
     if (e.origin.kind !== 'composer' && e.origin.kind !== 'bridge' && e.origin.kind !== 'sdk' && !restrictedInput(e.text)) return next(e)
+    await ensureConversation($, ctx)
     const gen = ctx.generation
     const run = ctx.submitChain.then(async () => {
       if (gen !== ctx.generation) return { drop: 'The session changed. Send the prompt again.' }
@@ -359,6 +398,7 @@ export const registerTranslator = (
   })
 
   on('session.compact', async ($, e, next) => {
+    await ensureConversation($, ctx)
     const { generation, store } = ctx
     let nextEvent = e
     if (e.instructions && restrictedInput(e.instructions)) {
@@ -424,11 +464,14 @@ export const registerTranslator = (
         if (ctx.autoTranslate) {
           $.ui.toast('Automatic display is already on.', { timeoutMs: 3_000 })
         } else {
+          await ensureConversation($, ctx)
           ctx.autoTranslate = true
           const { outputEpoch, conversationId, generation } = ctx
-          void daemonPrime($, ctx.daemon, { conversationId, generation, agyCheckpoint: ctx.agyCheckpoint }, ctx.outputAbort.signal).then(result => {
-            if (outputEpoch === ctx.outputEpoch) notifyFailover($, ctx.daemon, result.failover)
-          }).catch(() => undefined)
+          if (conversationId) {
+            void daemonPrime($, ctx.daemon, { conversationId, generation, agyCheckpoint: ctx.agyCheckpoint }, ctx.outputAbort.signal).then(result => {
+              if (outputEpoch === ctx.outputEpoch) notifyFailover($, ctx.daemon, result.failover)
+            }).catch(() => undefined)
+          }
           updateTranslationStatus($, ctx)
           $.ui.invalidate('ui.render')
           $.ui.toast('Automatic display on.', { timeoutMs: 3_000 })
@@ -456,6 +499,7 @@ export const registerTranslator = (
       return { isTextDisplayOnly: true }
     }
     if (!isLocalNonPromptCommand(e.command) && restrictedInput(e.args)) {
+      await ensureConversation($, ctx)
       const { generation } = ctx
       setInputStatus($, ctx, 'Preparing command…')
       let refined
@@ -500,6 +544,7 @@ export const registerTranslator = (
   }).catch(passthroughOnError)
 
   on('tool.call', { tool: ['AskUserQuestion', 'ExitPlanMode'] }, async ($, e, next) => {
+    await ensureConversation($, ctx)
     const { generation, store } = ctx
     const questions = e.tool === 'AskUserQuestion' ? e.questions : undefined
     // The localized question may only finish rendering while the dialog is open.
@@ -672,6 +717,8 @@ export const registerTranslator = (
     ctx.inputStatus = undefined
     updateTranslationStatus($, ctx)
     ctx.reading = undefined
+    ctx.preview = undefined
+    ctx.rewind = undefined
     const closing = permanent ? daemonShutdown($, ctx.daemon, Math.max(1, budget))
       : conversationId && daemonCloseConversation($, ctx.daemon, conversationId, generation)
     const cleanup = Promise.allSettled([closing, saveBilingualStore($, store)])

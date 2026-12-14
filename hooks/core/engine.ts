@@ -41,6 +41,7 @@ export type TranslatorCtx = {
   liveBlockHashes: Set<string>
   conversationId: string
   generation: number
+  starting?: Promise<void>
   agyCheckpoint?: AgyCheckpoint
   rewind?: { choices: { handle: string; draft: string; sent: string }[]; start: number; maxStart: number }
   reading?: { cursor?: string; promise: Promise<ContextEntry[]> }
@@ -314,7 +315,19 @@ function consumeCheckpoint(ctx: TranslatorCtx, request: ConversationRequest) {
   request.agyCheckpoint = undefined
 }
 
+export async function ensureConversation($: $, ctx: TranslatorCtx) {
+  if (ctx.conversationId) return
+  if (ctx.starting) await ctx.starting.catch(() => undefined)
+  if (ctx.conversationId) return
+  const generation = ctx.generation
+  const id = await $.session.id().catch(() => '')
+  if (id && generation === ctx.generation && !ctx.conversationId) {
+    await beginConversation($, ctx, id, { restore: true })
+  }
+}
+
 export async function conversationRequest($: $, ctx: TranslatorCtx, agentId?: string): Promise<ConversationRequest> {
+  await ensureConversation($, ctx)
   const { conversationId, generation, store, agyCheckpoint } = ctx
   if (agentId) return { conversationId, generation, context: [], ephemeral: true }
   let reading = ctx.reading
@@ -576,6 +589,7 @@ function startOutputs(
 }
 
 export async function translateRounds($: $, ctx: TranslatorCtx, count: number | 'all', fullscreen: boolean) {
+  await ensureConversation($, ctx)
   const { store, outputEpoch: epoch, inFlightOutputs } = ctx
   const current = () => epoch === ctx.outputEpoch
   ctx.manualReads++

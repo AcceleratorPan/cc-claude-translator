@@ -10,7 +10,7 @@ function host(options = {}) {
   const requests = []
   const starts = []
   const $ = {
-    plugin: { root: '/mock' },
+    plugin: { name: 'session-display', root: '/mock' },
     command: { register: async () => {} },
     session: { id: async () => 's', messages: async () => [] },
     store: { get: async () => undefined },
@@ -1044,4 +1044,39 @@ test('editing a preview back to the original hides duplicate lines in both displ
     const row = await call('ui.renderUserMessage', { requestId: 'a', props: { origin: composer, text: 'Review', isExpanded: true } })
     assert.equal(row.props.text, displayMode === 'zh-only' ? ' Review ' : 'Review')
   }
+})
+
+test('prompt and /tr on wait for an in-flight mid-session start so conversationId and autoTranslate stay intact', async () => {
+  const { $, call, submit, auto, requests } = host({ englishPolicy: 'passthrough' })
+  const sessionIdReady = Promise.withResolvers()
+  $.session.id = () => sessionIdReady.promise
+  const starting = call('session.start')
+  await tick()
+  const pendingSubmit = submit('继续修复')
+  const pendingAuto = auto()
+  sessionIdReady.resolve('sess-mid')
+  await starting
+  assert.equal((await pendingSubmit).text, 'Fix it.')
+  await pendingAuto
+  const inputReq = requests.find(r => r.route === '/translate-input')
+  assert.equal(inputReq?.conversationId, 'sess-mid')
+  const primeReq = requests.find(r => r.route === '/prime')
+  assert.equal(primeReq?.conversationId, 'sess-mid')
+})
+
+test('config.set flushes dirty store and clears status without shutting down daemon on non-disable option changes', async () => {
+  const { $, call, submit, requests } = host()
+  let written
+  $.process.hookEnv = async () => ({ CLAUDE_PLUGIN_DATA: '/mock' })
+  $.fs = { read: async () => undefined, write: async (_, raw) => { written = raw }, rename: async () => {} }
+  const statuses = []
+  $.ui.status = s => statuses.push(s)
+  $.ui.close = async () => {}
+  await call('session.start')
+  await submit('修改一下')
+  const res = await call('config.set', { key: 'session-display.displayMode', value: 'single', previous: 'combined' }, e => ({ value: e.value }))
+  assert.deepEqual(res, { value: 'single' })
+  assert.ok(written && JSON.parse(written).inputs.length === 1)
+  assert.equal(statuses.at(-1), undefined)
+  assert.ok(!requests.some(r => r.route === '/shutdown'))
 })
