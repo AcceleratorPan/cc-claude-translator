@@ -10,6 +10,8 @@ Session display and input refinement for [Claude Code](https://code.claude.com).
 - **Provider context** draws from two opening prompts, the latest summary and eight recent text messages. Each Antigravity session starts with up to four recent excerpts and receives only new context after that. Gemini API requests include up to 12,000 characters of confirmed context. Drafts and revision prompts stay within the current request. A live Antigravity session may retain drafts until it rotates.
 - **Concurrent input** starts in a second provider session when a reply is still being processed. Each session needs its own initial context. The reply keeps streaming without cancellation or replay.
 - **Prewarming** starts the agy process and initializes ACP on session start or `/tr on`. The model session opens with the first translation request.
+- **Rewind** keeps Claude Code’s native menu on `/rewind` and double Esc. Restoring the conversation puts the saved original draft back in the prompt box and trims the local display cache. Use `/tr rewind` for bilingual previews. The native menu displays the prompts sent to Claude.
+- **Antigravity after rewind** forks at the last retained input with a saved ACP message ID on the next translation (agy 1.5.28+). The original branch remains in agy. If no checkpoint is available or the fork is unsupported, translation starts a new session with the retained context.
 - **Resume** restores original drafts and completed views from `CLAUDE_PLUGIN_DATA/sessions`. Automatic display starts off in each new or resumed conversation.
 
 Prompts made entirely of fenced or inline code skip polishing. A provider cannot exempt prose by adding backticks. Set `polishMinWords` to `6` to skip short English prompts and mostly code or command input under `polish`. The default of `0` keeps standard refinement enabled. The `minimal` policy skips English prompts of up to 12 words.
@@ -56,7 +58,9 @@ Or from a shell, in one step:
 claude plugin install session-display --marketplace AcceleratorPan/cc-claude-translator
 ```
 
-Start a new Claude Code session so the hooks load. To change the provider, use `/plugin configure session-display@session-display`.
+Start a new Claude Code session so the hooks load. If Claude Code asks whether you trust the workspace, accept the prompt for a workspace you trust. To change the provider, use `/plugin configure session-display@session-display`.
+
+The **Enabled** switch under Session Display in `/config` defaults to on. Turn it off and start a new Claude Code session to turn off input processing, session display, and `/tr`.
 
 To update or remove it:
 
@@ -102,12 +106,13 @@ Type `/tr` directly in the local interactive terminal. The command is hidden fro
 | `/tr` | Show the alternate view for the last user turn’s replies. |
 | `/tr N` | Show the alternate view for replies in the last `N` turns, from 1 to 999. |
 | `/tr all` | Show available replies since the last compaction. |
+| `/tr rewind` | Press or hold ↑/↓ to scroll through prompts. Each prompt appears once, with a second line when the saved draft differs. Enter restores the conversation only. Press `r` for the native menu, also used for the first row. |
 | `/tr on` | Enable automatic display for new replies and questions. |
 | `/tr off` | Turn off automatic display and cancel work in progress. Completed views remain visible. |
 
-Manual display is available while automatic display is off and reuses saved views. Fullscreen updates the original replies as results arrive. The classic terminal prints the requested results together. Input processing stays enabled in both modes.
+Manual display works with automatic display on or off. It retries failed replies and skips completed work. If nothing needs preparing, the command returns silently. Fullscreen updates the original replies as results arrive. The classic terminal prints the requested results together. Input processing stays enabled in both modes.
 
-Choose `bilingual` or `zh-only` in the plugin's display settings. Choose `preview` in the prompt confirmation settings to review or edit the English prompt before sending.
+Choose `combined` or `single` in the display settings. Choose `preview` in the prompt confirmation settings to review or edit the English prompt before sending.
 
 The command registers as `/tr` with the description `Display controls`. Plugin managers and installed metadata can still expose the plugin ID. Marketplace installation omits the `--plugin-dir` launch argument. The `agy` process remains visible in `ps`, and access to the installed files or the terminal can still reveal the plugin.
 

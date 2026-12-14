@@ -103,7 +103,7 @@ export function listenUnixSocket(socketPath, token, onRequest) {
       const data = body ? JSON.parse(body) : {}
       const url = request.url?.split('?')[0] ?? '/'
       await onRequest({ method: request.method ?? 'GET', url, data, reply, stream, controller, signal: controller.signal })
-    } catch (err) {
+    } catch {
       if (!started) {
         reply(500, { ok: false, errorCode: 'INTERNAL_ERROR', message: 'Invalid translator request' })
       } else if (!response.destroyed && !response.writableEnded) {

@@ -171,7 +171,7 @@ test('input wrappers require a complete matching protocol and unchanged preserve
 
 test('plain agy drafts preserve HTML, locale tags and ordinary object literals', () => {
   const nonce = 'abc123'
-  for (const text of ['Add <meta charset="utf-8"> and <meta name="viewport">.', 'Check <en_us>', '{ foo: 1 } fails in test.ts', '{"a": 1}']) {
+  for (const text of ['Keep <meta> and </meta> unchanged.', 'Remove </meta>.', 'Add <meta charset="utf-8"> and <meta name="viewport">.', 'Check <en_us>', '{ foo: 1 } fails in test.ts', '{"a": 1}']) {
     assert.equal(parseInputRefineResponse(text, { nonce }).english, text)
   }
   const draft = '<en_abc123>Fix HTML.</en_abc123><meta_abc123>{"notes":"Keep <meta>"}</meta_abc123>'

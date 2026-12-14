@@ -186,3 +186,29 @@ test('batch repair has at most one request and never replays delivered items', a
     assert.equal(delivered.length, 20 - missing)
   }
 })
+
+test('ACP and Gemini timeouts map to 504 while Gemini cancellation leaves lastError alone', async t => {
+  const timeout = { httpStatus: 504, errorCode: 'TRANSLATION_TIMEOUT' }
+  const agy = new TranslatorCoordinator()
+  agy.main.agy.ensureSession = async () => {
+    throw Object.assign(new Error('ACP timeout'), { code: 'ACP_TIMEOUT' })
+  }
+  await assert.rejects(agy.translateInput({ text: '继续' }), timeout)
+
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const coordinator = new TranslatorCoordinator({ backend: 'gemini-api', geminiApiKey: 'mock' })
+  const api = coordinator.main.gemini
+  for (const cancel of [true, false]) {
+    const started = Promise.withResolvers()
+    api.fetchImpl = (_, { signal }) => new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason))
+      started.resolve()
+    })
+    const pending = coordinator.translateInput({ text: '继续' })
+    await started.promise
+    if (cancel) api.cancel()
+    else t.mock.timers.tick(60_000)
+    await assert.rejects(pending, cancel ? { httpStatus: 499, errorCode: 'CANCELLED' } : timeout)
+    if (cancel) assert.equal(api.lastError, null)
+  }
+})

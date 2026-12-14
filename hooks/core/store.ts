@@ -1,8 +1,17 @@
+import type { SessionMessage } from 'claude-code'
 import { hashTextCached } from './cjk'
 import type { $, ContextEntry, OutputRecord, PromptRecord, QuestionRecord } from './types'
 
 export function outputKey(hash: string, isSummary?: boolean) {
   return isSummary ? 's:' + hash : hash
+}
+
+export function questionKey(questions: unknown[]) {
+  return hashTextCached(`multiline:${JSON.stringify(questions)}`)
+}
+
+function inputKey(record: PromptRecord) {
+  return record.uuid ?? record.hash
 }
 
 const MAX_RECORDS = 400
@@ -46,11 +55,13 @@ async function replaceFile($: $, filePath: string, text: string) {
  */
 export class BilingualStore {
   readonly inputs = new Map<string, PromptRecord>()
+  pendingInput?: PromptRecord
   readonly active = new Map<string, OutputRecord>()
   readonly outputs = new Map<string, OutputRecord>()
   readonly questions = new Map<string, QuestionRecord>()
   saveTimer?: AbortController
   sessionId = ''
+  contextEpoch = 0
   cursor?: string
   truncated = false
   recent: ContextEntry[] = []
@@ -61,14 +72,26 @@ export class BilingualStore {
   saving?: Promise<void>
 
   setInput(record: PromptRecord) {
-    this.inputs.set(record.hash, record)
-    this.trim()
+    this.inputs.set(inputKey(record), record)
+    trimMap(this.inputs, MAX_RECORDS)
     this.dirty = true
   }
 
-  getInputByText(englishText: string): PromptRecord | undefined {
+  // A queued row can be appended after prompt.submit has already returned.
+  bindInput(text: string, uuid: string) {
+    if (this.pendingInput?.refinedEnglish === text) {
+      this.pendingInput.uuid = uuid
+    } else {
+      const record = this.getInputByText(text)
+      if (!record) return
+      this.inputs.delete(record.hash)
+      this.setInput({ ...record, uuid })
+    }
+  }
+
+  getInputByText(englishText: string, uuid?: string): PromptRecord | undefined {
     if (!this.inputs.size) return undefined
-    return this.inputs.get(hashTextCached(englishText))
+    return (uuid ? this.inputs.get(uuid) : undefined) ?? this.inputs.get(hashTextCached(englishText))
   }
 
   getOutput(hash: string, isSummary?: boolean) {
@@ -86,42 +109,49 @@ export class BilingualStore {
     this.active.delete(key)
     this.outputs.delete(key)
     this.outputs.set(key, record)
-    this.trim()
+    trimMap(this.outputs, MAX_RECORDS)
     this.dirty = true
   }
 
   setQuestions(record: QuestionRecord) {
     this.questions.set(record.hash, record)
-    this.trim()
+    trimMap(this.questions, 100)
     if (record.status === 'done') this.dirty = true
   }
 
-  private trim() {
-    trimMap(this.inputs, MAX_RECORDS)
-    trimMap(this.outputs, MAX_RECORDS)
-    trimMap(this.questions, 100)
-  }
-
-  pruneToMessages(messages: readonly { role: string; text: string }[]) {
-    const liveUserHashes = new Set<string>()
+  pruneToMessages(messages: readonly SessionMessage[]) {
+    const liveUsers = new Set<string>()
     const userTexts: string[] = []
     const liveAssistantHashes = new Set<string>()
+    const multiline: string[] = []
+    const liveQuestions = new Set<string>()
     for (const msg of messages) {
-      if (!msg.text?.trim()) continue
-      const h = hashTextCached(msg.text)
       if (msg.role === 'user') {
-        liveUserHashes.add(h)
-        userTexts.push(msg.text)
-      } else if (msg.role === 'assistant') liveAssistantHashes.add(h)
-    }
-    for (const [hash, record] of this.inputs) {
-      if (!liveUserHashes.has(hash) && !userTexts.some(text => text.includes(record.refinedEnglish))) {
-        this.inputs.delete(hash)
+        if (msg.handle) liveUsers.add(msg.handle)
+        if (msg.text) userTexts.push(msg.text)
+      } else {
+        if (msg.text) {
+          liveAssistantHashes.add(hashTextCached(msg.text))
+          if (msg.text.includes('\n')) multiline.push('\n' + msg.text + '\n')
+        }
+        for (const use of msg.toolUses ?? []) {
+          if (use.tool === 'AskUserQuestion' && Array.isArray(use.input.questions)) {
+            liveQuestions.add(questionKey(use.input.questions))
+          }
+        }
       }
     }
-    for (const [key, record] of this.outputs) {
-      if (!liveAssistantHashes.has(record.hash)) this.outputs.delete(key)
+    for (const [key, record] of this.inputs) {
+      const kept = record.uuid ? liveUsers.has(record.uuid) : userTexts.some(text => text.includes(record.refinedEnglish))
+      if (!kept) this.inputs.delete(key)
     }
+    for (const [key, record] of this.outputs) {
+      if (liveAssistantHashes.has(record.hash)) continue
+      // SessionMessage joins text blocks, but each block has its own translation.
+      const block = '\n' + record.english + '\n'
+      if (!multiline.some(text => text.includes(block))) this.outputs.delete(key)
+    }
+    for (const key of this.questions.keys()) if (!liveQuestions.has(key)) this.questions.delete(key)
     this.dirty = true
   }
 
@@ -141,18 +171,21 @@ export class BilingualStore {
     if (!this.opening.length) this.opening = data.opening ?? []
     this.summary ??= data.summary
     function merge<T extends { hash: string }>(map: Map<string, T>, records: T[], key = (rec: T) => rec.hash) {
-      const fresh = [...map.values()]
-      map.clear()
+      const fresh = map.size ? [...map.values()] : []
+      if (fresh.length) map.clear()
       for (const rec of records ?? []) if (rec?.hash) map.set(key(rec), rec)
       for (const rec of fresh) {
-        map.delete(key(rec))
-        map.set(key(rec), rec)
+        const k = key(rec)
+        map.delete(k)
+        map.set(k, rec)
       }
     }
-    merge(this.inputs, data.inputs)
+    merge(this.inputs, data.inputs, inputKey)
     merge(this.outputs, data.outputs, rec => outputKey(rec.hash, rec.isSummary))
     merge(this.questions, data.questions)
-    this.trim()
+    trimMap(this.inputs, MAX_RECORDS)
+    trimMap(this.outputs, MAX_RECORDS)
+    trimMap(this.questions, 100)
   }
 }
 
@@ -205,19 +238,63 @@ export function loadBilingualStore($: $, store: BilingualStore, sessionId: strin
   return serializeIO(sessionId, () => readStore($, store, sessionId))
 }
 
+// Older snapshots used temporary queue IDs. Verify the final row in both transcripts.
+async function repairQueueIds($: $, parentId: string, inputs: PromptRecord[], users: Map<string, string>) {
+  const texts = new Set(users.values())
+  const candidates = inputs.filter(input => input.uuid && !users.has(input.uuid) && texts.has(input.refinedEnglish))
+  if (!candidates.length) return
+  const parent = await $.session.messages({ id: parentId }).catch(() => undefined)
+  if (!Array.isArray(parent)) return
+  for (const input of candidates) {
+    if (inputs.some(other => other !== input && other.refinedEnglish === input.refinedEnglish)) continue
+    const matches = parent.filter(row => row.role === 'user' && !row.toolResults?.length && row.text === input.refinedEnglish)
+    const uuid = matches.length === 1 && matches[0]?.handle
+    if (uuid && users.get(uuid) === input.refinedEnglish) input.uuid = uuid
+  }
+}
+
 async function readStore($: $, store: BilingualStore, sessionId: string) {
   const dir = await (store.dataDirPromise ??= resolveDataDir($))
   try {
-    if (dir) {
-      const file = `${dir}/sessions/${encodeURIComponent(sessionId)}.json`
-      const raw = await readSnapshot($, file)
-      if (raw) {
-        store.hydrate(JSON.parse(raw) as SerializedStore)
-        return
-      }
+    const name = encodeURIComponent(sessionId) + '.json'
+    const raw = dir && await readSnapshot($, `${dir}/sessions/${name}`)
+    const snapshot = raw ? JSON.parse(raw) : await $.store.get(`session:${sessionId}`).catch(() => undefined)
+    store.hydrate(snapshot)
+    if (!dir || store.inputs.size) return
+
+    // --fork-session preserves message UUIDs but starts with a new session ID.
+    const files = (await $.fs.list(dir + '/sessions'))
+      .filter(file => file.name !== name && file.name.endsWith('.json'))
+      .sort((a, b) => b.mtimeMs - a.mtimeMs)
+    if (!files.length) return
+    const rows = await $.session.messages({ id: sessionId })
+    if (!Array.isArray(rows)) return
+    const users = new Map<string, string>()
+    for (const row of rows) {
+      if (row.role === 'user' && row.handle && !row.toolResults?.length) users.set(row.handle, row.text)
     }
-    const fallback = (await $.store.get(`session:${sessionId}`).catch(() => undefined)) as SerializedStore | undefined
-    store.hydrate(fallback)
+    if (!users.size) return
+    for (const file of files) {
+      let data: SerializedStore
+      try {
+        const source = await readSnapshot($, `${dir}/sessions/${file.name}`)
+        if (!source) continue
+        data = JSON.parse(source)
+      } catch {
+        continue
+      }
+      if (!data.inputs?.some(input => input.uuid && users.get(input.uuid) === input.refinedEnglish)) continue
+
+      let parentId = file.name.slice(0, -5)
+      try { parentId = decodeURIComponent(parentId) } catch {}
+      await repairQueueIds($, parentId, data.inputs, users)
+      const inherited = new BilingualStore()
+      inherited.hydrate({ ...data, opening: [], summary: undefined })
+      inherited.pruneToMessages(rows)
+      store.hydrate(inherited.serialize())
+      store.dirty = true
+      break
+    }
   } catch {
     // No readable snapshot. Keep records written during the load.
   }

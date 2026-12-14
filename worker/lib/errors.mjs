@@ -45,6 +45,8 @@ export function classifyError(err, stderrTail = '', source = 'agy') {
     return { kind: 'config', halt: true, message: 'Check the API model setting' }
   }
   if (code === 'ENOENT') return { kind: 'config', halt: true, message: 'Make sure agy is installed and on PATH' }
-  const message = code === 'ACP_TIMEOUT' ? 'Translation timed out' : source + ' request failed'
-  return { kind: 'other', halt: false, message }
+  if (code === 'ACP_TIMEOUT' || err?.errorCode === 'TRANSLATION_TIMEOUT') {
+    return { kind: 'timeout', halt: false, message: 'Translation timed out' }
+  }
+  return { kind: 'other', halt: false, message: source + ' request failed' }
 }

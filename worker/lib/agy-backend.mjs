@@ -27,15 +27,11 @@ function findConfigOption(configOptions, idOrCategory) {
 
 function mapAcpUsage(rawUsage) {
   if (!rawUsage || typeof rawUsage !== 'object') return null
-  const input = Number(rawUsage.inputTokens ?? 0)
-  const cachedRead = Number(rawUsage.cachedReadTokens ?? 0)
-  const cachedWrite = Number(rawUsage.cachedWriteTokens ?? 0)
-  const output = Number(rawUsage.outputTokens ?? 0)
   return {
-    inputTokens: input,
-    cachedReadTokens: cachedRead,
-    cachedWriteTokens: cachedWrite,
-    outputTokens: output,
+    inputTokens: Number(rawUsage.inputTokens ?? 0),
+    cachedReadTokens: Number(rawUsage.cachedReadTokens ?? 0),
+    cachedWriteTokens: Number(rawUsage.cachedWriteTokens ?? 0),
+    outputTokens: Number(rawUsage.outputTokens ?? 0),
   }
 }
 
@@ -60,6 +56,7 @@ export class AgyBackend {
     this.sandboxDir = null
     this.client = null
     this.sessionId = null
+    this.primedSessionId = null
     this.canCloseSession = false
     this.conversation = new ConversationContext(undefined, config)
     this.activeChunkHandler = null
@@ -118,7 +115,7 @@ export class AgyBackend {
               : typeof update.content === 'string'
                 ? update.content
                 : ''
-          if (text && this.activeChunkHandler) this.activeChunkHandler(text)
+          if (text && this.activeChunkHandler) this.activeChunkHandler(text, update.messageId)
         }
       },
       onRequest: async (method, params) => {
@@ -142,12 +139,17 @@ export class AgyBackend {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,
           },
-          clientInfo: { name: 'session-display', version: '0.3.0' },
+          clientInfo: { name: 'session-display', version: '0.3.1' },
         },
         30_000,
       )
       signal?.throwIfAborted()
-      this.canCloseSession = Boolean(initialized?.agentCapabilities?.sessionCapabilities?.close)
+      const capabilities = initialized?.agentCapabilities?.sessionCapabilities
+      this.canCloseSession = Boolean(capabilities?.close)
+      // 1.5.23–27 only support whole-session forks.
+      const [major, minor, patch] = (initialized?.agentInfo?.version ?? '').split('.').map(Number)
+      this.canForkAtMessage = Boolean(capabilities?.fork) &&
+        (major > 1 || (major === 1 && (minor > 5 || (minor === 5 && patch >= 28))))
       return this.client
     } catch (err) {
       const classified = classifyError(err, this.client?.stderr, 'agy')
@@ -161,10 +163,11 @@ export class AgyBackend {
     let configOptions = openRes?.configOptions
     const currentModelId = openRes?.models?.currentModelId
     const cached = this.sessionConfig
-    const modelOption = findConfigOption(configOptions, 'model') ?? findConfigOption(configOptions, cached?.modelConfigId ?? 'model')
+    const modelOption = findConfigOption(configOptions, 'model') ??
+      (cached?.modelConfigId ? findConfigOption(configOptions, cached.modelConfigId) : undefined)
     const modelConfigId = modelOption?.id ?? cached?.modelConfigId ?? 'model'
     const effortOption = options => findConfigOption(options, 'thought_level') ??
-      findConfigOption(options, cached?.effortConfigId ?? 'thought_level')
+      (cached?.effortConfigId ? findConfigOption(options, cached.effortConfigId) : undefined)
     const currentBaseModel = modelOption?.currentValue
     let effectiveModel = currentModelId ?? currentBaseModel ?? null
     let effectiveEffort = effortOption(configOptions)?.currentValue ?? null
@@ -182,7 +185,8 @@ export class AgyBackend {
         ? availableModels.some(m => m?.modelId === requestedModel)
         : cached?.usedCompound ?? false
       const currentModel = compound ? currentModelId ?? currentBaseModel : currentBaseModel ?? currentModelId
-      const compoundEffort = compound ? COMPOUND_EFFORT_RE.exec(requestedModel)?.[1]?.toLowerCase() : undefined
+      const parsedEffort = COMPOUND_EFFORT_RE.exec(requestedModel)?.[1]?.toLowerCase()
+      const compoundEffort = compound ? parsedEffort : undefined
       if (requestedModel === currentModel && (!compoundEffort || !effectiveEffort || compoundEffort === effectiveEffort)) {
         usedCompoundModel = compound
         effectiveModel = requestedModel
@@ -204,12 +208,24 @@ export class AgyBackend {
           effectiveEffort = effortOption(configOptions)?.currentValue ?? compoundEffort ?? null
         } catch (err) {
           checkFatal(err)
+          if (!compound && parsedEffort) {
+            try {
+              const res = await client.request('session/set_model', { sessionId, modelId: requestedModel }, 15_000)
+              usedCompoundModel = true
+              if (Array.isArray(res?.configOptions)) configOptions = res.configOptions
+              effectiveModel = requestedModel
+              effectiveEffort = effortOption(configOptions)?.currentValue ?? parsedEffort ?? null
+            } catch (fallbackErr) {
+              checkFatal(fallbackErr)
+            }
+          }
           // Non-fatal: continue with AGY's default model if requested slug isn't listed.
         }
       }
     }
 
-    const modeOpt = findConfigOption(configOptions, 'mode') ?? findConfigOption(openRes?.configOptions, 'mode')
+    const modeOpt = findConfigOption(configOptions, 'mode') ??
+      (configOptions !== openRes?.configOptions ? findConfigOption(openRes?.configOptions, 'mode') : undefined)
     if (modeOpt?.currentValue !== 'plan') {
       try {
         await client.request('session/set_config_option', { sessionId, configId: modeOpt?.id ?? 'mode', value: 'plan' }, 10_000)
@@ -229,18 +245,45 @@ export class AgyBackend {
     this.effectiveEffort = effectiveEffort
   }
 
-  async ensureSession(signal) {
+  async ensureSession(signal, checkpoint, retryModel = true) {
     const client = await this.ensureClient(signal)
     signal?.throwIfAborted()
     if (this.sessionId) return { client, sessionId: this.sessionId }
     const cwd = this.ensureSandboxDir()
     try {
-      const openRes = await client.request('session/new', { cwd, mcpServers: [] }, 45_000)
-      if (!openRes?.sessionId) throw new Error('agy acp session/new returned no sessionId')
+      let fork
+      if (this.canForkAtMessage && typeof checkpoint?.sessionId === 'string' && checkpoint.sessionId.trim() &&
+          typeof checkpoint.messageId === 'string' && checkpoint.messageId.trim()) {
+        try {
+          fork = await client.request('session/fork', {
+            cwd, mcpServers: [], sessionId: checkpoint.sessionId,
+            _meta: { jetbrains: { air: { fork: { version: 1, messageId: checkpoint.messageId } } } },
+          }, 15_000)
+        } catch (err) {
+          const classified = classifyError(err, client.stderr, 'agy')
+          if (classified.halt || classified.kind === 'cancelled') throw err
+        }
+      }
+      let openRes = fork
+      if (!fork?.sessionId || fork.sessionId === checkpoint?.sessionId) {
+        signal?.throwIfAborted()
+        openRes = await client.request('session/new', { cwd, mcpServers: [] }, 45_000)
+        if (!openRes?.sessionId) throw new Error('agy acp session/new returned no sessionId')
+      }
       this.sessionId = openRes.sessionId
       signal?.throwIfAborted()
       await this.applySessionConfig(client, openRes.sessionId, openRes)
       signal?.throwIfAborted()
+      // A failed model lookup can leave agy running with an empty model cache.
+      if (this.requestedModel && !this.effectiveModel) {
+        if (!retryModel) throw new Error('No model available')
+        await this.closeClientOnly()
+        return this.ensureSession(signal, checkpoint, false)
+      }
+      if (openRes === fork) {
+        this.primedSessionId = this.sessionId
+        this.conversation.delivered(Array.isArray(checkpoint.fedIds) ? checkpoint.fedIds : [])
+      }
       return { client, sessionId: this.sessionId }
     } catch (err) {
       const classified = err?.classified ?? classifyError(err, client.stderr, 'agy')
@@ -254,6 +297,7 @@ export class AgyBackend {
   async closeSession() {
     const { sessionId, client } = this
     this.sessionId = null
+    this.primedSessionId = null
     if (!sessionId || !client) return
     if (this.canCloseSession && !client.fatalError) {
       try {
@@ -271,22 +315,31 @@ export class AgyBackend {
       this.conversation = conversation
       conversation.resetWindow()
     }
-    if (req.ephemeral) {
-      const ready = this.sessionId && !this.client?.fatalError && conversation.seeded
-      const text = ready ? taskPrompt : [SESSION_PRIMER, taskPrompt].join('\n\n')
-      return this.runTurn([{ type: 'text', text }], signal, onRawChunk)
+    const entries = req.ephemeral ? [] : conversation.observe(context, summaryId, this.name)
+    if (taskPrompt && !req.ephemeral && conversation.agyCheckpoint) {
+      const checkpoint = conversation.agyCheckpoint
+      conversation.agyCheckpoint = undefined
+      conversation.checkpointUsed = true
+      if (!conversation.rotate) {
+        if (this.sessionId) await this.closeSession()
+        await this.ensureSession(signal, checkpoint)
+      }
     }
-    const entries = conversation.observe(context, summaryId, this.name)
-    if (conversation.rotate || (conversation.sessionChars && taskPrompt && conversation.sessionChars + taskPrompt.length > conversation.rotateChars)) {
-      await this.closeSession()
-      conversation.resetWindow()
+    if (!req.ephemeral) {
+      if (conversation.rotate || (conversation.sessionChars && taskPrompt && conversation.sessionChars + taskPrompt.length > conversation.rotateChars)) {
+        await this.closeSession()
+        conversation.resetWindow()
+      }
+      if (!this.sessionId || this.client?.fatalError) conversation.resetWindow()
     }
-    if (!this.sessionId || this.client?.fatalError) conversation.resetWindow()
     if (!taskPrompt) return this.runTurn(null, signal)
-    const { seed, delta, ids } = conversation.prepare(entries, req)
-    const prompt = [conversation.seeded ? '' : SESSION_PRIMER, seed, delta, taskPrompt].filter(Boolean).join('\n\n')
+    const primed = this.sessionId && !this.client?.fatalError && this.primedSessionId === this.sessionId
+    const primer = !primed && (req.ephemeral || !conversation.seeded) ? SESSION_PRIMER : ''
+    const history = req.ephemeral ? undefined : conversation.prepare(entries, req)
+    const prompt = [primer, history?.seed, history?.delta, taskPrompt].filter(Boolean).join('\n\n')
     const result = await this.runTurn([{ type: 'text', text: prompt }], signal, onRawChunk)
-    conversation.delivered(ids)
+    if (primer) this.primedSessionId = this.sessionId
+    if (history) conversation.delivered(history.ids)
     return result
   }
 
@@ -311,8 +364,10 @@ export class AgyBackend {
       const startedAt = performance.now()
       let rawText = ''
       this.inFlight = true
-      this.activeChunkHandler = chunk => {
+      let messageId
+      this.activeChunkHandler = (chunk, id) => {
         if (signal?.aborted) return
+        if (id) messageId = id
         rawText += chunk
         onRawChunk?.(chunk)
       }
@@ -334,16 +389,15 @@ export class AgyBackend {
       const usage = mapAcpUsage(promptRes?.usage)
       addTokens(this.usageTotals, usage)
       if (promptRes?.stopReason === 'cancelled') {
-        throw Object.assign(new Error('agy translation cancelled'), {
-          classified: { kind: 'cancelled', halt: false, message: 'agy translation cancelled' },
-        })
+        throw classifiedError({ kind: 'cancelled', halt: false, message: 'agy translation cancelled' })
       }
       if (promptRes?.stopReason && promptRes.stopReason !== 'end_turn') {
         throw protocolError('agy stopped before completing the response')
       }
       signal?.throwIfAborted()
-      this.conversation.account(promptBlocks.map(block => block.text).join(''), rawText, usage)
-      return { rawText, usage, latencyMs: this.lastLatencyMs }
+      const promptText = promptBlocks.length === 1 ? promptBlocks[0].text : promptBlocks.map(block => block.text).join('')
+      this.conversation.account(promptText, rawText, usage)
+      return { rawText, messageId, usage, latencyMs: this.lastLatencyMs }
     } catch (err) {
       if (err?.errorCode === 'INVALID_RESPONSE') {
         await this.closeSession()
@@ -352,7 +406,10 @@ export class AgyBackend {
       signal?.throwIfAborted()
       const classified = err?.classified ?? classifyError(err, client?.stderr, 'agy')
       this.lastError = classified
-      if (client?.fatalError) this.sessionId = null
+      if (client?.fatalError) {
+        this.sessionId = null
+        this.primedSessionId = null
+      }
       // A timed-out turn can still emit chunks on the old session.
       if (err?.code === 'ACP_TIMEOUT') await this.closeClientOnly()
       throw classifiedError(classified, err)
@@ -369,22 +426,26 @@ export class AgyBackend {
     return this.effectiveModel || this.requestedModel || 'agy-default'
   }
 
-  translateInput(req) {
-    return runInputRefine({
+  async translateInput(req) {
+    let messageId
+    const read = async turn => {
+      const result = await turn
+      messageId = result.messageId
+      return { ...result, text: result.rawText }
+    }
+    const result = await runInputRefine({
       text: req.text,
       kind: req.kind,
       englishPolicy: req.englishPolicy,
       format: 'tags',
-      sendInitial: async prompt => {
-        const res = await this.runTask(prompt, req)
-        return { ...res, text: res.rawText }
-      },
-      sendRetry: async prompt => {
-        const res = await this.runTurn([{ type: 'text', text: prompt }], req.signal)
-        return { ...res, text: res.rawText }
-      },
+      sendInitial: prompt => read(this.runTask(prompt, req)),
+      sendRetry: prompt => read(this.runTurn([{ type: 'text', text: prompt }], req.signal)),
       getModel: () => this.modelName(),
     })
+    if (this.canForkAtMessage && messageId && !req.ephemeral) {
+      result.agyCheckpoint = { sessionId: this.sessionId, messageId, fedIds: this.conversation.fedSnapshot() }
+    }
+    return result
   }
 
   async translateOutput(req, onDelta) {
@@ -469,7 +530,9 @@ export class AgyBackend {
     const client = this.client
     this.client = null
     this.sessionId = null
+    this.primedSessionId = null
     this.canCloseSession = false
+    this.canForkAtMessage = false
     if (client) {
       try {
         await client.close(2500)

@@ -1,9 +1,9 @@
 import type { BuiltinToolInputs, RenderInput } from 'claude-code'
-import { findForbiddenChinese, formatForbiddenSummary, hashTextCached, userSource } from './cjk'
+import { hashTextCached, restrictedInput, userSource } from './cjk'
 import {
   cancelPreview,
   confirmPreview,
-  displayMessage,
+  finishRewind,
   raceWithTimeout,
   retranslatePreview,
   showLocalText,
@@ -11,7 +11,7 @@ import {
   translateOutputBlock,
   type TranslatorCtx,
 } from './engine'
-import { outputKey } from './store'
+import { outputKey, questionKey } from './store'
 import type { $, QuestionRecord } from './types'
 
 function clipLine(text: string, max = 90): string {
@@ -19,34 +19,114 @@ function clipLine(text: string, max = 90): string {
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
 }
 
-export async function renderUserMessage(
+export const REWIND_PANE_ID = 'rewind-drafts'
+
+export async function openRewind($: $, ctx: TranslatorCtx) {
+  const { generation, conversationId: id, store } = ctx
+  const rows = await $.session.messages({ id })
+  if (generation !== ctx.generation) return
+  const choices = []
+  if (Array.isArray(rows)) {
+    for (const row of rows) {
+      if (row.role !== 'user' || row.toolResults?.length || !row.handle || !row.text.trim()) continue
+      if (ctx.rowBlocks.get(row.handle) === null || /^<(?:local-command-|command-name>|command-message>)/.test(row.text)) continue
+      const input = store.getInputByText(row.text, row.handle)
+      choices.push({ handle: row.handle, draft: input?.rawInput ?? row.text, sent: input?.refinedEnglish ?? row.text })
+    }
+  }
+  if (!choices.length) {
+    $.ui.toast('No prompts available to restore.')
+    return
+  }
+  ctx.rewind = { choices, start: choices.length - 1, maxStart: choices.length - 1 }
+  await $.ui.open({ id: REWIND_PANE_ID, title: 'Rewind', rows: 22, focus: true, closeOnEscape: true })
+}
+
+export function scrollRewind($: $, ctx: TranslatorCtx, by: number) {
+  const picker = ctx.rewind
+  if (!picker) return
+  const start = Math.max(0, Math.min(picker.maxStart, picker.start + by))
+  if (start === picker.start) return
+  picker.start = start
+  $.ui.invalidate('ui.render')
+}
+
+export function renderRewindPane($: $, ctx: TranslatorCtx, e: RenderInput<'Pane'>) {
+  const { Box, Button, Text } = $.ui.resolve(e)
+  const picker = ctx.rewind
+  if (!picker) return Text({ children: ['Session changed. Press Esc to close.'] })
+  const { choices } = picker
+  const count = Math.max(1, Math.floor((e.props.scroll.bodyRows - 2) / 2))
+  picker.maxStart = Math.max(0, choices.length - count)
+  picker.start = Math.min(picker.start, picker.maxStart)
+  const { start } = picker
+  const visible = choices.slice(start, start + count)
+  const select = async (position: number) => {
+    const { generation, conversationId: id } = ctx
+    await $.ui.close({ id: REWIND_PANE_ID })
+    if (ctx.rewind !== picker || generation !== ctx.generation) return
+    ctx.rewind = undefined
+    if (position >= 0) {
+      const { handle, draft } = choices[position]!
+      const rows = await $.session.messages({ id })
+      if (generation !== ctx.generation) return
+      const i = Array.isArray(rows) ? rows.findIndex(row => row.handle === handle) : -1
+      // Claude only allows a plugin to rewind if at least one row remains.
+      if (Array.isArray(rows) && i > 0) {
+        const kept = rows.slice(0, i)
+        const result = await $.session.load({ id, messages: kept }).catch(() => undefined)
+        if (generation !== ctx.generation) return
+        if (result?.id) return finishRewind($, ctx, { kept, draft })
+      }
+    }
+    if (generation !== ctx.generation) return
+    await $.command.run({ command: 'rewind' })
+  }
+  return Box({ flexDirection: 'column', children: [
+    Box({ children: [
+      Button({ key: 'older', label: '↑ Older', plain: true, onPress: () => scrollRewind($, ctx, -1) }),
+      Text({ wrap: 'truncate-end', dimColor: true, children: [`   ${start + 1}–${start + visible.length}/${choices.length} · ↑↓ Select · Enter Restore chat only · Esc Cancel`] }),
+    ] }),
+    ...visible.map(({ draft, sent }, offset) => Button({
+      key: 'rewind-' + offset, autoFocus: offset === visible.length - 1 ? true : undefined, plain: true,
+      children: [Box({ flexDirection: 'column', children: [
+        Text({ wrap: 'truncate-end', children: [clipLine(draft)] }),
+        ...(draft === sent ? [] : [Text({ wrap: 'truncate-end', dimColor: true, children: ['  ↳ ' + clipLine(sent)] })]),
+      ] })],
+      onPress: () => select(start + offset),
+    })),
+    Box({ columnGap: 3, children: [
+      Button({ key: 'newer', label: '↓ Newer', plain: true, onPress: () => scrollRewind($, ctx, 1) }),
+      Button({ key: 'native', label: 'All rewind options', hotkey: 'r', plain: true, onPress: () => select(-1) }),
+    ] }),
+  ] })
+}
+
+function syncViewport(ctx: TranslatorCtx, e: { surface?: string; viewport?: { isFullscreen?: boolean } }) {
+  if (e.surface === 'terminal' && typeof e.viewport?.isFullscreen === 'boolean') ctx.knownFullscreen = e.viewport.isFullscreen
+}
+
+export function renderUserMessage(
   $: $,
   ctx: TranslatorCtx,
   e: RenderInput<'UserMessage'>,
   next: (ev: RenderInput<'UserMessage'>) => Promise<unknown>,
 ) {
-  if (e.surface === 'terminal' && typeof e.viewport?.isFullscreen === 'boolean') ctx.knownFullscreen = e.viewport.isFullscreen
+  syncViewport(ctx, e)
   const mode = ctx.options.displayMode
 
   if (e.props.task || e.props.from || !e.props.origin || !userSource(e.props.origin)) return next(e)
-  const record = ctx.store.getInputByText(e.props.text)
+  const record = ctx.store.getInputByText(e.props.text, e.requestId)
   if (!record) return next(e)
 
+  const same = record.rawInput.trim() === record.refinedEnglish.trim()
   if (mode === 'zh-only') {
-    if (e.props.isExpanded) {
-      const expanded =
-        record.action === 'unchanged'
-          ? record.rawInput
-          : `${record.rawInput}\n\n[EN -> Claude] ${record.refinedEnglish}${record.notes ? `\n[说明] ${displayMessage(record.notes)}` : ''}`
-      return next({ ...e, props: { ...e.props, text: expanded } })
-    }
-    return next({ ...e, props: { ...e.props, text: record.rawInput } })
+    const text = e.props.isExpanded && !same ? `${record.rawInput}\n\nSent: ${record.refinedEnglish}` : record.rawInput
+    return next({ ...e, props: { ...e.props, text } })
   }
 
-  if (record.action === 'unchanged' && record.rawInput.trim() === record.refinedEnglish.trim()) {
-    return next(e)
-  }
-  const bilingual = `${record.rawInput}\n↳ [EN] ${record.refinedEnglish}`
+  if (same) return next(e)
+  const bilingual = `${record.rawInput}\n↳ ${record.refinedEnglish}`
   return next({ ...e, props: { ...e.props, text: bilingual } })
 }
 
@@ -56,7 +136,7 @@ export async function renderAssistantMessage(
   e: RenderInput<'AssistantMessage'>,
   next: (ev: RenderInput<'AssistantMessage'>) => Promise<unknown>,
 ) {
-  if (e.surface === 'terminal' && typeof e.viewport?.isFullscreen === 'boolean') ctx.knownFullscreen = e.viewport.isFullscreen
+  syncViewport(ctx, e)
   const mode = ctx.options.displayMode
 
   const rawText = e.props.text
@@ -87,7 +167,7 @@ export async function renderAssistantMessage(
         })
       }
     }
-    record = ctx.store.getOutput(hash, e.props.isSummary)
+      if (!record || (isClassic && job)) record = ctx.store.getOutput(hash, e.props.isSummary)
   }
 
   if (!record || record.model === 'skip') return next(e)
@@ -100,7 +180,7 @@ export async function renderAssistantMessage(
   const { Box, Text, Markdown } = $.ui.resolve(e)
   const original = await next(e)
 
-  if (mode !== 'zh-only' && hasZh) {
+  if (hasZh) {
     return Box({
       flexDirection: 'column',
       children: [
@@ -130,10 +210,6 @@ export async function renderAssistantMessage(
 
 export type Questions = BuiltinToolInputs['AskUserQuestion']['questions']
 
-export function questionKey(questions: Questions) {
-  return hashTextCached(`multiline:${JSON.stringify(questions)}`)
-}
-
 export function localizeQuestions(questions: Questions, record: QuestionRecord, terminal: boolean): Questions {
   if (questions.length !== record.items.length) return questions
   return questions.map((question, index) => {
@@ -144,7 +220,9 @@ export function localizeQuestions(questions: Questions, record: QuestionRecord, 
     const options = question.options?.map((option, optionIndex) => {
       const translation = item.optionsZh[optionIndex]
       if (!translation?.trim()) return option
-      return { ...option, description: [option.description, translation].filter(Boolean).join('\n') }
+      const description = [option.description, translation].filter(Boolean).join('\n')
+      // Terminal option descriptions render control characters as replacement glyphs.
+      return { ...option, description: terminal ? description.replace(/\s*\n\s*/g, ' · ') : description }
     })
 
     // The terminal preview list draws only labels, which the host requires us to preserve.
@@ -162,13 +240,13 @@ export function localizeQuestions(questions: Questions, record: QuestionRecord, 
   })
 }
 
-export async function renderAskUserQuestion(
+export function renderAskUserQuestion(
   $: $,
   ctx: TranslatorCtx,
   e: RenderInput<'AskUserQuestion'>,
   next: (ev: RenderInput<'AskUserQuestion'>) => Promise<unknown>,
 ) {
-  const questions = e.props.questions as BuiltinToolInputs['AskUserQuestion']['questions']
+  const questions = e.props.questions as Questions
   if (!Array.isArray(questions) || questions.length === 0) return next(e)
   if (!ctx.autoTranslate && !ctx.store.questions.size) return next(e)
 
@@ -187,49 +265,43 @@ export async function renderAskUserQuestion(
   return next({ ...e, props: { ...e.props, questions: localized } })
 }
 
-export async function renderPreviewPane($: $, ctx: TranslatorCtx, e: RenderInput<'Pane'>) {
+export function renderPreviewPane($: $, ctx: TranslatorCtx, e: RenderInput<'Pane'>) {
   const preview = ctx.preview
   const { Box, Text, Button, Input } = $.ui.resolve(e)
   if (!preview) {
     return Text({ dimColor: true, children: ['No prompt is awaiting confirmation.'] })
   }
-
-  const draftForbidden = formatForbiddenSummary(findForbiddenChinese(preview.draft, 8, { skipCode: true }))
+  const updateDraft = (value: string) => {
+    if (!ctx.preview) return
+    ctx.preview.draft = value
+    ctx.preview.error = undefined
+  }
 
   return Box({
     flexDirection: 'column',
     children: [
       Text({ dimColor: true, children: [`Original: ${clipLine(preview.rawInput, 120)}`] }),
-      ...(preview.notes ? [Text({ dimColor: true, children: [`Notes: ${displayMessage(preview.notes)}`] })] : []),
       Box({
         marginTop: 1,
         children: [
           Input({
-            key: 'preview-english',
-            label: 'EN',
-            placeholder: 'Prompt using supported characters',
+            key: 'preview-draft',
+            label: 'Draft',
+            placeholder: 'Enter a prompt',
             value: preview.draft,
             rows: 3,
             autoFocus: true,
             submitLabel: 'Send',
-            onInput: value => {
-              if (ctx.preview) {
-                ctx.preview.draft = value
-                ctx.preview.error = undefined
-              }
-            },
-            onSubmit: async value => {
-              if (ctx.preview) {
-                ctx.preview.draft = value
-                ctx.preview.error = undefined
-              }
-              await confirmPreview($, ctx)
+            onInput: updateDraft,
+            onSubmit: value => {
+              updateDraft(value)
+              return confirmPreview($, ctx)
             },
           }),
         ],
       }),
-      ...(draftForbidden
-        ? [Text({ color: 'red', children: [`The prompt contains forbidden characters (${draftForbidden}).`] })]
+      ...(restrictedInput(preview.draft)
+        ? [Text({ color: 'red', children: ['Remove unsupported characters before sending.'] })]
         : preview.error
           ? [Text({ color: 'red', children: [preview.error] })]
           : []),

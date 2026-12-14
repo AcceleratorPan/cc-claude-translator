@@ -1,12 +1,18 @@
 {
   "name": "session-display",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "displayName": "Session Display",
   "description": "Session display and input preferences.",
   "author": { "name": "AcceleratorPan" },
   "license": "MIT",
   "keywords": ["session", "display", "preferences"],
   "userConfig": {
+    "enabled": {
+      "type": "boolean",
+      "title": "Enabled",
+      "description": "Apply these settings to new sessions.",
+      "default": true
+    },
     "backend": {
       "type": "string",
       "title": "Provider",
@@ -17,9 +23,9 @@
     "displayMode": {
       "type": "string",
       "title": "Display format",
-      "description": "Choose a combined or single-language view.",
-      "options": ["bilingual", "zh-only"],
-      "default": "bilingual"
+      "description": "Show both versions or a single version.",
+      "options": ["combined", "single"],
+      "default": "combined"
     },
     "confirmMode": {
       "type": "string",

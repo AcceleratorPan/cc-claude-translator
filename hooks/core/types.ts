@@ -22,8 +22,12 @@ export type TranslatorOptions = {
 
 export type ContextEntry = { id?: string; blockIds?: string[]; opening?: true; role: 'user' | 'assistant' | 'summary'; text: string }
 
+export type AgyCheckpoint = { sessionId: string; messageId: string; fedIds?: string[] }
+
 export type PromptRecord = {
   hash: string
+  uuid?: string
+  agyCheckpoint?: AgyCheckpoint
   rawInput: string
   refinedEnglish: string
   action: 'translated' | 'polished' | 'unchanged'
@@ -70,6 +74,7 @@ export type FailoverInfo = {
 }
 
 export type PreviewSession = {
+  agyCheckpoint?: AgyCheckpoint
   rawInput: string
   english: string
   draft: string

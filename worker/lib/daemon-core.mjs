@@ -9,6 +9,7 @@ const outputMethods = new Set(['translateOutput', 'translateBatch'])
 const CLASSIFIED_HTTP = {
   auth: [401, 'AUTH_REQUIRED'],
   quota: [429, 'QUOTA_EXHAUSTED'],
+  timeout: [504, 'TRANSLATION_TIMEOUT'],
   cancelled: [499, 'CANCELLED'],
   config: [400, 'CONFIG_ERROR'],
 }
@@ -73,7 +74,7 @@ export class TranslatorCoordinator {
     return this.parallel ? [this.main, this.parallel] : [this.main]
   }
 
-  conversationFor({ conversationId, generation = 0 }) {
+  conversationFor({ conversationId, generation = 0, agyCheckpoint, ephemeral }) {
     if (typeof conversationId !== 'string' || !conversationId) {
       throw httpError('conversationId is required', 400, 'CONVERSATION_REQUIRED')
     }
@@ -84,11 +85,17 @@ export class TranslatorCoordinator {
       throw staleConversation()
     }
     if (generation < this.latestGeneration) throw staleConversation()
-    if (this.conversation?.id === conversationId && this.conversation.generation === generation) return this.conversation
+    if (this.conversation?.id === conversationId && this.conversation.generation === generation) {
+      if (!ephemeral && agyCheckpoint && !this.conversation.seeded && !this.conversation.checkpointUsed && !this.conversation.agyCheckpoint) {
+        this.conversation.agyCheckpoint = agyCheckpoint
+      }
+      return this.conversation
+    }
     if (this.conversation) this.closeConversation(this.conversation.id, this.conversation.generation)
     this.latestGeneration = generation
     this.conversation = new ConversationContext(conversationId, this.config)
     this.conversation.generation = generation
+    if (!ephemeral) this.conversation.agyCheckpoint = agyCheckpoint
     return this.conversation
   }
 
@@ -113,7 +120,7 @@ export class TranslatorCoordinator {
     if (signal?.aborted) return Promise.reject(cancellation())
     let lane = this.main
     // Keep a single warm session until input or a question overlaps an output. Never replay a paid turn.
-    if (priority < 2 && outputMethods.has(lane.active?.method)) {
+    if (priority < 2 && !lane.pendingClose && outputMethods.has(lane.active?.method)) {
       lane = this.parallel ??= createLane({ ...this.config, agyCwd: undefined })
       if (conversation) conversation = conversation.parallel ??= new ConversationContext(conversation.id, this.config)
     }

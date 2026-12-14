@@ -29,6 +29,36 @@ test('a failed session configuration closes the new session before any prompt', 
   assert.deepEqual(calls, ['session/new', 'session/set_config_option', 'session/close'])
 })
 
+test('an empty model cache restarts ACP once before sending any prompt', async () => {
+  for (const recover of [true, false]) {
+    const backend = new AgyBackend()
+    backend.ensureSandboxDir = () => '/mock'
+    let starts = 0
+    const prompted = []
+    backend.ensureClient = async () => {
+      const sessionId = String(++starts)
+      return backend.client = {
+        async close() {},
+        async request(method, params) {
+          if (method === 'session/new') return { sessionId }
+          if (method === 'session/prompt') {
+            prompted.push(params.sessionId)
+            return { stopReason: 'end_turn' }
+          }
+          if (recover && starts === 2) return {}
+          throw new Error('loadCodeAssist: EOF')
+        },
+        cancelPendingServerRequests() {},
+      }
+    }
+    const turn = backend.runTurn([{ type: 'text', text: 'sample' }])
+    if (recover) await turn
+    else await assert.rejects(turn)
+    assert.equal(starts, 2)
+    assert.deepEqual(prompted, recover ? ['2'] : [])
+  }
+})
+
 test('mode quota stops fallback and errors exclude provider diagnostics', async () => {
   const { classifyError } = await import('../worker/lib/errors.mjs')
   const calls = []

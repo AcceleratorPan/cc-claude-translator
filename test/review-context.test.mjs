@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { AgyBackend } from '../worker/lib/agy-backend.mjs'
 import { ConversationContext } from '../worker/lib/conversation.mjs'
+import { hashText } from '../worker/lib/cjk-guard.mjs'
 import { SESSION_PRIMER } from '../worker/lib/prompts.mjs'
 
 test('rotation closes the old agy session and seeds the next prompt', async () => {
@@ -164,4 +165,52 @@ test('same text keeps both roles and ephemeral feedback cannot seed the main rin
   agy.closeSession = async () => { closed++ }
   await agy.translateInput({ text: 'current', context })
   assert.equal(closed, 1)
+})
+
+test('merged assistant rows replace their blocks in snapshots and only skip fully delivered deltas', () => {
+  const conversation = new ConversationContext('s')
+  const parts = ['First part', 'Second part']
+  const row = { role: 'assistant', text: parts.join('\n'), blockIds: parts.map(hashText) }
+  const merged = 'a:' + hashText(row.text)
+  const observe = () => conversation.prepare(conversation.observe([row], undefined, 'agy'), {})
+  conversation.delivered([])
+  const other = conversation.deliveredText('assistant', 'Other reply')
+  conversation.deliveredText('assistant', parts[0])
+  assert.match(observe().delta, /Second part/)
+  conversation.deliveredText('assistant', parts[1])
+  assert.equal(observe().delta, '')
+  assert.deepEqual(conversation.fedSnapshot(), [other, merged])
+  assert.deepEqual(conversation.ring.map(entry => entry.id), [other, merged])
+  assert.equal(conversation.apiContext({}).split('Second part').length, 2)
+  const fork = new ConversationContext('fork')
+  fork.delivered(conversation.fedSnapshot())
+  assert.equal(fork.prepare(fork.observe([row], undefined, 'agy'), {}).delta, '')
+  conversation.resetWindow()
+  assert.equal(observe().seed.split('Second part').length, 2)
+})
+
+test('empty history finishes seeding without a wrapper and the next row is a delta', async () => {
+  const agy = new AgyBackend()
+  agy.runTurn = async ([block]) => { agy.sessionId = 'live'; return block.text }
+  assert.equal(await agy.runTask('first', {}), SESSION_PRIMER + '\n\nfirst')
+  assert.equal(agy.conversation.seeded, true)
+  assert.match(await agy.runTask('next', { context: [{ role: 'user', text: 'Confirmed' }] }), /^<context kind="delta">/)
+})
+
+test('ephemeral turns prime a live session once without consuming the main seed', async () => {
+  const agy = new AgyBackend()
+  const child = { ephemeral: true }
+  agy.runTurn = async () => { agy.sessionId = 'live'; throw new Error('failed') }
+  await assert.rejects(agy.runTask('child', child), /failed/)
+  agy.runTurn = async ([block]) => { agy.sessionId = 'live'; return block.text }
+  assert.equal(await agy.runTask('child', child), SESSION_PRIMER + '\n\nchild')
+  assert.equal(await agy.runTask('child', child), 'child')
+  assert.equal(agy.conversation.seeded, false)
+  const main = await agy.runTask('main', { context: [{ role: 'user', text: 'Opening' }] })
+  assert.match(main, /^<context kind="seed">\n\[user\]: Opening/)
+  await agy.closeSession()
+  assert.equal(agy.primedSessionId, null)
+  assert.equal(await agy.runTask('child', child), SESSION_PRIMER + '\n\nchild')
+  await agy.closeClientOnly()
+  assert.equal(agy.primedSessionId, null)
 })

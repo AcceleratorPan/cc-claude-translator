@@ -4,7 +4,7 @@
 export const FORBIDDEN_CHINESE_RE =
   /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u2E80-\u2FDF\u2FF0-\u303F\u3100-\u33FF\uFE10-\uFE1F\uFE30-\uFE6F\uFF00-\uFFEF\u{1F200}-\u{1F2FF}\u{20000}-\u{2FA1F}\u{30000}-\u{3347F}]/u
 
-export const FORBIDDEN_CHINESE_GLOBAL_RE = new RegExp(FORBIDDEN_CHINESE_RE.source, 'gu')
+const FORBIDDEN_CHINESE_GLOBAL_RE = new RegExp(FORBIDDEN_CHINESE_RE.source, 'gu')
 
 const HAN_RE = /\p{Script=Han}/u
 const ASCII_WORD_RE = /[A-Za-z0-9]/
@@ -24,8 +24,8 @@ for (const [chars, ascii, space] of [
   // CJK symbols & punctuation, halfwidth/fullwidth, small & vertical forms
   ['\u3000', ' ', 'none'],
   ['、､﹐﹑︐︑', ',', 'comma'],
-  ['。｡﹒︒', '.', 'period'],
-  ['﹕︓', ':', 'colon'],
+  ['。｡﹒︒', '.', 'trail'],
+  ['﹕︓', ':', 'trail'],
   ['﹔︔', ';', 'trail'],
   ['﹖︖', '?', 'trail'],
   ['﹗︕', '!', 'trail'],
@@ -69,9 +69,7 @@ function getSimpleSymbolSpec(ch) {
     const ascii = String.fromCharCode(cp - 0xfee0)
     let space = 'none'
     if (ascii === ',') space = 'comma'
-    else if (ascii === '.') space = 'period'
-    else if (ascii === ':') space = 'colon'
-    else if (ascii === ';' || ascii === '!' || ascii === '?') space = 'trail'
+    else if (ascii === '.' || ascii === ':' || ascii === ';' || ascii === '!' || ascii === '?') space = 'trail'
     return { ascii, space }
   }
   return null
@@ -145,10 +143,7 @@ export function replaceSimpleForbiddenSymbols(text, { skipCode = true } = {}) {
       } else if (spec.space === 'comma') {
         const numericPair = prevOut && nextResolved && ASCII_DIGIT_RE.test(prevOut) && ASCII_DIGIT_RE.test(nextResolved)
         if (!numericPair && nextResolved && ASCII_ALNUM_OR_TICK_RE.test(nextResolved)) piece = `${piece} `
-      } else if (spec.space === 'period') {
-        const numericPair = prevOut && nextResolved && ASCII_DIGIT_RE.test(prevOut) && ASCII_DIGIT_RE.test(nextResolved)
-        if (!numericPair && nextResolved && ASCII_ALPHA_OR_TICK_RE.test(nextResolved)) piece = `${piece} `
-      } else if (spec.space === 'colon' || spec.space === 'trail') {
+      } else if (spec.space === 'trail') {
         if (nextResolved && ASCII_ALPHA_OR_TICK_RE.test(nextResolved)) piece = `${piece} `
       }
 
@@ -217,7 +212,10 @@ export function splitCodeSegments(text) {
     start = end
   }
   function inline(end) {
+    if (end <= start) return
     if (!hasTick) return append(end, false)
+    const tick = text.indexOf('`', start)
+    if (tick === -1 || tick >= end) return append(end, false)
     const offset = start
     for (const match of text.slice(start, end).matchAll(INLINE_CODE_RE)) {
       const index = offset + match.index
@@ -238,7 +236,9 @@ export function splitCodeSegments(text) {
 
 export function maskCodeForGuard(text, allowed) {
   if (!text.includes('`') && !text.includes('~~~')) return text
-  return splitCodeSegments(text)
+  const parts = splitCodeSegments(text)
+  if (parts.length === 1 && !parts[0].isCode) return text
+  return parts
     .map(part => !(part.isCode && (!allowed || allowed.has(part.text))) ? part.text : part.text.includes('\n') ? part.text.replace(/[^\n]/g, ' ') : ' '.repeat(part.text.length))
     .join('')
 }
@@ -346,12 +346,8 @@ export function analyzeForbiddenChinese(text, { charLimit = 16, spanLimit = 8, s
   flushSpan()
 
   const uniqueChars = Array.from(uniqueMap.values())
-  const summary = formatForbiddenSummary(uniqueChars.slice(0, charLimit))
+  const summary = uniqueChars.slice(0, charLimit).map(m => m.codePoint).join(', ')
   return { totalCount, matches, uniqueChars, spans, summary }
-}
-
-export function formatForbiddenSummary(matches) {
-  return matches.map(m => m.codePoint).join(', ')
 }
 
 export function formatForbiddenDiagnostics(analysis) {
@@ -387,10 +383,9 @@ export function normalizeEnglishAsciiTypography(text) {
   if (typeof text !== 'string') return ''
   TYPOGRAPHY_RE.lastIndex = 0
   if (!TYPOGRAPHY_RE.test(text)) return text.trim()
-  return splitCodeSegments(text)
-    .map(part => part.isCode ? part.text : part.text.replace(TYPOGRAPHY_RE, ch => TYPOGRAPHY_MAP[ch]))
-    .join('')
-    .trim()
+  const replace = s => s.replace(TYPOGRAPHY_RE, ch => TYPOGRAPHY_MAP[ch])
+  if (!text.includes('`') && !text.includes('~~~')) return replace(text).trim()
+  return splitCodeSegments(text).map(part => part.isCode ? part.text : replace(part.text)).join('').trim()
 }
 
 /**

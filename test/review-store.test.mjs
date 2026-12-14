@@ -51,6 +51,21 @@ test('rewind retains English prompts inside user rows with attachments', () => {
   assert.deepEqual([...store.inputs.keys()], ['kept'])
 })
 
+test('rewind retains individual assistant blocks and only the surviving question translations', async () => {
+  const { questionKey } = await import('../hooks/core/store.ts')
+  const { hashText } = await import('../hooks/core/cjk.ts')
+  const store = new BilingualStore()
+  for (const english of ['First', 'Second', 'Gone']) {
+    store.setOutput({ english, hash: hashText(english), status: 'done' })
+  }
+  const questions = [{ question: 'Which one?' }]
+  for (const hash of [questionKey(questions), 'removed']) store.setQuestions({ hash, status: 'done' })
+  store.pruneToMessages([{ role: 'assistant', text: 'First\nSecond',
+    toolUses: [{ tool: 'AskUserQuestion', input: { questions } }] }])
+  assert.deepEqual([...store.outputs.keys()], ['First', 'Second'].map(hashText))
+  assert.deepEqual([...store.questions.keys()], [questionKey(questions)])
+})
+
 test('large snapshots stay within the host UTF-8 write limit and retain drafts and newest views', async () => {
   const { saveBilingualStore } = await import('../hooks/core/store.ts')
   const store = new BilingualStore()

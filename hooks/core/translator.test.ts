@@ -95,6 +95,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
 
   const host = {
     plugin: { name: 'session-display', root: '/plugin-root' },
+    prompt: { read: async () => ({ text: '', cursor: 0 }) },
     env: { get: async (name: string) => name === 'HOME' ? '/user-home' : undefined },
     command: {
       register: async (spec: any) => {
@@ -115,6 +116,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
       },
     },
     fs: {
+      list: async () => [],
       read: async (path: string, range?: { as: 'bytes'; offset: number; length: number }) => {
         const value = files.get(path)
         if (!value) return undefined
@@ -330,6 +332,11 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
   }
 }
 
+test('the Enabled setting controls hook registration', () => {
+  expect(createHarness({ enabled: false }).handlers.size).toBe(0)
+  expect(createHarness({ enabled: true }).handlers.has('session.start')).toBe(true)
+})
+
 test('prompt.submit translates Chinese to pure English, enforces strict red-line drop on quota/CJK leak, and honors !raw', async () => {
   const h = createHarness()
   await h.start()
@@ -372,7 +379,7 @@ test('prompt.submit translates Chinese to pure English, enforces strict red-line
     body: { ok: false, errorCode: 'QUOTA_EXHAUSTED_NO_FALLBACK', message: 'AGY quota exhausted and no Gemini API key is configured.' },
   }))
   const r4 = await submit('把刚才那个报错修了')
-  expect(r4.drop).toContain('AGY quota exhausted')
+  expect(r4.drop).toContain('Usage limit reached.')
   expect(submitted.length).toBe(2)
 
   // 5. Daemon accidentally leaks a fullwidth symbol -> final red-line gate DROPS it!
@@ -381,7 +388,7 @@ test('prompt.submit translates Chinese to pure English, enforces strict red-line
     body: { ok: true, action: 'translated', english: 'Fix the timeout，please.', notes: '', backend: 'agy', model: 'm' },
   }))
   const r5 = await submit('修复超时')
-  expect(r5.drop).toBe('Prompt blocked because it contains restricted characters. The prepared prompt still contains restricted characters (U+FF0C).')
+  expect(r5.drop).toBe('Prompt blocked. Review the prompt and try again.')
   expect(submitted.length).toBe(2)
 
   // 5b. Daemon returns 422 RED_LINE_CJK_REMAINING after 2 failed rejection retries -> DROPPED!
@@ -394,8 +401,8 @@ test('prompt.submit translates Chinese to pure English, enforces strict red-line
     },
   }))
   const r5b = await submit('帮我排查超时，然后修复')
-  expect(r5b.drop).toContain('Translation blocked after 2 retries. Chinese characters remain')
-  expect(r5b.drop).toContain('U+FF0C')
+  expect(r5b.drop).toBe(r5.drop)
+  expect(h.toasts.at(-1)).toBe(r5.drop)
   expect(submitted.length).toBe(2)
 
   // 6. Failover metadata surfaces an English toast without touching Claude
@@ -413,7 +420,7 @@ test('prompt.submit translates Chinese to pure English, enforces strict red-line
   }))
   const r6 = await submit('修复超时')
   expect(r6.text).toBe('Fix the timeout cleanly.')
-  expect(h.toasts.some(t => t.includes('Automatically switched to Gemini API.'))).toBe(true)
+  expect(h.toasts.some(t => t.includes('Switched to the backup provider.'))).toBe(true)
 
   // 7. Fail-closed .catch handler drops Chinese prompt if hook fails before next()
   const catchRes = h.handlers.get('prompt.submit')!.catchFn!(
@@ -421,7 +428,7 @@ test('prompt.submit translates Chinese to pure English, enforces strict red-line
     { text: '这段中文绝不能泄漏' },
     Object.assign(async (e: any) => e, { called: false, error: { kind: 'timeout', message: 'timed out' } }),
   )
-  expect(catchRes.drop).toContain('Prompt blocked because input processing failed.')
+  expect(catchRes.drop).toContain('Prompt blocked. Try again.')
 })
 
 test('preview mode confirms/edits refined English prompt and cancels before sending', async () => {
@@ -623,7 +630,7 @@ test('turn.step preserves English and the translation view receives intact Markd
 
 })
 
-test('AskUserQuestion puts translations on new lines and preserves paragraphs in native question views', async () => {
+test('AskUserQuestion keeps question paragraphs and flattens terminal option descriptions', async () => {
   const h = createHarness()
   await h.start()
   const options = [
@@ -665,15 +672,21 @@ test('AskUserQuestion puts translations on new lines and preserves paragraphs in
 
   const drawn = await hook(h.host, event, native)
   expect(drawn.props.tool_use_id).toBe('ask-1')
+  const terminalOptions = [
+    { label: 'Minimal', description: 'One line. · 极简风格 · 一行说明。' },
+    { label: 'Detailed', description: 'More context. · - Include examples. · 详细风格 · 更多背景。 · - 包含示例。' },
+    { label: 'Two-line', description: 'Split across rows. · 双行风格 · 分行显示。' },
+    { label: 'Compact', description: 'Use less space. · 紧凑风格 · 节省空间。' },
+  ]
   expect(drawn.props.questions).toEqual([
     { ...questions[0], question: 'Which one?\n\nChoose a style.\n你会选哪个？\n\n请选择一种风格。',
-      options: options.map((option, index) => ({ ...option, description: `${option.description}\n${translations[index]}` })) },
+      options: terminalOptions },
     { ...questions[1], question: 'Which styles work?\n哪些样式适合你？',
-      options: options.map((option, index) => ({ ...option, description: `${option.description}\n${translations[index]}` })) },
+      options: terminalOptions },
     { ...questions[2], question: 'Which preview?\n你更喜欢哪个预览？\n1. 极简风格\n   一行说明。\n2. 详细风格\n   更多背景。\n\n     - 包含示例。',
       options: [
-        { ...questions[2]!.options[0], description: 'One line.\n极简风格\n一行说明。' },
-        { ...questions[2]!.options[1], description: 'More context.\n\n  - Include examples.\n详细风格\n更多背景。\n\n  - 包含示例。' },
+        { ...questions[2]!.options[0], ...terminalOptions[0] },
+        { ...questions[2]!.options[1], ...terminalOptions[1] },
       ] },
   ])
   expect(questions[0]!.question).toBe('Which one?\n\nChoose a style.')
@@ -766,7 +779,7 @@ test('a daemon that never signals ready is stopped and the next prompt starts it
   const submit = () => h.handlers.get('prompt.submit')!.fn(
     h.host, { text: '请继续', origin: { kind: 'composer' } }, async (e: any) => ({ text: e.text }),
   )
-  expect((await submit()).drop).toContain('did not become ready within 15 seconds')
+  expect((await submit()).drop).toContain('Request timed out.')
   expect(h.timeouts).toContain(15_000)
   expect(h.getStoppedDaemons()).toBe(1)
   expect(h.daemonRequests.length).toBe(0)
@@ -834,13 +847,14 @@ test('/tr selects prompt rounds, skips completed output, and keeps every reply d
   expect(h.daemonRequests.filter(req => req.route === '/translate-output-batch').map(req => req.body.blocks.length))
     .toEqual([2, 2, 1])
   expect(h.daemonRequests.some(req => req.route === '/cancel' && req.body.scope)).toBe(false)
-  expect(h.toasts).toContain('Automatic display is on.')
-  expect(h.toasts).toContain('Usage: /tr [on|off|all|N]')
+  expect(h.logs.length).toBe(3)
+  expect(h.toasts.includes('Automatic display is on.')).toBe(false)
+  expect(h.toasts).toContain('Choose on, off, all, rewind, or a number.')
   const onError = Object.assign(async () => undefined, { called: false, error: { message: 'Unavailable' } })
   expect(h.handlers.get('command.run')!.catchFn!(h.host, { command: 'tr', args: 'all' }, onError)).toEqual(displayOnly)
   expect(h.handlers.get('command.run')!.catchFn!(h.host, { command: 'agy', args: '继续' }, onError))
     .toEqual(displayOnly)
-  expect(h.toasts.at(-1)).toBe('/agy blocked. Unavailable')
+  expect(h.toasts.at(-1)).toBe('Command blocked. Try again.')
 })
 
 test('/tr ignores programmatic and unattested invocations before reading the session', async () => {
@@ -909,7 +923,7 @@ test('automatic output errors retry after 30 seconds up to three attempts', asyn
   const h = createHarness()
   await h.start()
   await h.tr('on')
-  h.setTranslateOutput(() => [JSON.stringify({ type: 'error', message: 'Temporary failure' }) + '\n'])
+  h.setTranslateOutput(() => [JSON.stringify({ type: 'error', message: 'Translation failed for 中文 (session-display)' }) + '\n'])
   const text = 'Retryable reply'
   const count = () => h.daemonRequests.filter(req => req.route === '/translate-output').length
   const render = () => h.handlers.get('ui.render:AssistantMessage')!.fn(h.host, {
@@ -930,7 +944,9 @@ test('automatic output errors retry after 30 seconds up to three attempts', asyn
     await settle()
     expect(count()).toBe(attempt)
   }
-  expect(JSON.stringify(await render())).toContain('Temporary failure')
+  const errorView = JSON.stringify(await render())
+  expect(errorView).toContain('Request failed. Try again.')
+  expect(errorView.includes('Translation failed for 中文')).toBe(false)
   await settle()
   expect(count()).toBe(3)
   expect(timers.length).toBe(0)

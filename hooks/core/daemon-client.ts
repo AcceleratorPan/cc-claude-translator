@@ -1,6 +1,7 @@
 import type { ProcessSpawnChunk } from 'claude-code'
 import type {
   $,
+  AgyCheckpoint,
   BackendName,
   ContextEntry,
   EnglishPolicy,
@@ -12,6 +13,7 @@ import type {
 
 export type TranslateInputResponse = {
   ok: true
+  agyCheckpoint?: AgyCheckpoint
   action: 'translated' | 'polished' | 'unchanged'
   english: string
   notes: string
@@ -65,13 +67,14 @@ export function createDaemonState(options: TranslatorOptions): DaemonState {
 export function notifyFailover($: $, daemon: DaemonState, info: FailoverInfo | null | undefined) {
   if (!info || info.at === daemon.failoverNotifiedAt) return
   daemon.failoverNotifiedAt = info.at
-  $.ui.toast('AGY quota exhausted. Automatically switched to Gemini API.', { timeoutMs: 6_000 })
+  $.ui.toast('Usage limit reached. Switched to the backup provider.', { timeoutMs: 6_000 })
   $.ui.invalidate('ui.render')
 }
 
 export type ConversationRequest = {
   conversationId: string
   generation: number
+  agyCheckpoint?: AgyCheckpoint
   context?: ContextEntry[]
   summaryId?: string
   ephemeral?: boolean
@@ -125,7 +128,7 @@ async function daemonEnsureStarted($: $, daemon: DaemonState) {
         englishPolicy: daemon.options.englishPolicy,
         agyModel: daemon.options.agyModel,
         agyCwd: hookEnv?.CLAUDE_PLUGIN_DATA ? `${hookEnv.CLAUDE_PLUGIN_DATA}/w/${socketPath.split('/').at(-2)}` : `${tempDir}/${randomName(12)}`,
-        geminiApiKey: daemon.options.geminiApiKey || envApiKey || '',
+        geminiApiKey: envApiKey || '',
         geminiModel: daemon.options.geminiModel,
       },
     }
@@ -164,10 +167,10 @@ async function daemonEnsureStarted($: $, daemon: DaemonState) {
         for await (const chunk of proc as AsyncIterable<ProcessSpawnChunk>) {
           if (chunk.stream === 'stderr') continue
           buffer += chunk.text
-          let nl: number
-          while ((nl = buffer.indexOf('\n')) >= 0) {
-            const line = buffer.slice(0, nl).trim()
-            buffer = buffer.slice(nl + 1)
+          const lines = buffer.split('\n')
+          buffer = lines.pop()!
+          for (const raw of lines) {
+            const line = raw.trim()
             if (!line) continue
             let ev: Record<string, unknown>
             try {
@@ -184,17 +187,11 @@ async function daemonEnsureStarted($: $, daemon: DaemonState) {
             }
           }
         }
-      } catch (err) {
+      } catch {
         settleErr(new DaemonRequestError('Could not start translator daemon', 503, 'DAEMON_START_FAILED'))
       } finally {
         if (daemon.stream === proc) daemonReset(daemon)
-        settleErr(
-          new DaemonRequestError(
-            'Translator daemon exited unexpectedly',
-            503,
-            'DAEMON_EXITED',
-          ),
-        )
+        settleErr(new DaemonRequestError('Translator daemon exited unexpectedly', 503, 'DAEMON_EXITED'))
       }
     })()
 

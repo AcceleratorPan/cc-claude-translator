@@ -59,14 +59,9 @@ async function main() {
     }
   }
 
-  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
-    process.on(sig, () => {
-      void shutdown(0)
-    })
-  }
-  process.stdout.on('error', () => {
-    void shutdown(0)
-  })
+  const exit = () => { void shutdown(0) }
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, exit)
+  process.stdout.on('error', exit)
 
   server = listenUnixSocket(socketPath, init.token, async ({ method, url, data, reply, stream, controller, signal }) => {
     if (url === '/status' && method === 'GET') {
@@ -82,9 +77,7 @@ async function main() {
 
     if (url === '/shutdown' && method === 'POST') {
       reply(200, { ok: true })
-      setImmediate(() => {
-        void shutdown(0)
-      })
+      setImmediate(exit)
       return
     }
 

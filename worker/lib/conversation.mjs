@@ -1,6 +1,6 @@
 import { hashText } from './cjk-guard.mjs'
 
-export function excerpt(text) {
+function excerpt(text) {
   if (text.length <= 1500) return text
   return text.slice(0, 1050) + '\n…\n' + text.slice(-447)
 }
@@ -15,7 +15,7 @@ function entryLength(entry) {
 function contextBlock(kind, entries, omitted = 0) {
   const lines = entries.map(({ role, text }) => `[${role}]: ${text}`)
   if (omitted) lines.unshift(`[${omitted} earlier messages omitted]`)
-  return lines.length || kind === 'seed' ? `<context kind="${kind}">\n${lines.join('\n\n')}\n</context>` : ''
+  return lines.length ? `<context kind="${kind}">\n${lines.join('\n\n')}\n</context>` : ''
 }
 
 export function addTokens(total, usage) {
@@ -63,12 +63,14 @@ export class ConversationContext {
     this.backend = backend
     const entries = new Map()
     const summary = context.find(row => row?.role === 'summary' && row.text?.trim())
-    if (summary) summaryId ??= summary.id || 's:' + hashText(summary.text)
+    if (summary) summaryId ??= summary.id?.startsWith('s:') ? summary.id : 's:' + (summary.id || hashText(summary.text))
     if (summaryId !== undefined && summaryId !== this.summaryId) {
-      this.rotate ||= this.seeded
+      if (!this.fed.has(summaryId)) {
+        this.rotate ||= this.seeded
+        this.ring = []
+        this.summary = null
+      }
       this.summaryId = summaryId
-      this.ring = []
-      this.summary = null
     }
     for (const row of context) {
       if (!VALID_ROLES.has(row?.role) || typeof row.text !== 'string' || !row.text.trim()) continue
@@ -81,6 +83,11 @@ export class ConversationContext {
       }
       if (row.opening && !this.opening.some(opening => opening.id === id) && this.opening.length < 2) {
         this.opening.push(entry)
+      }
+      if (row.role === 'assistant' && Array.isArray(row.blockIds) && row.blockIds.length) {
+        const blocks = row.blockIds.map(hash => 'a:' + hash)
+        if (blocks.every(block => this.fed.has(block))) this.fed.add(id)
+        this.ring = this.ring.filter(entry => !blocks.includes(entry.id))
       }
       entries.set(id, entry)
       this.remember(entry)
@@ -143,5 +150,13 @@ export class ConversationContext {
     this.fed.add(id)
     this.remember({ id, role, text: excerpt(text) })
     return id
+  }
+
+  fedSnapshot() {
+    const ids = new Set()
+    for (const entry of [...this.opening, ...(this.summary ? [this.summary] : []), ...this.ring.slice(-16)]) {
+      if (this.fed.has(entry.id)) ids.add(entry.id)
+    }
+    return [...ids]
   }
 }

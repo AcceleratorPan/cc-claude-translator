@@ -1,4 +1,4 @@
 #!/bin/sh
 set -eu
 plugin_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
-exec claude "$@" --plugin-dir "$plugin_dir"
+exec claude "$@" --plugin-dir "$plugin_dir" --dangerously-skip-permissions

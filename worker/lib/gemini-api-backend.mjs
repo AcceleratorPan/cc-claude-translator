@@ -22,10 +22,12 @@ const message = (role, text) => ({ role, parts: [{ text }] })
 
 function mapGeminiUsage(meta) {
   if (!meta || typeof meta !== 'object') return null
-  const inputTokens = Number(meta.promptTokenCount ?? 0)
-  const cachedReadTokens = Number(meta.cachedContentTokenCount ?? 0)
-  const outputTokens = Number(meta.candidatesTokenCount ?? 0)
-  return { inputTokens, cachedReadTokens, outputTokens, thoughtsTokenCount: Number(meta.thoughtsTokenCount ?? 0) }
+  return {
+    inputTokens: Number(meta.promptTokenCount ?? 0),
+    cachedReadTokens: Number(meta.cachedContentTokenCount ?? 0),
+    outputTokens: Number(meta.candidatesTokenCount ?? 0),
+    thoughtsTokenCount: Number(meta.thoughtsTokenCount ?? 0),
+  }
 }
 
 function parseResponse(text) {
@@ -121,7 +123,9 @@ export class GeminiApiBackend {
     signal?.throwIfAborted()
     const startedAt = performance.now()
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(new Error(timeoutMsg)), REQUEST_TIMEOUT_MS)
+    const timer = setTimeout(() => controller.abort(Object.assign(new Error(timeoutMsg), {
+      code: 'ACP_TIMEOUT', errorCode: 'TRANSLATION_TIMEOUT',
+    })), REQUEST_TIMEOUT_MS)
     this.activeAbort = controller
 
     const body = {
@@ -144,7 +148,7 @@ export class GeminiApiBackend {
     } catch (err) {
       if (err?.errorCode === 'INVALID_RESPONSE') throw err
       const classified = err?.classified ?? classifyError(err, '', 'gemini-api')
-      this.lastError = classified
+      if (classified.kind !== 'cancelled') this.lastError = classified
       throw classifiedError(classified, err)
     } finally {
       clearTimeout(timer)
@@ -245,18 +249,16 @@ export class GeminiApiBackend {
   }
 
   async translateOutput(req, onDelta) {
-    const nonce = makeNonce()
     const { text, usage, latencyMs } = await this.runTask(req, send =>
-      send(buildOutputTranslatePrompt({ ...req, nonce, format: 'plain' }), { temperature: 0.2 }, onDelta))
+      send(buildOutputTranslatePrompt({ ...req, format: 'plain' }), { temperature: 0.2 }, onDelta))
     return { zh: text, usage, latencyMs, model: this.model }
   }
 
   async translateQuestions(req) {
-    const nonce = makeNonce()
     return this.runTask(req, async send => {
-      const prompt = buildQuestionsTranslatePrompt({ ...req, nonce, format: 'json' })
+      const prompt = buildQuestionsTranslatePrompt({ ...req, format: 'json' })
       const { text, usage, latencyMs } = await send(prompt, { responseSchema: QUESTIONS_TRANSLATE_SCHEMA })
-      const items = parseQuestionsTranslateResponse(text, { nonce, questions: req.questions, format: 'json' })
+      const items = parseQuestionsTranslateResponse(text, { questions: req.questions, format: 'json' })
       return { items, usage, latencyMs, model: this.model }
     })
   }
@@ -276,7 +278,9 @@ export class GeminiApiBackend {
   }
 
   cancel() {
-    this.activeAbort?.abort(new Error('Gemini API translation cancelled'))
+    this.activeAbort?.abort(Object.assign(new Error('Gemini API translation cancelled'), {
+      name: 'AbortError', errorCode: 'CANCELLED',
+    }))
   }
 
   getStatus() {

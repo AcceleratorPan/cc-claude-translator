@@ -3,7 +3,7 @@
 export const FORBIDDEN_CHINESE_RE =
   /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u2E80-\u2FDF\u2FF0-\u303F\u3100-\u33FF\uFE10-\uFE1F\uFE30-\uFE6F\uFF00-\uFFEF\u{1F200}-\u{1F2FF}\u{20000}-\u{2FA1F}\u{30000}-\u{3347F}]/u
 
-export const FORBIDDEN_CHINESE_GLOBAL_RE = new RegExp(FORBIDDEN_CHINESE_RE.source, 'gu')
+const FORBIDDEN_CHINESE_GLOBAL_RE = new RegExp(FORBIDDEN_CHINESE_RE.source, 'gu')
 
 export type ForbiddenMatch = {
   char: string
@@ -42,7 +42,10 @@ export function splitCodeSegments(text: string) {
     start = end
   }
   function inline(end: number) {
+    if (end <= start) return
     if (!hasTick) return append(end, false)
+    const tick = text.indexOf('`', start)
+    if (tick === -1 || tick >= end) return append(end, false)
     const offset = start
     for (const match of text.slice(start, end).matchAll(INLINE_CODE_RE)) {
       const index = offset + match.index
@@ -63,7 +66,9 @@ export function splitCodeSegments(text: string) {
 
 export function maskCodeForGuard(text: string) {
   if (!text.includes('`') && !text.includes('~~~')) return text
-  return splitCodeSegments(text)
+  const parts = splitCodeSegments(text)
+  if (parts.length === 1 && !parts[0]!.isCode) return text
+  return parts
     .map(part => !part.isCode ? part.text : part.text.includes('\n') ? part.text.replace(/[^\n]/g, ' ') : ' '.repeat(part.text.length))
     .join('')
 }
@@ -108,17 +113,12 @@ export function findForbiddenChinese(text: string, limit = 8, { skipCode = true 
   return matches
 }
 
-export function formatForbiddenSummary(matches: readonly ForbiddenMatch[]): string {
-  return matches.map(m => m.codePoint).join(', ')
-}
-
 export function normalizeEnglishAsciiTypography(text: string): string {
   TYPOGRAPHY_RE.lastIndex = 0
   if (!TYPOGRAPHY_RE.test(text)) return text.trim()
-  return splitCodeSegments(text)
-    .map(part => part.isCode ? part.text : part.text.replace(TYPOGRAPHY_RE, ch => TYPOGRAPHY_MAP[ch]!))
-    .join('')
-    .trim()
+  const replace = (s: string) => s.replace(TYPOGRAPHY_RE, ch => TYPOGRAPHY_MAP[ch]!)
+  if (!text.includes('`') && !text.includes('~~~')) return replace(text).trim()
+  return splitCodeSegments(text).map(part => part.isCode ? part.text : replace(part.text)).join('').trim()
 }
 
 export function parseRawPrefix(text: string): { isRaw: boolean; body: string } {
@@ -178,51 +178,11 @@ export function hashTextCached(text: string): string {
 
 /** Purely local Claude Code slash commands whose arguments never go to the model as natural-language prompts. */
 const LOCAL_NON_PROMPT_COMMANDS = new Set([
-  'model',
-  'models',
-  'effort',
-  'resume',
-  'rename',
-  'clear',
-  'rewind',
-  'undo',
-  'branch',
-  'fork',
-  'config',
-  'settings',
-  'plugin',
-  'plugins',
-  'status',
-  'cost',
-  'context',
-  'usage',
-  'quota',
-  'diff',
-  'copy',
-  'export',
-  'mcp',
-  'hooks',
-  'permissions',
-  'memory',
-  'cd',
-  'add-dir',
-  'help',
-  'exit',
-  'quit',
-  'logout',
-  'login',
-  'theme',
-  'vim',
-  'keybindings',
-  'terminal-setup',
-  'doctor',
-  'bug',
-  'feedback',
-  'release-notes',
-  'changelog',
-  'tasks',
-  'agents',
-  'skills',
+  'model', 'models', 'effort', 'resume', 'rename', 'clear', 'rewind', 'undo', 'branch', 'fork',
+  'config', 'settings', 'plugin', 'plugins', 'status', 'cost', 'context', 'usage', 'quota', 'diff',
+  'copy', 'export', 'mcp', 'hooks', 'permissions', 'memory', 'cd', 'add-dir', 'help', 'exit', 'quit',
+  'logout', 'login', 'theme', 'vim', 'keybindings', 'terminal-setup', 'doctor', 'bug', 'feedback',
+  'release-notes', 'changelog', 'tasks', 'agents', 'skills',
 ])
 
 export function isLocalNonPromptCommand(name: string): boolean {

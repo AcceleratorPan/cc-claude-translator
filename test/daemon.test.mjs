@@ -258,10 +258,39 @@ test('daemon warms up without a prompt, overlaps input with batch and streaming 
     assert.equal(lifecycle.filter(event => event.method === 'session/close').length, 2)
 
     const resumed = { ...old, generation: 5 }
-    assert.equal((await rpc('/translate-input', { ...resumed, text: '继续' })).status, 200)
+    const earlier = { id: 'u:early', role: 'user', text: 'Earlier request' }
+    const retained = await rpc('/translate-input', { ...resumed, text: '继续', context: [earlier] })
+    assert.equal(retained.status, 200)
+    const { agyCheckpoint } = JSON.parse(retained.text)
+    assert.deepEqual(agyCheckpoint.fedIds, [earlier.id])
+    assert.match(agyCheckpoint.messageId, /^step-/)
     assert.equal((await rpc('/prime', old)).status, 409)
     await rpc('/conversation/close', old)
     assert.equal((await rpc('/prime', resumed)).status, 200)
+
+    const rewound = { ...resumed, generation: 6, agyCheckpoint }
+    await rpc('/translate-input', { ...resumed, text: '修改', context: [{ role: 'user', text: 'Discard this turn' }] })
+    await rpc('/conversation/close', resumed)
+    await rpc('/prime', rewound)
+    assert.equal((await rpc('/translate-input', {
+      ...rewound, text: '继续', context: [earlier, { role: 'user', text: 'Retained turn' }],
+    })).status, 200)
+    const [before, after] = readEvents(logFile).filter(e => e.method === 'session/prompt').slice(-2)
+    assert.equal(before.params.sessionId, agyCheckpoint.sessionId)
+    assert.notEqual(before.params.sessionId, after.params.sessionId)
+    assert.match(before.params.prompt[0].text, /Discard this turn/)
+    assert.match(after.params.prompt[0].text, /Retained turn/)
+    assert.doesNotMatch(after.params.prompt[0].text, /Discard this turn|Earlier request|kind="seed"/)
+    await rpc('/translate-input', { ...rewound, text: '下一步' })
+    const forks = readEvents(logFile).filter(e => e.method === 'session/fork')
+    assert.equal(forks.length, 1)
+    assert.equal(forks[0].params.sessionId, agyCheckpoint.sessionId)
+    assert.deepEqual(forks[0].params._meta.jetbrains.air.fork, { version: 1, messageId: agyCheckpoint.messageId })
+
+    const missing = { ...rewound, generation: 7, agyCheckpoint: { ...agyCheckpoint, messageId: 'missing' } }
+    assert.equal((await rpc('/translate-input', { ...missing, text: '继续', context: [earlier] })).status, 200)
+    const fallback = readEvents(logFile).filter(e => e.method === 'session/prompt').at(-1)
+    assert.match(fallback.params.prompt[0].text, /kind="seed"[\s\S]*Earlier request/)
 
     await rpc('/shutdown', {})
     assert.equal(await daemon.exited, 0)

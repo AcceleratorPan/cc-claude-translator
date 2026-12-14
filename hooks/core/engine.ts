@@ -1,6 +1,5 @@
+import type { SessionMessage } from 'claude-code'
 import {
-  findForbiddenChinese,
-  formatForbiddenSummary,
   hashTextCached,
   needsOutputTranslation,
   clearHashCache,
@@ -22,6 +21,7 @@ import {
 import { BilingualStore, loadBilingualStore, outputKey, saveBilingualStore, scheduleSave } from './store'
 import type {
   $,
+  AgyCheckpoint,
   BackendName,
   ContextEntry,
   InputKind,
@@ -41,6 +41,8 @@ export type TranslatorCtx = {
   liveBlockHashes: Set<string>
   conversationId: string
   generation: number
+  agyCheckpoint?: AgyCheckpoint
+  rewind?: { choices: { handle: string; draft: string; sent: string }[]; start: number; maxStart: number }
   reading?: { cursor?: string; promise: Promise<ContextEntry[]> }
   outputEpoch: number
   outputQueue: BatchBlock[]
@@ -108,7 +110,19 @@ export function showLocalText($: $, text: string) {
 }
 
 export function displayMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  // Provider errors can quote the request or include internal instructions.
+  if (error instanceof DaemonRequestError) {
+    switch (error.errorCode) {
+      case 'QUOTA_EXHAUSTED':
+      case 'QUOTA_EXHAUSTED_NO_FALLBACK': return 'Usage limit reached. Try again later.'
+      case 'AUTH_REQUIRED': return 'Sign in and try again.'
+      case 'CONFIG_ERROR': return 'Check your settings and try again.'
+      case 'DAEMON_READY_TIMEOUT':
+      case 'TRANSLATION_TIMEOUT': return 'Request timed out. Try again.'
+      case 'RED_LINE_CJK_REMAINING': return 'Review the prompt and try again.'
+    }
+  }
+  return 'Request failed. Try again.'
 }
 
 export function updateTranslationStatus($: $, ctx: TranslatorCtx) {
@@ -152,6 +166,8 @@ export async function beginConversation(
     if (!rewind) void saveBilingualStore($, ctx.store)
   }
   ctx.reading = undefined
+  ctx.agyCheckpoint = undefined
+  ctx.rewind = undefined
   ctx.rowBlocks.clear()
   clearHashCache()
   ctx.inputAbort = new AbortController()
@@ -170,16 +186,58 @@ export async function beginConversation(
   else store.sessionId = sessionId
   if (generation !== ctx.generation) return
   updateTranslationStatus($, ctx)
+  if (!rewind) {
+    scheduleSave($, store)
+    $.ui.invalidate('ui.render')
+  }
+}
+
+export async function finishRewind($: $, ctx: TranslatorCtx, selection?: { kept: SessionMessage[]; draft: string }) {
+  const { conversationId: id, store } = ctx
+  await beginConversation($, ctx, id, { restore: false, rewind: true })
+  const { generation } = ctx
+  // Native session.load supplies handles only. Read the bound transcript before trimming the cache.
+  const rows = selection?.kept ?? await $.session.messages({ id })
+  if (ctx.generation !== generation || !Array.isArray(rows)) return
+  const inputs = selection ? [] : [...store.inputs.values()]
+  store.pruneToMessages(rows)
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i]!
+    const handle = row.role === 'user' ? row.handle : undefined
+    const checkpoint = handle && store.inputs.get(handle)?.agyCheckpoint
+    if (checkpoint) {
+      ctx.agyCheckpoint = checkpoint
+      break
+    }
+  }
+  if (!store.summary || !rows.some(row => row.role === 'user' && contextExcerpt(row.text, 2_000) === store.summary)) {
+    store.summary = undefined
+    store.opening = []
+  }
   $.ui.invalidate('ui.render')
+  await saveBilingualStore($, store)
+  if (generation !== ctx.generation) return
+  if (selection) return $.prompt.fill({ text: selection.draft })
+  if (!inputs.length) return
+  const { text } = await $.prompt.read()
+  const original = inputs.find(input => input.refinedEnglish === text && input.rawInput !== text && (!input.uuid || !store.inputs.has(input.uuid)))
+  if (!original) return
+  // The native picker refuses fills until the session.load hook returns.
+  $.clock.after(50, async () => {
+    try {
+      const draft = await $.prompt.read()
+      if (generation === ctx.generation && draft.text === text) await $.prompt.fill({ text: original.rawInput })
+    } catch {
+      // The session may have closed while the picker was dismissing.
+    }
+  })
 }
 
 export function contextExcerpt(text: string, limit: number): string {
   const clean = text.trim()
   if (clean.length <= limit) return clean
   const head = Math.floor(limit * 0.7)
-  return `${clean.slice(0, head)}
-…
-${clean.slice(-(limit - head - 3))}`
+  return `${clean.slice(0, head)}\n…\n${clean.slice(-(limit - head - 3))}`
 }
 
 export function rememberOpening<T extends { role: string; text: string; toolResults?: readonly unknown[] }>(
@@ -205,14 +263,18 @@ function hasContextText(row: { role: string; text: string; toolResults?: readonl
   return (row.role === 'user' || row.role === 'assistant') && row.text?.trim() && !row.toolResults?.length
 }
 
-async function readPromptContext($: $, ctx: TranslatorCtx): Promise<ContextEntry[]> {
+async function readPromptContext($: $, ctx: TranslatorCtx, retry = true): Promise<ContextEntry[]> {
   const { store, generation } = ctx
   const last = store.opening.length >= 2 ? 32 : 4096
-  const cursor = store.cursor
+  const { cursor, contextEpoch } = store
   const added = cursor ? await $.session.messages({ after: cursor }).catch(() => undefined) : undefined
   if (generation !== ctx.generation) throw new StaleError()
   const rows = Array.isArray(added) ? added : await $.session.messages({ last }).catch(() => [])
   if (generation !== ctx.generation) throw new StaleError()
+  if (contextEpoch !== store.contextEpoch) {
+    if (!retry) throw new StaleError()
+    return ctx.reading?.promise ?? readPromptContext($, ctx, false)
+  }
   if (!Array.isArray(rows) || store.cursor !== cursor) return []
   const isVisible = (row: { uuid?: string }) => !row.uuid || ctx.rowBlocks.get(row.uuid) !== null
   if (!Array.isArray(added)) store.truncated = rows.length >= last
@@ -245,8 +307,15 @@ async function readPromptContext($: $, ctx: TranslatorCtx): Promise<ContextEntry
   return [...opening, ...(summary ? [summary] : []), ...window]
 }
 
+function consumeCheckpoint(ctx: TranslatorCtx, request: ConversationRequest) {
+  if (request.agyCheckpoint && !request.ephemeral && request.generation === ctx.generation && ctx.agyCheckpoint === request.agyCheckpoint) {
+    ctx.agyCheckpoint = undefined
+  }
+  request.agyCheckpoint = undefined
+}
+
 export async function conversationRequest($: $, ctx: TranslatorCtx, agentId?: string): Promise<ConversationRequest> {
-  const { conversationId, generation, store } = ctx
+  const { conversationId, generation, store, agyCheckpoint } = ctx
   if (agentId) return { conversationId, generation, context: [], ephemeral: true }
   let reading = ctx.reading
   if (!reading || reading.cursor !== store.cursor) {
@@ -260,15 +329,12 @@ export async function conversationRequest($: $, ctx: TranslatorCtx, agentId?: st
     if (ctx.reading === reading) ctx.reading = undefined
   }
   if (generation !== ctx.generation) throw new StaleError()
-  return { conversationId, generation, context, summaryId: context.find(entry => entry.role === 'summary')?.id }
+  return { conversationId, generation, agyCheckpoint, context, summaryId: context.find(entry => entry.role === 'summary')?.id }
 }
 
 export function assertZeroChineseOrThrow(clean: string): string {
   if (!clean?.trim()) throw new Error('The prepared prompt was empty. Sending was blocked.')
-  const forbidden = findForbiddenChinese(clean, 8, { skipCode: true })
-  if (forbidden.length > 0) {
-    throw new Error(`The prepared prompt still contains restricted characters (${formatForbiddenSummary(forbidden)}).`)
-  }
+  if (restrictedInput(clean)) throw new DaemonRequestError('Invalid prompt', 422, 'RED_LINE_CJK_REMAINING')
   return clean
 }
 
@@ -278,20 +344,21 @@ export async function translateToStrictEnglish(
   text: string,
   kind: InputKind,
   snapshot?: ConversationRequest,
-  timeout?: { signal: AbortSignal; remaining: () => number },
+  timeout?: { signal?: AbortSignal; remaining?: () => number },
 ): Promise<{
   english: string
   action: 'translated' | 'polished' | 'unchanged'
   notes: string
   backend: BackendName
   model: string
+  agyCheckpoint?: AgyCheckpoint
   snapshot: ConversationRequest
 }> {
-  const signal = timeout ? AbortSignal.any([ctx.inputAbort.signal, timeout.signal]) : ctx.inputAbort.signal
+  const signal = timeout?.signal ? AbortSignal.any([ctx.inputAbort.signal, timeout.signal]) : ctx.inputAbort.signal
   const request = snapshot ?? await conversationRequest($, ctx)
   if (request.generation !== ctx.generation) throw new StaleError()
   signal.throwIfAborted()
-  const remaining = timeout?.remaining()
+  const remaining = timeout?.remaining?.()
   if (remaining !== undefined && remaining <= 0) throw new DaemonRequestError('Input translation timed out', 504, 'TRANSLATION_TIMEOUT')
   const res = await daemonTranslateInput($, ctx.daemon, {
     ...request,
@@ -301,6 +368,7 @@ export async function translateToStrictEnglish(
   }, remaining, signal)
   signal.throwIfAborted()
   if (request.generation !== ctx.generation) throw new StaleError()
+  consumeCheckpoint(ctx, request)
   notifyFailover($, ctx.daemon, res.failover)
   if (typeof res.english !== 'string' || !res.english.trim()) throw new Error('The prepared prompt was empty.')
   const draft = res.action === 'unchanged' && !restrictedInput(text) ? text : res.english
@@ -311,6 +379,7 @@ export async function translateToStrictEnglish(
     notes: res.notes ?? '',
     backend: res.backend,
     model: res.model,
+    agyCheckpoint: res.agyCheckpoint,
     snapshot: request,
   }
 }
@@ -414,8 +483,8 @@ function startOutputs(
     while (!signal.aborted && queue.length) {
       const group = manual ? takeGroup(queue) : queue.splice(0)
       const pending = new Map(group.map(block => [block.id, block]))
-      const upcoming = new Set(outputQueue.map(block => block.id))
-      const excluded = (id: string) => inFlightOutputs.has(id) || inFlightOutputs.has(outputKey(id, true)) || upcoming.has(id)
+      const upcoming = outputQueue.length && snapshot.context?.length ? new Set(outputQueue.map(block => block.id)) : undefined
+      const excluded = (id: string) => inFlightOutputs.has(id) || inFlightOutputs.has(outputKey(id, true)) || Boolean(upcoming?.has(id))
       const context = snapshot.context?.filter(row => row.role !== 'assistant' ||
         (!excluded(row.id!.slice(2)) && !row.blockIds?.some(excluded)))
       const request = { ...snapshot, context }
@@ -455,6 +524,8 @@ function startOutputs(
         } else {
           await daemonTranslateOutputBatch($, ctx.daemon, { ...request, blocks: group }, signal, complete)
         }
+        consumeCheckpoint(ctx, request)
+        snapshot.agyCheckpoint = undefined
         if (pending.size) throw new DaemonRequestError('Incomplete translation response', 502, 'INVALID_RESPONSE')
       } catch (err) {
         if (signal.aborted) return
@@ -564,13 +635,10 @@ export async function translateRounds($: $, ctx: TranslatorCtx, count: number | 
     const running = inFlightOutputs.get(block.id)
     if (cached?.status === 'done') translated.set(block.id, cached.zh)
     else if (running) jobs.add(running)
-    else pending.set(block.id, block)
+    else if (!cached || cached.status === 'error') pending.set(block.id, block)
   }
   if (pending.size) jobs.add(startOutputs($, ctx, [...pending.values()], false, translated))
-  if (!selected.length || (fullscreen && !jobs.size)) {
-    $.ui.toast('No new views to prepare in the selected turns.', { timeoutMs: 3_000 })
-    return
-  }
+  if (!jobs.size) return
   if (fullscreen) {
     $.ui.toast(pending.size ? 'Preparing ' + pending.size + ' blocks…' : 'Selected blocks are already being prepared…', { timeoutMs: 3_000 })
     $.ui.invalidate('ui.render')
@@ -592,6 +660,7 @@ export function startQuestionTranslation($: $, ctx: TranslatorCtx, key: string, 
       if (outputEpoch !== ctx.outputEpoch) return
       const res = await daemonTranslateQuestions($, ctx.daemon, { ...request, questions }, ctx.outputAbort.signal)
       if (outputEpoch !== ctx.outputEpoch) return
+      consumeCheckpoint(ctx, request)
       notifyFailover($, ctx.daemon, res.failover)
       if (res.items.length !== questions.length) throw new Error('Incomplete question list')
       if (res.items.some((item, i) => !item.questionZh || item.optionsZh.length !== (questions[i]?.options?.length ?? 0))) {
@@ -641,7 +710,7 @@ export async function retranslatePreview($: $, ctx: TranslatorCtx) {
   $.ui.invalidate('ui.render')
   try {
     const draft = preview.draft
-    const fresh = await translateToStrictEnglish($, ctx, preview.rawInput, 'prompt', preview.snapshot)
+    const fresh = await translateToStrictEnglish($, ctx, preview.rawInput, 'prompt', { ...preview.snapshot, agyCheckpoint: undefined })
     if (ctx.preview === preview && preview.draft === draft) {
       preview.english = fresh.english
       preview.draft = fresh.english
@@ -649,6 +718,7 @@ export async function retranslatePreview($: $, ctx: TranslatorCtx) {
       preview.notes = fresh.notes
       preview.backend = fresh.backend
       preview.model = fresh.model
+      preview.agyCheckpoint = fresh.agyCheckpoint
     }
   } catch (err) {
     if (ctx.preview === preview) preview.error = displayMessage(err)
@@ -670,7 +740,7 @@ export async function runPreviewDialog(
   try {
     const opened = await $.ui.open({
       id: PREVIEW_PANE_ID,
-      title: 'Confirm English Prompt',
+      title: 'Review prompt',
       focus: true,
       closeOnEscape: true,
       holdToasts: true,
@@ -680,7 +750,7 @@ export async function runPreviewDialog(
 
     if (!opened.isPlaced) {
       const choice = await $.ui
-        .ask(`Send this English prompt to Claude?\n\n${initial.english}`, ['Send to Claude', 'Cancel'])
+        .ask(`Send this prompt to Claude?\n\n${initial.english}`, ['Send to Claude', 'Cancel'])
         .catch(() => 'Cancel')
       return choice === 'Send to Claude' ? { action: 'send', text: initial.english, refined: preview } : { action: 'cancel' }
     }

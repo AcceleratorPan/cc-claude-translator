@@ -82,13 +82,17 @@ lines.on('line', async line => {
       id,
       result: {
         protocolVersion: 1,
-        agentInfo: { name: 'fake-agy', version: '1.5.28' },
-        agentCapabilities: { sessionCapabilities: { resume: true, close: !scenario.noClose } },
+        agentInfo: { name: 'fake-agy', version: scenario.version ?? '1.5.28' },
+        agentCapabilities: { sessionCapabilities: { resume: true, close: !scenario.noClose, fork: {} } },
       },
     })
   }
 
-  if (method === 'session/new') {
+  if (method === 'session/fork' && params._meta?.jetbrains?.air?.fork?.messageId === 'missing') {
+    return send({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Unknown fork point' } })
+  }
+
+  if (method === 'session/new' || method === 'session/fork') {
     const sessionId = `fake-acp-session-${++sessionSeq}`
     sessions.add(sessionId)
     return send({
@@ -228,15 +232,20 @@ lines.on('line', async line => {
         })
         return send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn', usage: { inputTokens: 100, cachedReadTokens: 0, outputTokens: 20 } } })
       }
-      const reply = text.includes('Already crisp English')
+      const isCrisp = scenario.distinctInput
+        ? /<<<INPUT_[a-z0-9]{6}\nAlready crisp English/.test(text)
+        : text.includes('Already crisp English')
+      const reply = isCrisp
         ? `<translated_prompt>Already crisp English prompt.</translated_prompt>\n<meta>{"action":"unchanged","notes":"无需修改"}</meta>`
-        : scenario.finalReplyWithFullwidthComma
-          ? `<translated_prompt>Investigate and fix the login timeout issue，cleanly.</translated_prompt>\n<meta>{"action":"translated","notes":"含全角逗号可自动修复"}</meta>`
-          : `<translated_prompt>Investigate and fix the login timeout issue cleanly.</translated_prompt>\n<meta>{"action":"translated","notes":"已转为清晰英文指令"}</meta>`
+        : scenario.distinctInput
+          ? `<translated_prompt>Refined prompt ${promptCount}.</translated_prompt>\n<meta>{"action":"translated","notes":"turn ${promptCount}"}</meta>`
+          : scenario.finalReplyWithFullwidthComma
+            ? `<translated_prompt>Investigate and fix the login timeout issue，cleanly.</translated_prompt>\n<meta>{"action":"translated","notes":"含全角逗号可自动修复"}</meta>`
+            : `<translated_prompt>Investigate and fix the login timeout issue cleanly.</translated_prompt>\n<meta>{"action":"translated","notes":"已转为清晰英文指令"}</meta>`
       send({
         jsonrpc: '2.0',
         method: 'session/update',
-        params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply } } },
+        params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', messageId: 'step-' + promptCount, content: { type: 'text', text: reply } } },
       })
       return send({
         jsonrpc: '2.0',

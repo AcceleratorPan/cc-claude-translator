@@ -114,7 +114,9 @@ test('automatic batch errors leave completed items intact and failed items retry
   await tick()
   const render = text => call('ui.renderAssistantMessage', { props: { text } })
   assert.equal((await render('Second')).props.text, '完成')
-  assert.match((await render('Third')).children[1].children[0], /offline/)
+  const label = (await render('Third')).children[1].children[0]
+  assert.match(label, /Request failed\. Try again\./)
+  assert.doesNotMatch(label, /offline/)
 })
 
 test('a busy stream coalesces the remaining four text blocks into one batch', async () => {
@@ -288,7 +290,8 @@ test('rendering an output error checks retry time without a host clock read', as
   await step(call, ['Try again'])
   $.clock.now = () => assert.fail('render read host clock')
   const row = await call('ui.renderAssistantMessage', { props: { text: 'Try again' } })
-  assert.match(row.children[1].children[0], /offline/)
+  assert.match(row.children[1].children[0], /Request failed\. Try again\./)
+  assert.doesNotMatch(row.children[1].children[0], /offline/)
 })
 
 test('local display groups full lines and does not split surrogate pairs in a long line', async () => {
@@ -366,7 +369,7 @@ test('failover during prime or batch is visible immediately and reported only on
   $.http.fetch = async () => ({ ok: true, text: JSON.stringify({ english: 'Continue', failover }) })
   await call('session.start')
   await tick()
-  assert.match(toasts[0], /switched to Gemini/)
+  assert.match(toasts[0], /Switched to the backup provider/)
   await submit('继续')
   assert.equal(toasts.length, 1)
 })
@@ -540,12 +543,197 @@ test('bad frames and empty results never promote streamed text to a saved view',
   }
 })
 
+test('a resumed fork recovers only shared drafts, including an older queue ID, from an empty snapshot', async () => {
+  const { $, call } = host({ englishPolicy: 'passthrough' })
+  const entry = (uuid, rawInput, refinedEnglish) => ({ uuid, hash: uuid, rawInput, refinedEnglish })
+  const files = new Map([
+    ['s.json', { version: 2, inputs: [] }],
+    ['other.json', { version: 2, inputs: [entry('different', '无关', 'One')] }],
+    ['broken.json', null],
+    ['parent%2Fid.json', { version: 2, inputs: [
+      entry('first', '第一', 'One'), entry('queue-id', '排队', 'Two'), entry('third', '第三', 'Three'),
+      entry('old-branch', '旧分支', 'Four'),
+    ] }],
+  ])
+  $.process.hookEnv = async () => ({ CLAUDE_PLUGIN_DATA: '/mock' })
+  $.fs = {
+    list: async () => [...files.keys()].map(name => ({ name })),
+    read: async file => file.endsWith('/broken.json') ? '{' : JSON.stringify(files.get(file.split('/').at(-1))),
+    write: async (file, raw) => files.set(file, JSON.parse(raw)),
+    rename: async (from, to) => files.set(to.split('/').at(-1), files.get(from)),
+  }
+  $.session.messages = async ({ id }) => ['s', 'parent/id'].includes(id) ? ['One', 'Two', 'Three', 'Four'].map((text, i) =>
+    ({ role: 'user', handle: ['first', 'queued', 'third', id === 'parent/id' ? 'old-branch' : 'new-branch'][i], text })) : []
+  let pane
+  $.ui.open = async ({ id }) => { pane = id }
+  $.ui.resolve = () => ({ Box: p => p, Button: p => p, Text: p => p })
+  await call('session.start')
+  await call('command.run', { command: 'tr', args: 'rewind', origin: composer })
+  const view = JSON.stringify(await call('ui.renderPane', { requestId: pane, props: { scroll: { bodyRows: 10 } } }))
+  assert.match(view, /4\/4.*第一.*排队.*第三.*Four/)
+  assert.doesNotMatch(view, /无关|旧分支|双语|翻译|\[EN\]/)
+  await call('session.end', { reason: 'resume' })
+  assert.deepEqual(files.get('s.json').inputs.map(input => input.uuid), ['first', 'queued', 'third'])
+  assert.equal(files.get('parent%2Fid.json').inputs.length, 4)
+})
+
+test('rewind includes an uncached first prompt and an unchanged draft once each', async () => {
+  const { $, call } = host()
+  $.store.get = async () => ({ version: 2, inputs: [{ uuid: 'b', hash: 'b', rawInput: 'Same', refinedEnglish: 'Same' }] })
+  $.session.messages = async () => [
+    { role: 'user', handle: 'a', text: 'First' },
+    { role: 'user', handle: 'cmd', text: '<command-name>/config</command-name>' },
+    { role: 'user', handle: 'output', text: '<local-command-stdout>OK</local-command-stdout>' },
+    { role: 'user', handle: 'b', text: 'Same' },
+  ]
+  let pane, command
+  $.ui.open = async ({ id }) => { pane = id }
+  $.ui.close = async () => {}
+  $.ui.resolve = () => ({ Box: p => p, Button: p => p, Text: p => p })
+  $.command.run = async args => { command = args.command }
+  await call('session.start')
+  await call('command.run', { command: 'tr', args: 'rewind', origin: composer })
+  const view = await call('ui.renderPane', { requestId: pane, props: { scroll: { bodyRows: 8 } } })
+  const prompts = view.children.slice(1, -1)
+  assert.deepEqual(prompts.map(p => p.children[0].children.map(line => line.children[0])), [['First'], ['Same']])
+  await prompts[0].onPress()
+  assert.equal(command, 'rewind')
+})
+
+test('the empty picker uses the default floating toast and queued prompts bind to the final row', async () => {
+  const { $, call } = host()
+  const notices = []
+  $.ui.toast = (text, opts) => notices.push([text, opts?.place])
+  await call('session.start')
+  await call('command.run', { command: 'tr', origin: composer, args: 'rewind' })
+  assert.deepEqual(notices, [['No prompts available to restore.', undefined]])
+  const append = (door, uuid, text) => call('session.append' + door, { door, uuid, origin: composer,
+    message: { role: 'user', content: [{ type: 'text', text }] } })
+  await call('prompt.submit', { origin: composer, text: '排队' }, async ({ text }) => {
+    await append('queue', 'temp', text)
+    return { text }
+  })
+  await append('prompt', 'real', 'Fix it.')
+  const row = await call('ui.renderUserMessage', { requestId: 'real', props: { origin: composer, text: 'Fix it.' } })
+  assert.equal(row.props.text, '排队\n↳ Fix it.')
+})
+
+test('bilingual rewind scrolls at the focus edges and forks from the last retained prompt', async () => {
+  const { $, call, requests, submit } = host()
+  let snapshot, draft, pane
+  let rows = []
+  const fetch = $.http.fetch
+  $.http.fetch = async (url, options) => {
+    const result = await fetch(url, options)
+    if (url.endsWith('/translate-input')) {
+      const agyCheckpoint = { sessionId: 'agy', messageId: String(rows.length), fedIds: ['u:1'] }
+      result.text = JSON.stringify({ ...JSON.parse(result.text), agyCheckpoint })
+    }
+    return result
+  }
+  $.process.hookEnv = async () => ({ CLAUDE_PLUGIN_DATA: '/mock' })
+  $.fs = { read: async () => snapshot, write: async (_, text) => { snapshot = text }, rename: async () => {} }
+  $.prompt = { fill: async ({ text }) => { draft = text } }
+  $.ui.open = async ({ id }) => { pane = id; return { isPlaced: true } }
+  $.ui.close = async () => {}
+  $.ui.resolve = () => ({ Box: p => p, Button: p => p, Text: p => p })
+  $.session.messages = async () => rows
+  $.session.load = async ({ id, messages }) => { rows = messages; return { id } }
+  await call('session.start')
+  for (const uuid of 'abcdefg') {
+    const raw = '修一下 ' + uuid
+    await call('prompt.submit', { origin: composer, text: raw }, async ({ text }) => {
+      await call('session.appendprompt', { door: 'prompt', uuid, origin: composer,
+        message: { role: 'user', content: [{ type: 'text', text }] } })
+      rows.push({ role: 'user', handle: uuid, text }, { role: 'assistant', text: 'reply ' + uuid })
+      return { text }
+    })
+  }
+  const native = { command: 'rewind', origin: composer, args: '' }
+  assert.equal(await call('command.run', native), native)
+  assert.equal(pane, undefined)
+  await call('command.run', { command: 'tr', origin: composer, args: 'rewind' })
+  const render = () => call('ui.renderPane', { requestId: pane, props: { scroll: { bodyRows: 8 } } })
+  const initial = await render()
+  assert.match(JSON.stringify(initial.children.find(child => child.autoFocus)), /修一下 g/)
+  assert.match(JSON.stringify(initial), /5–7\/7/)
+  const edge = element => call('ui.focusPane', { element }, () => assert.fail('focus left the list'))
+  for (let i = 0; i < 5; i++) await edge('older')
+  assert.match(JSON.stringify(await render()), /1–3\/7/)
+  await edge('newer')
+  assert.match(JSON.stringify(await render()), /2–4\/7/)
+  await call('ui.scrollPane', { by: -3 })
+  const pick = (await render()).children.find(child => child.key === 'rewind-1')
+  assert.match(JSON.stringify(pick), /修一下 b/)
+  assert.match(JSON.stringify(pick), /Fix it\./)
+  await pick.onPress()
+  assert.equal(draft, '修一下 b')
+  assert.deepEqual(JSON.parse(snapshot).inputs.map(row => row.rawInput), ['修一下 a'])
+  const old = requests.find(r => r.route === '/translate-input')
+  assert.equal(requests.find(r => r.route === '/conversation/close').generation, old.generation)
+  await submit('继续')
+  assert.ok(requests.at(-1).generation > old.generation)
+  assert.deepEqual(requests.at(-1).agyCheckpoint, { sessionId: 'agy', messageId: '0', fedIds: ['u:1'] })
+  assert.deepEqual(requests.at(-1).context.map(row => row.text), ['Fix it.', 'reply a'])
+  const resumed = host({ englishPolicy: 'passthrough' })
+  resumed.$.fs = $.fs
+  resumed.$.process.hookEnv = $.process.hookEnv
+  await resumed.call('session.start')
+  const row = await resumed.call('ui.renderUserMessage', { requestId: 'a', props: { origin: composer, text: 'Fix it.' } })
+  assert.equal(row.props.text, '修一下 a\n↳ Fix it.')
+  assert.equal(resumed.requests.length, 0)
+})
+
+test('native rewind after resume uses stored ACP anchors without overwriting an edited prompt', async () => {
+  const { $, call, submit, requests } = host()
+  const agyCheckpoint = { sessionId: 'old', messageId: 'first' }
+  $.store.get = async () => ({ version: 2, inputs: [
+    { hash: 'a', uuid: 'first', refinedEnglish: 'One', rawInput: '一', agyCheckpoint },
+    { hash: 'b', uuid: 'second', refinedEnglish: 'Two', rawInput: '二', agyCheckpoint: { ...agyCheckpoint, messageId: 'second' } },
+  ] })
+  const kept = [{ role: 'user', handle: 'first', text: 'One' }]
+  $.session.messages = async () => kept
+  let afterClose, draft = 'Two'
+  $.prompt = { read: async () => ({ text: draft }), fill: async ({ text }) => { draft = text } }
+  $.clock.after = (_, fn) => { afterClose = fn }
+  await call('session.start')
+  await call('session.load', { id: 's', messages: kept })
+  $.prompt.fill = async () => { throw new Error('session closed') }
+  await assert.doesNotReject(afterClose)
+  draft = 'edited'
+  await afterClose()
+  assert.equal(draft, 'edited')
+  await submit('继续')
+  assert.deepEqual(requests.at(-1).agyCheckpoint, agyCheckpoint)
+  await call('session.load', { id: 's', messages: [] }, async () => {
+    kept.length = 0
+    return { id: 's' }
+  })
+  await submit('重新开始')
+  assert.equal(requests.at(-1).agyCheckpoint, undefined)
+})
+
+test('native rewind to the first prompt clears the old context and restores the draft after the dialog closes', async () => {
+  const { $, call, submit, requests } = host()
+  let afterClose, draft = 'Fix it.'
+  $.prompt = { read: async () => ({ text: draft }), fill: async ({ text }) => { draft = text } }
+  $.clock.after = (_, fn) => { afterClose = fn }
+  $.store.get = async () => ({ version: 2, opening: [{ text: 'removed' }], summary: 'removed summary' })
+  await call('session.start')
+  await submit('原始输入')
+  await call('session.load', { id: 's', messages: [] })
+  await afterClose()
+  assert.equal(draft, '原始输入')
+  await submit('继续')
+  assert.deepEqual(requests.at(-1).context, [])
+})
+
 test('a shared context read cannot repopulate a rewound session', async () => {
   const { $, call, submit, requests } = host()
   await call('session.start')
   const release = Promise.withResolvers()
   let reads = 0
-  $.session.messages = async args => { if (args) { reads++; return release.promise }; return [] }
+  $.session.messages = async args => { if (args.last) { reads++; return release.promise }; return [] }
   const original = submit('修改')
   const compact = call('session.compact', { instructions: '继续', messages: [] })
   await tick()
@@ -700,6 +888,37 @@ test('failed context preparation releases the view for a later attempt', async (
   assert.equal((await call('ui.renderAssistantMessage', row)).props.text, '完成')
 })
 
+test('/tr retries failed work with automatic display on and silently skips completed replies', async () => {
+  const { $, call, auto } = host({ displayMode: 'zh-only' })
+  await call('session.start')
+  let calls = 0
+  const notices = []
+  $.ui.toast = text => notices.push(text)
+  $.session.messages = async ({ as }) => as === 'api' ? [
+    { role: 'user', content: [{ type: 'text', text: 'Ask' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'Reply' }] },
+  ] : []
+  $.http.stream = async function* (_, { body }) {
+    calls++
+    if (calls === 1) yield { text: '{"type":"error","errorCode":"TRANSLATION_FAILED"}' }
+    else {
+      const { blocks } = JSON.parse(body)
+      yield { text: JSON.stringify({ type: 'item', id: blocks[0].id, zh: '完成' }) + '\n{"type":"done"}' }
+    }
+  }
+  const tr = () => call('command.run', { command: 'tr', args: '', origin: composer })
+  await tr()
+  await tick()
+  await auto()
+  await tr()
+  await tick()
+  assert.equal((await call('ui.renderAssistantMessage', { props: { text: 'Reply' } })).props.text, '完成')
+  notices.length = 0
+  await tr()
+  assert.equal(calls, 2)
+  assert.deepEqual(notices, [])
+})
+
 test('repeating a fullscreen selection joins the existing request without reporting zero blocks', async () => {
   const { $, call } = host()
   await call('session.start')
@@ -721,4 +940,108 @@ test('repeating a fullscreen selection joins the existing request without report
   assert.match(toasts.at(-1), /already being prepared/)
   wait.resolve()
   await tick()
+})
+
+test('compaction invalidates pending full and incremental reads and preserves the new cursor', async () => {
+  for (const incremental of [false, true]) {
+    const { $, call, submit, requests } = host()
+    await call('session.start')
+    if (incremental) {
+      $.session.messages = async () => [{ uuid: 'old', role: 'assistant', text: 'Previous' }]
+      await submit('开始')
+    }
+    const stale = Promise.withResolvers()
+    const reads = []
+    $.session.messages = async args => {
+      reads.push(args)
+      if (reads.length === 1) return stale.promise
+      return args.after ? [] : [{ uuid: 'new', role: 'assistant', text: 'Fresh' }]
+    }
+    const pending = submit('继续')
+    await tick()
+    const messages = [{ role: 'user', text: 'Opening' }]
+    await call('session.compact', { messages }, () => ({ messages: [{ text: 'Summary' }] }))
+    stale.resolve([{ uuid: 'removed', role: 'assistant', text: 'Discarded' }])
+    await pending
+    assert.deepEqual(requests.at(-1).context.map(row => row.text), ['Opening', 'Summary', 'Fresh'])
+    await submit('再继续')
+    assert.equal(reads.at(-1).after, 'new')
+  }
+})
+
+test('a rewind checkpoint is consumed once across feedback fields or manual batches', async () => {
+  for (const manual of [false, true]) {
+    const { $, call, requests } = host()
+    const agyCheckpoint = { sessionId: 'past', messageId: 'm1' }
+    $.store.get = async () => ({ version: 2, inputs: [
+      { hash: 'a', uuid: 'first', refinedEnglish: 'Start', rawInput: '开始', agyCheckpoint },
+    ] })
+    const messages = [{ role: 'user', handle: 'first', text: 'Start' }]
+    $.session.messages = async () => messages
+    $.prompt = { read: async () => ({ text: '' }) }
+    await call('session.start')
+    await call('session.load', { id: 's', messages })
+    const sent = []
+    if (manual) {
+      const content = Array.from({ length: 21 }, (_, i) => ({ type: 'text', text: 'Output ' + i }))
+      $.session.messages = async ({ as }) => as === 'api' ? [
+        { role: 'user', content: [{ type: 'text', text: 'Start' }] }, { role: 'assistant', content },
+      ] : messages
+      $.ui.log = () => {}
+      $.http.stream = async function* (_, { body }) {
+        const request = JSON.parse(body)
+        sent.push(request.agyCheckpoint)
+        for (const { id } of request.blocks) yield { text: JSON.stringify({ type: 'item', id, zh: '完成' }) + '\n' }
+        yield { text: '{"type":"done"}' }
+      }
+      await call('command.run', { command: 'tr', args: 'all', origin: composer, presentation: { isFullscreen: false } })
+    } else {
+      const result = { answers: { Q: '答案' }, annotations: { Q: '补充' } }
+      await call('tool.call', { tool: 'AskUserQuestion', questions: [] }, () => ({ result }))
+      sent.push(...requests.filter(r => r.route === '/translate-input').map(r => r.agyCheckpoint))
+    }
+    assert.deepEqual(sent, [agyCheckpoint, undefined])
+  }
+})
+
+test('translated command arguments respect host cancellation, session changes and downstream errors', async () => {
+  const { $, call, requests } = host()
+  await call('session.start')
+  const event = { command: 'plan', args: '继续' }
+  const notices = []
+  $.ui.toast = message => notices.push(message)
+  await assert.rejects(call('command.run', event, e => {
+    assert.equal(e.args, 'Fix it.')
+    throw new Error('downstream')
+  }), /downstream/)
+  assert.deepEqual(notices, [])
+
+  const controller = new AbortController()
+  controller.abort()
+  const next = Object.assign(() => assert.fail('cancelled command ran'), { signal: controller.signal })
+  assert.ok((await call('command.run', event, next)).isTextDisplayOnly)
+  assert.equal(requests.filter(r => r.route === '/translate-input').length, 1)
+
+  const pending = Promise.withResolvers()
+  $.session.messages = async () => pending.promise
+  const stale = call('command.run', event)
+  await tick()
+  await call('session.load', { id: 'new' })
+  notices.length = 0
+  $.ui.status = message => notices.push(message)
+  pending.resolve([])
+  assert.ok((await stale).isTextDisplayOnly)
+  assert.deepEqual(notices, [])
+})
+
+test('editing a preview back to the original hides duplicate lines in both display modes', async () => {
+  for (const displayMode of ['bilingual', 'zh-only']) {
+    const { $, call } = host({ displayMode })
+    $.store.get = async () => ({ version: 2, inputs: [
+      { hash: 'a', uuid: 'a', rawInput: ' Review ', refinedEnglish: 'Review', action: 'polished' },
+    ] })
+    await call('session.start')
+    const row = await call('ui.renderUserMessage', { requestId: 'a', props: { origin: composer, text: 'Review', isExpanded: true } })
+    assert.equal(row.props.text, displayMode === 'zh-only' ? ' Review ' : 'Review')
+  }
 })

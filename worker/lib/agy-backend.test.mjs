@@ -93,6 +93,8 @@ test('AgyBackend runs in isolated empty sandbox, sets gemini-4-hydrogen-medium, 
     // Verify honest client identification (never spoofing Zed/JetBrains/Xcode)
     const initRpc = logs.find(l => l.type === 'rpc' && l.method === 'initialize')
     assert.equal(initRpc.params.clientInfo.name, 'session-display')
+    const manifest = JSON.parse(fs.readFileSync(new URL('../../.claude-plugin/plugin.json', import.meta.url), 'utf8'))
+    assert.equal(initRpc.params.clientInfo.version, manifest.version)
 
     // Verify permission request was unconditionally rejected.
     const perm = logs.find(l => l.type === 'permission_result')
@@ -149,10 +151,12 @@ test('AgyBackend directly replaces simple fullwidth symbols without retrying Gem
 
   // Case 0: Only simple fullwidth/CJK symbols -> fixed directly in 1 turn (0 retries!)
   const run0 = makeTempLog()
-  process.env.FAKE_AGY_SCENARIO = JSON.stringify({ logFile: run0.logFile, leakSimpleSymbolsOnly: true })
+  process.env.FAKE_AGY_SCENARIO = JSON.stringify({ logFile: run0.logFile, leakSimpleSymbolsOnly: true, version: '1.5.27' })
   const backend0 = new AgyBackend()
   try {
+    backend0.conversation.agyCheckpoint = { sessionId: 'source', messageId: 'step-1' }
     const clean = await backend0.translateInput({ text: '检查 auth.ts 第42行登录流程', kind: 'prompt' })
+    assert.equal(readLogs(run0.logFile).some(l => l.method === 'session/fork'), false)
     assert.equal(clean.english, 'Check `src/auth.ts`: line 42, and inspect the [Login] flow(v2)!')
     assert.equal(clean.redlineRetries, 0)
     assert.ok(clean.autoReplacedSymbols.length >= 6)
@@ -176,6 +180,7 @@ test('AgyBackend directly replaces simple fullwidth symbols without retrying Gem
     // Even the final Retry 2 reply's stray fullwidth comma is auto-replaced cleanly!
     assert.equal(fixed.english, 'Investigate and fix the login timeout issue, cleanly.')
     assert.equal(fixed.redlineRetries, 2)
+    assert.equal(fixed.agyCheckpoint.messageId, 'step-3')
 
     const prompts = readLogs(run1.logFile)
       .filter(l => l.type === 'rpc' && l.method === 'session/prompt')

@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 
-export const AGENT_FLAGS = ['--agent', '-agent']
+const AGENT_FLAGS = ['--agent', '-agent']
 
 const DISALLOWED_COMPLIANCE_FLAGS = [
   { flags: ['--override_user_agent_name', '-override_user_agent_name'], reason: 'client user-agent spoofing is prohibited' },
