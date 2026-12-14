@@ -7,7 +7,7 @@ import {
   formatForbiddenDiagnostics,
   normalizeEnglishAsciiTypography,
   replaceSimpleForbiddenSymbols,
-} from './cjk-guard.mjs'
+} from './text-guard.mjs'
 import {
   buildInputRefinePrompt,
   buildOutputBatchPrompt,

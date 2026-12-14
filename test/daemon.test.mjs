@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-const DAEMON_PATH = fileURLToPath(new URL('../worker/translator-daemon.mjs', import.meta.url))
+const DAEMON_PATH = fileURLToPath(new URL('../worker/session-daemon.mjs', import.meta.url))
 const FIXTURES = fileURLToPath(new URL('./fixtures/', import.meta.url))
 const TEST_PATH = FIXTURES + path.delimiter + process.env.PATH
 

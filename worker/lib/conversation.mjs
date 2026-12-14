@@ -1,4 +1,4 @@
-import { hashText } from './cjk-guard.mjs'
+import { hashText } from './text-guard.mjs'
 
 function excerpt(text) {
   if (text.length <= 1500) return text

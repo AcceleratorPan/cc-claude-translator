@@ -53,7 +53,7 @@ test('rewind retains English prompts inside user rows with attachments', () => {
 
 test('rewind retains individual assistant blocks and only the surviving question translations', async () => {
   const { questionKey } = await import('../hooks/core/store.ts')
-  const { hashText } = await import('../hooks/core/cjk.ts')
+  const { hashText } = await import('../hooks/core/text-guard.ts')
   const store = new BilingualStore()
   for (const english of ['First', 'Second', 'Gone']) {
     store.setOutput({ english, hash: hashText(english), status: 'done' })
@@ -118,7 +118,7 @@ test('pending views cannot evict completed views or dirty the snapshot', () => {
 })
 
 test('summary and body views remain independent during translation, restore and rewind', async () => {
-  const { hashText } = await import('../hooks/core/cjk.ts')
+  const { hashText } = await import('../hooks/core/text-guard.ts')
   const hash = hashText('same')
   const store = new BilingualStore()
   store.setOutput({ hash, status: 'done', zh: '正文' })

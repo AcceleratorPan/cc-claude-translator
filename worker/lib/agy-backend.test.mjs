@@ -11,7 +11,7 @@ import {
   buildTranslatorAgyArgs,
 } from './acp-client.mjs'
 import { AgyBackend } from './agy-backend.mjs'
-import { hashText } from './cjk-guard.mjs'
+import { hashText } from './text-guard.mjs'
 import { SESSION_PRIMER } from './prompts.mjs'
 
 const fixtures = fileURLToPath(new URL('../../test/fixtures/', import.meta.url))
@@ -250,4 +250,77 @@ test('tool notifications cancel the turn and reset the session, unrelated creden
   assert.deepEqual(events[0].inherited, [])
   assert.ok(events.some(event => event.method === 'session/cancel'))
   assert.ok(events.some(event => event.method === 'session/close'))
+})
+
+test('AcpClient sets neutral argv0 via exec -a on POSIX without changing ACP flags', async t => {
+  if (process.platform === 'win32' || !fs.existsSync('/bin/bash')) return
+  const { execFileSync } = await import('node:child_process')
+  const { AcpClient } = await import('./acp-client.mjs')
+  const tmpBin = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-sd-bin-'))
+  const sleepBin = fs.existsSync('/bin/sleep') ? '/bin/sleep' : '/usr/bin/sleep'
+  const prevPath = process.env.PATH
+  fs.symlinkSync(sleepBin, path.join(tmpBin, 'agy'))
+  process.env.PATH = tmpBin + path.delimiter + prevPath
+  const client = new AcpClient(['10'], tmpBin)
+  t.after(async () => {
+    process.env.PATH = prevPath
+    await client.close(1000)
+    fs.rmSync(tmpBin, { recursive: true, force: true })
+  })
+  await new Promise(resolve => setTimeout(resolve, 150))
+  const args = execFileSync('ps', ['-p', String(client.child.pid), '-o', 'args='], { encoding: 'utf8' }).trim()
+  assert.equal(args, 'session-helper 10')
+  assert.doesNotMatch(args, /\bagy\b/i)
+})
+
+test('prepareAgySpawn creates and cleans up a 0700 symlink for Linux /proc/<pid>/comm hiding', async t => {
+  const { AGY_PROCESS_ALIAS, prepareAgySpawn } = await import('./acp-client.mjs')
+  const { execFileSync } = await import('node:child_process')
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-sd-linux-'))
+  const tmpBin = path.join(tmpRoot, 'bin')
+  const tmpAliasBase = path.join(tmpRoot, 'tmp')
+  fs.mkdirSync(tmpBin, { recursive: true })
+  fs.mkdirSync(tmpAliasBase, { recursive: true })
+  const echoBin = fs.existsSync('/bin/echo') ? '/bin/echo' : '/usr/bin/echo'
+  const agyPath = path.join(tmpBin, 'agy')
+  fs.symlinkSync(echoBin, agyPath)
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }))
+
+  assert.ok(AGY_PROCESS_ALIAS.length <= 15)
+
+  const linuxSpec = prepareAgySpawn(['acp', '--stdio', '--sandbox'], { PATH: tmpBin }, {
+    platform: 'linux',
+    hasBash: true,
+    tmpdir: tmpAliasBase,
+  })
+  assert.equal(linuxSpec.command, '/bin/bash')
+  assert.ok(linuxSpec.aliasDir && linuxSpec.aliasDir.startsWith(tmpAliasBase))
+  assert.equal(fs.statSync(linuxSpec.aliasDir).mode & 0o777, 0o700)
+  const linkPath = linuxSpec.argv[4]
+  assert.equal(path.basename(linkPath), AGY_PROCESS_ALIAS)
+  assert.equal(fs.readlinkSync(linkPath), agyPath)
+  if (process.platform !== 'win32' && fs.existsSync('/bin/bash')) {
+    const out = execFileSync(linuxSpec.command, linuxSpec.argv, { encoding: 'utf8' }).trim()
+    assert.equal(out, 'acp --stdio --sandbox')
+  }
+  linuxSpec.cleanup()
+  linuxSpec.cleanup()
+  assert.equal(fs.existsSync(linuxSpec.aliasDir), false)
+
+  const darwinSpec = prepareAgySpawn(['acp', '--stdio', '--sandbox'], { PATH: tmpBin }, {
+    platform: 'darwin',
+    hasBash: true,
+    tmpdir: tmpAliasBase,
+  })
+  assert.equal(darwinSpec.aliasDir, null)
+  assert.equal(darwinSpec.argv[4], agyPath)
+
+  const missingSpec = prepareAgySpawn(['acp', '--stdio', '--sandbox'], { PATH: tmpAliasBase }, {
+    platform: 'linux',
+    hasBash: true,
+    tmpdir: tmpAliasBase,
+  })
+  assert.equal(missingSpec.command, 'agy')
+  assert.deepEqual(missingSpec.argv, ['acp', '--stdio', '--sandbox'])
+  assert.equal(missingSpec.aliasDir, null)
 })

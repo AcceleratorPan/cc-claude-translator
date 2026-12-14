@@ -96,7 +96,7 @@ test('plain drafts use the same action and redline checks as tagged drafts', () 
   assert.ok(parseInputRefineResponse('修复 foo.ts').needsRevision)
 })
 
-import { replaceSimpleForbiddenSymbols, analyzeForbiddenChinese } from '../worker/lib/cjk-guard.mjs'
+import { replaceSimpleForbiddenSymbols, analyzeForbiddenChinese } from '../worker/lib/text-guard.mjs'
 
 test('symbol repair and diagnostics preserve code and offsets', () => {
   assert.equal(replaceSimpleForbiddenSymbols('Fix，`inline`').text, 'Fix, `inline`')

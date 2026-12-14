@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { AgyBackend } from '../worker/lib/agy-backend.mjs'
 import { ConversationContext } from '../worker/lib/conversation.mjs'
-import { hashText } from '../worker/lib/cjk-guard.mjs'
+import { hashText } from '../worker/lib/text-guard.mjs'
 import { SESSION_PRIMER } from '../worker/lib/prompts.mjs'
 
 test('rotation closes the old agy session and seeds the next prompt', async () => {

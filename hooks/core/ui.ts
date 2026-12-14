@@ -1,5 +1,5 @@
 import type { BuiltinToolInputs, RenderInput } from 'claude-code'
-import { hashTextCached, restrictedInput, userSource } from './cjk'
+import { hashTextCached, restrictedInput, userSource } from './text-guard'
 import {
   cancelPreview,
   confirmPreview,

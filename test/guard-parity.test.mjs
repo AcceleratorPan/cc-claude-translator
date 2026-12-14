@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import './load-hooks.mjs'
-import * as worker from '../worker/lib/cjk-guard.mjs'
-const hook = await import('../hooks/core/cjk.ts')
+import * as worker from '../worker/lib/text-guard.mjs'
+const hook = await import('../hooks/core/text-guard.ts')
 const { assertZeroChineseOrThrow } = await import('../hooks/core/engine.ts')
 
 test('hook and daemon mask the same code and check the same prose and paths', () => {

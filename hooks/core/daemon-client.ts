@@ -133,10 +133,10 @@ async function daemonEnsureStarted($: $, daemon: DaemonState) {
       },
     }
 
-    const daemonScript = `${$.plugin.root}/worker/translator-daemon.mjs`
+    const daemonScript = `${$.plugin.root}/worker/session-daemon.mjs`
     const proc = $.process.spawn({
       argv: ['node', daemonScript],
-      cwd: $.plugin.root,
+      cwd: tempDir,
       env: { GEMINI_API_KEY: '' },
       input: JSON.stringify(initPayload),
     })

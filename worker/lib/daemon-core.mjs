@@ -1,4 +1,4 @@
-import { hashText } from './cjk-guard.mjs'
+import { hashText } from './text-guard.mjs'
 import { AgyBackend } from './agy-backend.mjs'
 import { ConversationContext, addTokens } from './conversation.mjs'
 import { classifyError, httpError, protocolError } from './errors.mjs'

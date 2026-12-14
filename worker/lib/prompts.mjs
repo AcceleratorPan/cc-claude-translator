@@ -9,7 +9,7 @@ import {
   replaceSimpleForbiddenSymbols,
   restrictedInput,
   splitCodeSegments,
-} from './cjk-guard.mjs'
+} from './text-guard.mjs'
 
 export const MAX_REDLINE_RETRIES = 2
 

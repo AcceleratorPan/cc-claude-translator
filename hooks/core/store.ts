@@ -1,5 +1,5 @@
 import type { SessionMessage } from 'claude-code'
-import { hashTextCached } from './cjk'
+import { hashTextCached } from './text-guard'
 import type { $, ContextEntry, OutputRecord, PromptRecord, QuestionRecord } from './types'
 
 export function outputKey(hash: string, isSummary?: boolean) {

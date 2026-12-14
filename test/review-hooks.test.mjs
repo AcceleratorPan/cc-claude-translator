@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import './load-hooks.mjs'
-const { registerTranslator } = await import('../hooks/core/translator.ts')
+const { registerTranslator } = await import('../hooks/core/session-display.ts')
 const tick = () => new Promise(resolve => setImmediate(resolve))
 const composer = { kind: 'composer' }
 

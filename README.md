@@ -114,7 +114,7 @@ Manual display works with automatic display on or off. It retries failed replies
 
 Choose `combined` or `single` in the display settings. Choose `preview` in the prompt confirmation settings to review or edit the English prompt before sending.
 
-The command registers as `/tr` with the description `Display controls`. Plugin managers and installed metadata can still expose the plugin ID. Marketplace installation omits the `--plugin-dir` launch argument. The `agy` process remains visible in `ps`, and access to the installed files or the terminal can still reveal the plugin.
+The command registers as `/tr` with the description `Display controls`. Plugin managers and installed metadata can still expose the plugin ID. Marketplace installation omits the `--plugin-dir` launch argument. The local `agy` subprocess launches with a neutral process name (`session-helper`) and the daemon uses a temporary working directory; direct inspection of `acp --stdio --sandbox` arguments, `lsof`, installed files, or the terminal can still reveal the plugin.
 
 For sessions with legacy `/tr` or `/translator` transcript entries, close the session and run `node scripts/mark-legacy-commands-local.mjs /path/to/session.jsonl` before resuming. The script marks those entries as display-only and saves a backup beside the transcript.
 

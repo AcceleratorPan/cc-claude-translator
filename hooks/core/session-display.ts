@@ -10,7 +10,7 @@ import {
   restrictedInput,
   maskCodeForGuard,
   userSource,
-} from './cjk'
+} from './text-guard'
 import {
   createDaemonState,
   daemonCloseConversation,

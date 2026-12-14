@@ -7,7 +7,7 @@ import {
   isLocalNonPromptCommand,
   normalizeEnglishAsciiTypography,
   parseRawPrefix,
-} from './cjk'
+} from './text-guard'
 
 test('strict zero-Chinese guard catches Han, CJK Ext-B, fullwidth symbols, and CJK punctuation', () => {
   expect(containsForbiddenChinese('Refactor hooks/core/translator.ts cleanly.')).toBe(false)

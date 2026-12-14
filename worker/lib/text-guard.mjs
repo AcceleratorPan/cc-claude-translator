@@ -1,5 +1,5 @@
 // Strict zero-Chinese & zero-fullwidth red-line checker shared by the Node daemon.
-// Keep identical Unicode ranges in hooks/core/cjk.ts so both sides enforce the same boundary.
+// Keep identical Unicode ranges in hooks/core/text-guard.ts so both sides enforce the same boundary.
 
 export const FORBIDDEN_CHINESE_RE =
   /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u2E80-\u2FDF\u2FF0-\u303F\u3100-\u33FF\uFE10-\uFE1F\uFE30-\uFE6F\uFF00-\uFFEF\u{1F200}-\u{1F2FF}\u{20000}-\u{2FA1F}\u{30000}-\u{3347F}]/u

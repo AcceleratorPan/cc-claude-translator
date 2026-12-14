@@ -4,7 +4,7 @@ import {
   needsOutputTranslation,
   clearHashCache,
   restrictedInput,
-} from './cjk'
+} from './text-guard'
 import {
   DaemonRequestError,
   daemonCloseConversation,

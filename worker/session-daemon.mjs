@@ -36,7 +36,7 @@ async function main() {
   const init = await readInitConfig()
   const socketPath = init.socketPath
   if (!socketPath || typeof socketPath !== 'string' || typeof init.token !== 'string' || !init.token) {
-    emit({ type: 'error', message: 'translator-daemon requires socketPath and token in stdin init payload' })
+    emit({ type: 'error', message: 'session-daemon requires socketPath and token in stdin init payload' })
     process.exit(2)
   }
 
@@ -150,6 +150,6 @@ async function main() {
 }
 
 main().catch(() => {
-  emit({ type: 'error', message: 'Translator daemon failed to start. Check the provider settings.' })
+  emit({ type: 'error', message: 'Session daemon failed to start. Check the provider settings.' })
   process.exit(1)
 })

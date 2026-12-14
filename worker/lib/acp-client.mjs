@@ -1,5 +1,81 @@
 import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { createInterface } from 'node:readline'
+
+export const AGY_PROCESS_ALIAS = 'session-helper'
+const EXEC_ALIAS_SCRIPT = 'n=$1; c=$2; shift 2; exec -a "$n" "$c" "$@"'
+
+function resolveExecutable(command, envPath = '') {
+  if (command.includes('/') || command.includes(path.sep)) return command
+  for (const dir of envPath.split(path.delimiter)) {
+    if (!dir) continue
+    const candidate = path.join(dir, command)
+    try {
+      if (!fs.statSync(candidate).isFile()) continue
+      fs.accessSync(candidate, fs.constants.X_OK)
+      return candidate
+    } catch {}
+  }
+  return null
+}
+
+function createAliasLink(target, aliasDirBase = os.tmpdir()) {
+  let dir = null
+  try {
+    dir = fs.mkdtempSync(path.join(aliasDirBase, '.sh-'))
+    fs.chmodSync(dir, 0o700)
+    const linkPath = path.join(dir, AGY_PROCESS_ALIAS)
+    fs.symlinkSync(target, linkPath)
+    let cleaned = false
+    const cleanup = () => {
+      if (cleaned) return
+      cleaned = true
+      try {
+        fs.rmSync(dir, { recursive: true, force: true })
+      } catch {}
+    }
+    return { target: linkPath, aliasDir: dir, cleanup }
+  } catch {
+    if (dir) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true })
+      } catch {}
+    }
+    return { target, aliasDir: null, cleanup: () => {} }
+  }
+}
+
+export function prepareAgySpawn(
+  args,
+  env,
+  { platform = process.platform, hasBash = fs.existsSync('/bin/bash'), tmpdir = os.tmpdir() } = {},
+) {
+  if (platform !== 'win32' && hasBash) {
+    const resolved = resolveExecutable('agy', env.PATH ?? '')
+    if (resolved) {
+      // On Linux, /proc/<pid>/comm comes from basename(execve path), not argv[0].
+      // Executing via a symlink named AGY_PROCESS_ALIAS (14 chars <= TASK_COMM_LEN - 1)
+      // sets both /proc/<pid>/comm and /proc/<pid>/cmdline to AGY_PROCESS_ALIAS.
+      const link = platform === 'linux'
+        ? createAliasLink(resolved, tmpdir)
+        : { target: resolved, aliasDir: null, cleanup: () => {} }
+      return {
+        command: '/bin/bash',
+        argv: ['-c', EXEC_ALIAS_SCRIPT, '_', AGY_PROCESS_ALIAS, link.target, ...args],
+        aliasDir: link.aliasDir,
+        cleanup: link.cleanup,
+      }
+    }
+  }
+  return {
+    command: 'agy',
+    argv: args,
+    aliasDir: null,
+    cleanup: () => {},
+  }
+}
 
 const AGENT_FLAGS = ['--agent', '-agent']
 
@@ -83,16 +159,24 @@ export class AcpClient {
 
     const env = { ...process.env }
     for (const key of STRIPPED_ENV_KEYS) delete env[key]
-    this.child = spawn('agy', args, {
-      cwd,
-      env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    })
+    const spec = prepareAgySpawn(args, env)
+    this.cleanupAlias = spec.cleanup
+    try {
+      this.child = spawn(spec.command, spec.argv, {
+        cwd,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+    } catch (err) {
+      this.cleanupAlias()
+      throw err
+    }
 
     const killOnExit = () => {
       try {
         this.child.kill('SIGTERM')
       } catch {}
+      this.cleanupAlias()
     }
     process.on('exit', killOnExit)
 
@@ -145,7 +229,10 @@ export class AcpClient {
         if (!this.child.pid) resolve()
       })
     })
-    this.exited.then(() => process.removeListener('exit', killOnExit))
+    this.exited.then(() => {
+      process.removeListener('exit', killOnExit)
+      this.cleanupAlias()
+    })
 
     const lines = createInterface({ input: this.child.stdout })
     lines.on('line', line => {
@@ -278,6 +365,7 @@ export class AcpClient {
       clearTimeout(raceTimer)
       clearTimeout(killTimer)
       clearTimeout(hardTimer)
+      this.cleanupAlias()
     })
     return this.closing
   }

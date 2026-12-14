@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import { register } from '../register'
-import { hashText } from './cjk'
+import { hashText } from './text-guard'
 import type { $ } from './types'
 
 declare function setTimeout(callback: () => void, delay: number): void
@@ -89,6 +89,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
   ]
   const storeMap = new Map<string, unknown>()
   const spawnConfigs: any[] = []
+  const spawnCalls: { argv: string[]; cwd?: string }[] = []
   const timeouts: number[] = []
   let stallDaemon = false
   let stoppedDaemons = 0
@@ -180,7 +181,8 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
     },
     process: {
       hookEnv: async () => ({ CLAUDE_PLUGIN_DATA: '/private/plugin-data' }),
-      spawn: ({ input }: { input: string }) => {
+      spawn: ({ argv, cwd, input }: { argv: string[]; cwd?: string; input: string }) => {
+        spawnCalls.push({ argv, cwd })
         spawnConfigs.push(JSON.parse(input))
         let release!: () => void
         const hold = new Promise<void>(r => {
@@ -294,6 +296,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
     openedPanes,
     streamSignals,
     spawnConfigs,
+    spawnCalls,
     timeouts,
     getStoppedDaemons: () => stoppedDaemons,
     stallDaemon: (stall: boolean) => { stallDaemon = stall },
@@ -1147,4 +1150,13 @@ test('dialog replies drop original host references and nested rejection feedback
   expect(blocks[0].content[2]).toEqual({ type: 'image', id: 'ok' })
   expect(blocks.slice(1)).toEqual(row.message.content.slice(1))
   expect(JSON.stringify((await append.catchFn!(h.host, row, next)).message.content[0])).not.toContain('不要这样')
+})
+
+test('daemon spawns with neutral script path and temp cwd without touching prompt.compose', async () => {
+  const h = createHarness()
+  await h.start()
+  expect(h.handlers.has('prompt.compose')).toBe(false)
+  await h.handlers.get('prompt.submit')!.fn(h.host, { text: '修复', origin: { kind: 'composer' } }, async (e: any) => e)
+  expect(h.spawnCalls[0]?.argv).toEqual(['node', '/plugin-root/worker/session-daemon.mjs'])
+  expect(h.spawnCalls[0]?.cwd).toBe('/tmp')
 })

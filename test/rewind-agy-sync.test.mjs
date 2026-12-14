@@ -8,11 +8,11 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import './load-hooks.mjs'
 import { AgyBackend } from '../worker/lib/agy-backend.mjs'
-import { hashText } from '../worker/lib/cjk-guard.mjs'
+import { hashText } from '../worker/lib/text-guard.mjs'
 import { ConversationContext } from '../worker/lib/conversation.mjs'
 import { SESSION_PRIMER } from '../worker/lib/prompts.mjs'
 
-const { registerTranslator } = await import('../hooks/core/translator.ts')
+const { registerTranslator } = await import('../hooks/core/session-display.ts')
 
 const PLUGIN_ROOT = fileURLToPath(new URL('..', import.meta.url))
 const FIXTURES = fileURLToPath(new URL('./fixtures/', import.meta.url))
