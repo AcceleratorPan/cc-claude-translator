@@ -64,7 +64,7 @@ export class BilingualStore {
   contextEpoch = 0
   cursor?: string
   truncated = false
-  recent: ContextEntry[] = []
+  recent: Array<ContextEntry & { uuid?: string }> = []
   opening: ContextEntry[] = []
   summary?: string
   dataDirPromise?: Promise<string | undefined>
@@ -119,7 +119,7 @@ export class BilingualStore {
     if (record.status === 'done') this.dirty = true
   }
 
-  pruneToMessages(messages: readonly SessionMessage[]) {
+  pruneToMessages(messages: readonly SessionMessage[], summaryHashes?: Set<string>) {
     const liveUsers = new Set<string>()
     const userTexts: string[] = []
     const liveAssistantHashes = new Set<string>()
@@ -146,7 +146,7 @@ export class BilingualStore {
       if (!kept) this.inputs.delete(key)
     }
     for (const [key, record] of this.outputs) {
-      if (liveAssistantHashes.has(record.hash)) continue
+      if (liveAssistantHashes.has(record.hash) || (record.isSummary && summaryHashes?.has(record.hash))) continue
       // SessionMessage joins text blocks, but each block has its own translation.
       const block = '\n' + record.english + '\n'
       if (!multiline.some(text => text.includes(block))) this.outputs.delete(key)

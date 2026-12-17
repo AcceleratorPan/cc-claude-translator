@@ -234,6 +234,7 @@ function createE2EHarness(t, { options = {}, scenario = {} } = {}) {
       yield { kind: 'stop', stopReason: 'end_turn', usage: null }
     })
     for await (const _ of gen) {}
+    await call('ui.renderAssistantMessage', { requestId: uuid, props: { text } })
     if (waitTranslated) {
       await until(() => daemonRequests.filter(r => r.route === '/translate-output').length > beforeStreams)
       let translated = false

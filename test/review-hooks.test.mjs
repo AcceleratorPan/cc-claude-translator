@@ -14,7 +14,7 @@ function host(options = {}) {
     command: { register: async () => {} },
     session: { id: async () => 's', messages: async () => [] },
     store: { get: async () => undefined },
-    ui: { status() {}, toast() {}, invalidate() {} },
+    ui: { status() {}, toast() {}, invalidate() {}, resolve: () => ({ Box: props => props, Text: props => props }) },
     env: { get: async () => undefined },
     clock: { after: () => ({ cancel() {} }), sleep: () => new Promise(() => {}), now: async () => Date.now() },
     process: {
@@ -85,11 +85,12 @@ test('restored opening needs only 32 messages and sparse rounds use the session 
   assert.deepEqual(reads, [32, 80, 's'])
 })
 
-async function step(call, texts) {
+async function step(call, texts, { render = true } = {}) {
   const chunks = async function* () {
     for (const [index, text] of texts.entries()) yield { kind: 'text', index, text }
   }
   for await (const _ of call('turn.step', {}, chunks)) {}
+  if (render) await Promise.all(texts.map(text => call('ui.renderAssistantMessage', { props: { text } })))
   await tick()
 }
 
@@ -523,7 +524,7 @@ test('a classic timeout prints the eventual result once and ignores non-user loo
   $.http.fetch = async () => result.promise
   const render = () => call('ui.renderAssistantMessage', { surface: 'terminal', viewport: { isFullscreen: false }, props: { text: 'Late response' } })
   await render()
-  await step(call, ['Late response'])
+  await step(call, ['Late response'], { render: false })
   await Promise.all([render(), render()])
   result.resolve({ ok: true, text: '{"zh":"迟到"}' })
   await tick()
@@ -1079,4 +1080,238 @@ test('config.set flushes dirty store and clears status without shutting down dae
   assert.ok(written && JSON.parse(written).inputs.length === 1)
   assert.equal(statuses.at(-1), undefined)
   assert.ok(!requests.some(r => r.route === '/shutdown'))
+})
+
+test('fullscreen captures summary text outside the reply stream and keeps it separate from the body', async () => {
+  const { $, call, auto } = host({ displayMode: 'zh-only' })
+  const requests = []
+  $.ui.resolve = () => ({ Box: props => props, Text: props => props })
+  $.http.stream = async function* (_, { body }) {
+    requests.push(JSON.parse(body))
+    yield { text: '{"type":"done","zh":"进度摘要"}' }
+  }
+  await call('session.start')
+  const old = { requestId: 'old', props: { text: 'Earlier summary', isSummary: true } }
+  await call('ui.renderAssistantMessage', old)
+  await auto()
+  assert.equal(await call('ui.renderAssistantMessage', old), old)
+  const text = 'New progress summary'
+  const row = { requestId: 'new', props: { text, isSummary: true } }
+  await call('ui.renderAssistantMessage', row)
+  await tick()
+  assert.equal((await call('ui.renderAssistantMessage', row)).props.text, '进度摘要')
+  assert.deepEqual(requests.map(r => [r.englishText, r.isSummary]), [[text, true]])
+  const body = { props: { text } }
+  assert.equal(await call('ui.renderAssistantMessage', body), body)
+})
+
+test('bare /tr selects only the last text block and skips trailing tool traffic', async () => {
+  const { $, call } = host()
+  const rows = [
+    { role: 'user', content: [{ type: 'text', text: 'Ask' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'Earlier' }, { type: 'text', text: 'Latest' }, { type: 'tool_use' }] },
+    { role: 'user', content: [{ type: 'tool_result' }] },
+    { role: 'assistant', content: [{ type: 'thinking', text: 'Private' }] },
+  ]
+  $.session.messages = async ({ as }) => as === 'api' ? rows : []
+  const sent = []
+  $.http.stream = async function* (_, { body }) {
+    const { blocks } = JSON.parse(body)
+    for (const { id, englishText } of blocks) {
+      sent.push(englishText)
+      yield { text: JSON.stringify({ type: 'item', id, zh: '译文' }) + '\n' }
+    }
+    yield { text: '{"type":"done"}' }
+  }
+  await call('session.start')
+  const tr = () => call('command.run', { command: 'tr', args: '', origin: composer })
+  await tr()
+  await tick()
+  assert.deepEqual(sent, ['Latest'])
+  rows.at(-1).content.push({ type: 'text', text: 'OK' })
+  await tr()
+  await tick()
+  assert.deepEqual(sent, ['Latest'])
+})
+
+test('a hidden tool-step reply and repeated summary renders cost one Gemini request in total', async () => {
+  const { GeminiApiBackend } = await import('../worker/lib/gemini-api-backend.mjs')
+  const { $, call, auto } = host({ backend: 'gemini-api', displayMode: 'zh-only' })
+  const requests = []
+  const gemini = new GeminiApiBackend({
+    geminiApiKey: 'mock',
+    fetchImpl: async (_, { body }) => {
+      requests.push(JSON.parse(body).contents)
+      return Response.json({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '进度摘要' }] } }] })
+    },
+  })
+  const original = 'Detailed hidden progress report'
+  const row = { requestId: 'a1', surface: 'terminal', viewport: { isFullscreen: true },
+    props: { text: 'Short progress report', isSummary: true } }
+  const messages = [
+    { role: 'user', uuid: 'u1', text: 'Check localization base rates' },
+    { role: 'user', uuid: 't1', text: 'Tool output noise', toolResults: [{ tool_use_id: 'call_1' }] },
+    { role: 'assistant', uuid: 'a1', text: original },
+  ]
+  $.session.messages = async ({ after } = {}) => after ? [] : messages
+  $.ui.resolve = () => ({ Box: props => props, Text: props => props })
+  $.http.stream = async function* (_, { body }) {
+    const { zh } = await gemini.translateOutput(JSON.parse(body))
+    yield { text: JSON.stringify({ type: 'done', zh }) }
+  }
+  await call('session.start')
+  await auto()
+  for await (const _ of call('turn.step', {}, async function* () {
+    yield { kind: 'text', index: 0, text: original }
+    yield { kind: 'tool', index: 1, name: 'Bash' }
+    yield { kind: 'stop', stopReason: 'tool_use' }
+  })) {}
+  await tick()
+  const render = () => call('ui.renderAssistantMessage', row)
+  const tr = () => call('command.run', { command: 'tr', args: '', origin: composer })
+  await Promise.all([render(), render(), tr()])
+  await tick()
+  assert.equal((await render()).props.text, '进度摘要')
+  await tr()
+  assert.equal(requests.length, 1)
+  const firstPayload = JSON.stringify(requests[0])
+  assert.match(firstPayload, /Check localization base rates/)
+  assert.match(firstPayload, /Short progress report/)
+  assert.doesNotMatch(firstPayload, /Tool output noise/)
+  assert.doesNotMatch(firstPayload, /Detailed hidden progress report/)
+  assert.equal(firstPayload.split('Short progress report').length, 2)
+
+  // Next reply gets the concise rendered summary in context, never the hidden text or tool noise.
+  const followUp = 'Final conclusion after tools'
+  messages.push({ role: 'assistant', uuid: 'a2', text: followUp })
+  $.session.messages = async ({ after } = {}) => after === 'a1' ? [messages.at(-1)] : messages
+  for await (const _ of call('turn.step', {}, async function* () {
+    yield { kind: 'text', index: 0, text: followUp }
+    yield { kind: 'stop', stopReason: 'end_turn' }
+  })) {}
+  await call('ui.renderAssistantMessage', { requestId: 'a2', surface: 'terminal', viewport: { isFullscreen: true }, props: { text: followUp } })
+  await tick()
+  assert.equal(requests.length, 2)
+  const secondPayload = JSON.stringify(requests[1])
+  assert.match(secondPayload, /Check localization base rates/)
+  assert.match(secondPayload, /Short progress report/)
+  assert.doesNotMatch(secondPayload, /Detailed hidden progress report|Tool output noise/)
+})
+
+test('rewind with automatic display on does not re-translate an already seen summary', async () => {
+  const { $, call, auto } = host({ displayMode: 'zh-only' })
+  const streams = []
+  $.http.stream = async function* (_, { body }) {
+    streams.push(JSON.parse(body))
+    yield { text: '{"type":"done","zh":"进度摘要"}' }
+  }
+  const kept = [{ role: 'user', handle: 'h1', text: 'First prompt' }, { role: 'assistant', handle: 'a1', text: 'Hidden detail' }]
+  $.session.messages = async () => kept
+  await call('session.start')
+  const old = { requestId: 'a1', props: { text: 'Earlier summary', isSummary: true } }
+  await call('ui.renderAssistantMessage', old)
+  await auto()
+  await call('session.load', { id: 's', messages: kept }, async () => ({ id: 's' }))
+  assert.equal(await call('ui.renderAssistantMessage', old), old)
+  await tick()
+  assert.equal(streams.length, 0)
+})
+
+test('rewind keeps the translation of a retained summary and drops the discarded one', async () => {
+  const { $, call, auto } = host({ displayMode: 'zh-only' })
+  const kept = [{ role: 'assistant', handle: 'a1', text: 'Long original' }]
+  $.session.messages = async () => kept
+  let streams = 0
+  $.http.stream = async function* () {
+    streams++
+    yield { text: '{"type":"done","zh":"摘要译文"}' }
+  }
+  const render = id => call('ui.renderAssistantMessage', { requestId: id, props: { text: 'Summary ' + id, isSummary: true } })
+  await call('session.start')
+  await auto()
+  await render('a1')
+  await render('a2')
+  await tick()
+  await call('session.load', { id: 's', messages: kept }, async () => ({ id: 's' }))
+  await call('command.run', { command: 'tr', args: 'off', origin: composer })
+  assert.equal((await render('a1')).props.text, '摘要译文')
+  assert.equal((await render('a2')).props.text, 'Summary a2')
+  assert.equal(streams, 2)
+})
+
+test('a response waiting for its first render cannot reach provider context as hidden text', async () => {
+  const { $, call, submit, requests, auto } = host()
+  const text = 'Detailed report that Claude hides'
+  $.session.messages = async ({ after }) => after ? [] : [{ role: 'assistant', uuid: 'a1', text }]
+  const outputs = []
+  $.http.stream = async function* (_, { body }) { outputs.push(body) }
+  await call('session.start')
+  await call('session.appendresponse', { uuid: 'a1', message: { role: 'assistant', content: [{ type: 'text', text }] } })
+  await submit('检查')
+  await auto()
+  await call('ui.renderAssistantMessage', { requestId: 'a1', props: { text: 'Visible summary', isSummary: true } })
+  await submit('继续')
+  const contexts = requests.filter(r => r.route === '/translate-input').map(r => r.context)
+  assert.deepEqual(contexts.map(rows => rows.map(row => row.text)), [[], ['Visible summary']])
+  assert.deepEqual(outputs, [])
+})
+
+test('manual turns use summaries and keep same-text body and summary translations distinct', async () => {
+  const { $, call } = host()
+  const rows = [
+    { role: 'user', uuid: 'u', text: 'Check' },
+    { role: 'assistant', uuid: 'a', text: 'Hidden report' },
+    { role: 'user', uuid: 'tool', text: 'Noise', toolResults: [{}] },
+    { role: 'assistant', uuid: 'b', text: 'Visible report' },
+  ]
+  $.session.messages = async ({ as }) => as === 'api' ? rows.map(({ role, text, toolResults }) => ({
+    role, content: [{ type: toolResults ? 'tool_result' : 'text', text }],
+  })) : rows
+  const logs = []
+  const sent = []
+  $.ui.log = text => logs.push(text)
+  $.http.stream = async function* (_, { body }) {
+    const req = JSON.parse(body)
+    for (const block of req.blocks ?? [req]) {
+      sent.push(block.englishText)
+      if (req.blocks) yield { text: JSON.stringify({ type: 'item', id: block.id, zh: '正文' }) + '\n' }
+    }
+    yield { text: '{"type":"done","zh":"摘要"}' }
+  }
+  await call('session.start')
+  await call('ui.renderAssistantMessage', { requestId: 'a', props: { text: 'Visible report', isSummary: true } })
+  for (const args of ['1', 'all']) {
+    await call('command.run', { command: 'tr', args, origin: composer, presentation: { isFullscreen: false } })
+  }
+  assert.deepEqual(sent, ['Visible report', 'Visible report'])
+  assert.deepEqual(logs, ['摘要\n\n---\n\n正文'])
+})
+
+test('bare /tr preserves text block boundaries after an earlier summary and waits for the latest row to render', async () => {
+  const { $, call } = host()
+  const texts = ['Earlier block', 'Latest block']
+  const rows = [{ role: 'assistant', uuid: 'a1', text: 'Hidden report' },
+    { role: 'assistant', uuid: 'a2', text: texts.join('\n') }]
+  const content = texts.map(text => ({ type: 'text', text }))
+  $.session.messages = async ({ as }) => as === 'api' ? [{ role: 'assistant', content }] : rows
+  const sent = []
+  $.http.stream = async function* (_, { body }) {
+    const req = JSON.parse(body)
+    for (const block of req.blocks ?? [req]) {
+      sent.push(block.englishText)
+      yield { text: JSON.stringify({ type: 'item', id: block.id, zh: '译文' }) + '\n' }
+    }
+    yield { text: '{"type":"done"}' }
+  }
+  await call('session.start')
+  await call('ui.renderAssistantMessage', { requestId: 'a1', props: { text: 'Short report', isSummary: true } })
+  await call('session.appendresponse', { uuid: 'a2', message: { role: 'assistant', content } })
+  const tr = () => call('command.run', { command: 'tr', args: '', origin: composer })
+  await tr()
+  await tick()
+  assert.deepEqual(sent, [])
+  await call('ui.renderAssistantMessage', { requestId: 'a2', props: { text: texts[1] } })
+  await tr()
+  await tick()
+  assert.deepEqual(sent, ['Latest block'])
 })

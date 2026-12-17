@@ -6,6 +6,7 @@ import {
   ensureConversation,
   finishRewind,
   raceWithTimeout,
+  recordSummary,
   retranslatePreview,
   showLocalText,
   startQuestionTranslation,
@@ -104,17 +105,12 @@ export function renderRewindPane($: $, ctx: TranslatorCtx, e: RenderInput<'Pane'
   ] })
 }
 
-function syncViewport(ctx: TranslatorCtx, e: { surface?: string; viewport?: { isFullscreen?: boolean } }) {
-  if (e.surface === 'terminal' && typeof e.viewport?.isFullscreen === 'boolean') ctx.knownFullscreen = e.viewport.isFullscreen
-}
-
 export function renderUserMessage(
   $: $,
   ctx: TranslatorCtx,
   e: RenderInput<'UserMessage'>,
   next: (ev: RenderInput<'UserMessage'>) => Promise<unknown>,
 ) {
-  syncViewport(ctx, e)
   const mode = ctx.options.displayMode
 
   if (e.props.task || e.props.from || !e.props.origin || !userSource(e.props.origin)) return next(e)
@@ -138,25 +134,28 @@ export async function renderAssistantMessage(
   e: RenderInput<'AssistantMessage'>,
   next: (ev: RenderInput<'AssistantMessage'>) => Promise<unknown>,
 ) {
-  syncViewport(ctx, e)
   const mode = ctx.options.displayMode
 
   const rawText = e.props.text
   if (!rawText || !rawText.trim()) return next(e)
-  if (!ctx.store.outputs.size && !ctx.store.active.size && (!ctx.autoTranslate || !ctx.liveBlockHashes.size)) {
-    return next(e)
-  }
+  const row = ctx.rowBlocks.get(e.requestId)
+  if (row) row.pending = false
+  // Progress summaries exist only in the rendered transcript, outside turn.step.
+  const newSummary = Boolean(e.props.isSummary && recordSummary(ctx, e.requestId, rawText))
+  const hasLiveOutput = ctx.autoTranslate && (newSummary || ctx.liveBlockHashes.size)
+  if (!hasLiveOutput && !ctx.store.outputs.size && !ctx.store.active.size) return next(e)
 
   const hash = hashTextCached(rawText)
   let record = ctx.store.getOutput(hash, e.props.isSummary)
 
   const isClassic = e.surface === 'terminal' && e.viewport?.isFullscreen === false
-  if (ctx.autoTranslate && ctx.liveBlockHashes.has(hash)) {
+  const live = (!row || row.epoch === ctx.outputEpoch) && (newSummary || ctx.liveBlockHashes.has(hash))
+  if (ctx.autoTranslate && (live || (isClassic && record?.status === 'pending'))) {
     const epoch = ctx.outputEpoch
     const key = outputKey(hash, e.props.isSummary)
     const job = !record
       ? translateOutputBlock($, ctx, rawText, {
-          isSummary: e.props.isSummary, classicSync: isClassic, epoch,
+          isSummary: e.props.isSummary, classicSync: isClassic,
         })
       : ctx.inFlightOutputs.get(key)
     if (isClassic && job) {
@@ -169,7 +168,7 @@ export async function renderAssistantMessage(
         })
       }
     }
-      if (!record || (isClassic && job)) record = ctx.store.getOutput(hash, e.props.isSummary)
+    if (!record || (isClassic && job)) record = ctx.store.getOutput(hash, e.props.isSummary)
   }
 
   if (!record || record.model === 'skip') return next(e)

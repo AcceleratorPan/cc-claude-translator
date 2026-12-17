@@ -138,6 +138,16 @@ test('AgyBackend runs in isolated empty sandbox, sets gemini-4-hydrogen-medium, 
     const [batch, next] = readLogs(logFile).filter(l => l.method === 'session/prompt').slice(-2)
     assert.equal(batch.params.prompt[0].text.split('Detail 7').length, 2)
     assert.doesNotMatch(next.params.prompt[0].text, /Detail |<context/)
+
+    await backend.translateOutput({ englishText: 'Progress so far', isSummary: true,
+      context: [{ role: 'user', text: 'Untranslated English prompt' }, { role: 'assistant', text: 'Progress so far' }] })
+    await backend.translateOutput({ englishText: 'Next progress update', isSummary: true,
+      context: [{ role: 'user', text: 'Untranslated English prompt' }, { role: 'assistant', text: 'Progress so far' }, { role: 'assistant', text: 'Next progress update' }] })
+    const [progress1, progress2] = readLogs(logFile).filter(l => l.method === 'session/prompt').slice(-2).map(l => l.params.prompt[0].text)
+    assert.match(progress1, /<context kind="delta">[\s\S]*Untranslated English prompt/)
+    assert.equal(progress1.split('Progress so far').length, 2)
+    assert.match(progress2, /Next progress update/)
+    assert.doesNotMatch(progress2, /Untranslated English prompt|Progress so far|<context/)
   } finally {
     await backend.close()
     if (prevScenario === undefined) delete process.env.FAKE_AGY_SCENARIO

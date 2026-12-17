@@ -103,12 +103,14 @@ Type `/tr` directly in the local interactive terminal. The command is hidden fro
 
 | Command | Effect |
 | --- | --- |
-| `/tr` | Show the alternate view for the last user turn’s replies. |
+| `/tr` | Show the latest assistant text block only, including a displayed progress summary. |
 | `/tr N` | Show the alternate view for replies in the last `N` turns, from 1 to 999. |
 | `/tr all` | Show available replies since the last compaction. |
 | `/tr rewind` | Press or hold ↑/↓ to scroll through prompts. Each prompt appears once, with a second line when the saved draft differs. Enter restores the conversation only. Press `r` for the native menu, also used for the first row. |
-| `/tr on` | Enable automatic display for new replies and questions. |
+| `/tr on` | Enable automatic display for new replies, progress summaries and questions. |
 | `/tr off` | Turn off automatic display and cancel work in progress. Completed views remain visible. |
+
+Automatic display translates replies when Claude Code renders them. When it shows only a progress summary, the plugin translates that summary instead of the hidden text.
 
 Manual display works with automatic display on or off. It retries failed replies and skips completed work. If nothing needs preparing, the command returns silently. Fullscreen updates the original replies as results arrive. The classic terminal prints the requested results together. Input processing stays enabled in both modes.
 

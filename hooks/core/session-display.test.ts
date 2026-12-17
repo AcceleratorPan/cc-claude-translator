@@ -325,6 +325,9 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
         yield { kind: 'stop', stopReason: 'end_turn', usage: null }
       })
       for await (const _ of step) {}
+      if (!appended) await handlers.get('ui.render:AssistantMessage')!.fn(host, {
+        surface: 'terminal', viewport: { isFullscreen: true }, props: { text },
+      }, async () => ({ type: 'engine', ref: 2 }))
     },
     setTranslateInput: (fn: typeof translateInputImpl) => {
       translateInputImpl = fn
@@ -640,7 +643,7 @@ test('turn.step preserves English and the translation view receives intact Markd
 
   await h.tr('on')
 
-  // turn.step forwards Claude's pure English chunks untouched and triggers async Chinese translation.
+  // turn.step forwards the text unchanged. Its first render triggers translation.
   const yielded: any[] = []
   const stepGen = h.handlers.get('turn.step')!.fn(h.host, { turnId: 't1', index: 0 }, () =>
     (async function* () {
@@ -652,6 +655,9 @@ test('turn.step preserves English and the translation view receives intact Markd
   )
   for await (const chunk of stepGen) yielded.push(chunk)
   expect(yielded.filter(c => c.kind === 'text').map(c => c.text).join('')).toBe(outputEnglish)
+  await h.handlers.get('ui.render:AssistantMessage')!.fn(h.host, {
+    surface: 'terminal', requestId: 'a1', viewport: { isFullscreen: true }, props: { text: outputEnglish },
+  }, async () => ({ type: 'engine', ref: 2 }))
   // Give microtasks a tick for the mocked async stream to settle.
   await new Promise<void>(r => setTimeout(() => r(), 10))
   expect(h.daemonRequests.find(r => r.route === '/translate-output')?.body.englishText).toBe(outputEnglish)
@@ -877,7 +883,27 @@ test('clear closes the old daemon conversation and the next input uses a new gen
   expect(h.spawnConfigs.length).toBe(1)
 })
 
-test('/tr selects prompt rounds, skips completed output, and keeps every reply display-only', async () => {
+test('bare /tr uses the rendered summary for the latest reply when automatic display is off', async () => {
+  const h = createHarness()
+  await h.start()
+  h.setMessages([
+    { role: 'user', text: 'Check the results' },
+    { role: 'assistant', text: 'A detailed report of the results.' },
+    { role: 'user', text: 'Tool result', toolResults: [{}] },
+  ])
+  await h.handlers.get('ui.render:AssistantMessage')!.fn(h.host, {
+    requestId: 'row-1', props: { text: 'Short progress report.', isSummary: true },
+  }, async (e: any) => e)
+  await h.tr('')
+  expect(h.logs).toEqual([outputZh])
+  const output = h.daemonRequests.find(req => req.route === '/translate-output')
+  expect(output?.body.englishText).toBe('Short progress report.')
+  expect(output?.body.isSummary).toBe(true)
+  await h.tr('')
+  expect(h.logs.length).toBe(1)
+})
+
+test('/tr selects the last reply, /tr N selects prompt rounds, and both skip completed output', async () => {
   const h = createHarness()
   await h.start()
   const command = h.tr
@@ -899,7 +925,9 @@ test('/tr selects prompt rounds, skips completed output, and keeps every reply d
     surface: 'terminal', viewport: { isFullscreen: false }, props: { text: 'Fourth prompt' },
   }, async (e: any) => e)
   expect(await command('')).toEqual(displayOnly)
-  expect(h.logs.at(-1)).toBe('译文 Fourth block\n\n---\n\n译文 Fifth block')
+  expect(h.logs.at(-1)).toBe('译文 Fifth block')
+  expect(await command('')).toEqual(displayOnly)
+  expect(h.logs.length).toBe(1)
   expect(await command('3')).toEqual(displayOnly)
   const recent = ['Second', 'Third', 'Fourth', 'Fifth'].map(name => '译文 ' + name + ' block').join('\n\n---\n\n')
   expect(h.logs.at(-1)).toBe(recent)
@@ -912,7 +940,7 @@ test('/tr selects prompt rounds, skips completed output, and keeps every reply d
     expect(await command(arg)).toEqual(displayOnly)
   }
   expect(h.daemonRequests.filter(req => req.route === '/translate-output-batch').map(req => req.body.blocks.length))
-    .toEqual([2, 2, 1])
+    .toEqual([1, 3, 1])
   expect(h.daemonRequests.some(req => req.route === '/cancel' && req.body.scope)).toBe(false)
   expect(h.logs.length).toBe(3)
   expect(h.toasts.includes('Automatic display is on.')).toBe(false)

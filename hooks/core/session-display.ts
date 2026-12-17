@@ -33,8 +33,7 @@ import {
   runPreviewDialog,
   showLocalText,
   StaleError,
-  enqueueOutput,
-  translateRounds,
+  translateReplies,
   prepareFeedback,
   conversationRequest,
   translateToStrictEnglish,
@@ -163,7 +162,9 @@ function setInputStatus($: $, ctx: TranslatorCtx, text?: string) {
 }
 
 function rememberRow(ctx: TranslatorCtx, uuid: string, hashes: string[] | null) {
-  ctx.rowBlocks.set(uuid, hashes)
+  ctx.rowBlocks.set(uuid, hashes && {
+    ids: hashes, pending: !ctx.summaries.has(uuid), epoch: ctx.autoTranslate ? ctx.outputEpoch : undefined,
+  })
   if (ctx.rowBlocks.size > 100) ctx.rowBlocks.delete(ctx.rowBlocks.keys().next().value!)
 }
 
@@ -173,7 +174,6 @@ const passthroughOnError = <E, R>(_$: $, e: E, next: ((ev: E) => R) & { called?:
 function trackLiveHash(ctx: TranslatorCtx, hash: string) {
   ctx.liveBlockHashes.add(hash)
   if (ctx.liveBlockHashes.size > 400) ctx.liveBlockHashes.delete(ctx.liveBlockHashes.values().next().value!)
-  return hash
 }
 
 function parseOptions(raw: Record<string, unknown> = {}): TranslatorOptions {
@@ -214,6 +214,7 @@ export const registerTranslator = (
     outputAbort: new AbortController(),
     manualReads: 0,
     rowBlocks: new Map(),
+    summaries: new Map(),
     outputPumpRunning: false,
     autoTranslate: false,
     submitChain: Promise.resolve(),
@@ -486,7 +487,8 @@ export const registerTranslator = (
           $.ui.toast('Automatic display off.', { timeoutMs: 3_000 })
         }
       } else if (!arg || arg === 'all' || (/^\d{1,3}$/.test(arg) && Number(arg) >= 1)) {
-        const text = await translateRounds($, ctx, arg === 'all' ? arg : Number(arg || 1), e.presentation?.isFullscreen !== false)
+        const selection = !arg ? 'latest' : arg === 'all' ? 'all' : Number(arg)
+        const text = await translateReplies($, ctx, selection, e.presentation?.isFullscreen !== false)
         if (text) showLocalText($, text)
       } else {
         $.ui.toast('Choose on, off, all, rewind, or a number.', { timeoutMs: 6_000 })
@@ -627,8 +629,8 @@ export const registerTranslator = (
 
   on('session.append', { door: 'response' }, ($, e, next) => {
     const trackRow = !e.agentId && Boolean(e.uuid)
-    // Classic draws stored blocks before turn.step sees the next text index.
-    const trackLive = !e.agentId && ctx.knownFullscreen === false && ctx.activeOutputStep?.epoch === ctx.outputEpoch
+    // Stored blocks can render before turn.step sees the next text index.
+    const trackLive = !e.agentId && ctx.activeOutputStep?.epoch === ctx.outputEpoch
     if (trackRow || trackLive) {
       const ids: string[] | undefined = trackRow ? [] : undefined
       for (const block of e.message.content) {
@@ -639,7 +641,7 @@ export const registerTranslator = (
         ids?.push(hash)
         if (hasText) trackLiveHash(ctx, hash)
       }
-      if (ids && ids.length > 1) rememberRow(ctx, e.uuid!, ids)
+      if (ids?.length) rememberRow(ctx, e.uuid!, ids)
     }
     return next(e)
   }).catch(passthroughOnError)
@@ -655,10 +657,8 @@ export const registerTranslator = (
       const text = textBuffers.get(idx)
       textBuffers.delete(idx)
       if (!text?.trim() || ctx.store !== store || epoch !== ctx.outputEpoch) return
-      const hash = trackLiveHash(ctx, hashTextCached(text))
-      if (ctx.knownFullscreen !== false && !store.getOutput(hash)) {
-        enqueueOutput($, ctx, text)
-      }
+      // Wait for AssistantMessage to reveal whether Claude displays this block or a summary.
+      trackLiveHash(ctx, hashTextCached(text))
     }
 
     ctx.activeOutputStep = active
