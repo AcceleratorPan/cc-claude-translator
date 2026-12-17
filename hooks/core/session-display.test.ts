@@ -890,26 +890,28 @@ test('bare /tr uses the rendered summary for the latest reply when automatic dis
     { role: 'user', text: 'Check the results' },
     { role: 'assistant', text: 'A detailed report of the results.' },
     { role: 'user', text: 'Tool result', toolResults: [{}] },
+    { role: 'assistant', text: '' },
+    { role: 'user', text: 'Another tool result', toolResults: [{}] },
+    { role: 'assistant', text: 'No response requested.' },
   ])
   await h.handlers.get('ui.render:AssistantMessage')!.fn(h.host, {
-    requestId: 'row-1', props: { text: 'Short progress report.', isSummary: true },
+    requestId: 'row-3', props: { text: 'Short progress report.', isSummary: true },
   }, async (e: any) => e)
   await h.tr('')
-  expect(h.logs).toEqual([outputZh])
-  const output = h.daemonRequests.find(req => req.route === '/translate-output')
-  expect(output?.body.englishText).toBe('Short progress report.')
-  expect(output?.body.isSummary).toBe(true)
+  expect(h.logs).toEqual(['译文 Short progress report.'])
+  const output = h.daemonRequests.find(req => req.route === '/translate-output-batch')
+  expect(output?.body.blocks.map((block: any) => block.englishText)).toEqual(['Short progress report.'])
+  expect(output?.body.blocks[0].isSummary).toBeUndefined()
   await h.tr('')
   expect(h.logs.length).toBe(1)
 })
 
-test('/tr selects the last reply, /tr N selects prompt rounds, and both skip completed output', async () => {
+test('/tr and /tr 1 select the same block, and /tr N counts blocks across prompts', async () => {
   const h = createHarness()
   await h.start()
   const command = h.tr
   const displayOnly = { isTextDisplayOnly: true }
   h.setMessages([
-    { role: 'assistant', text: 'Preamble' },
     { role: 'user', text: 'First prompt' },
     { role: 'assistant', text: 'First block' },
     { role: 'user', text: 'Second prompt' },
@@ -926,13 +928,13 @@ test('/tr selects the last reply, /tr N selects prompt rounds, and both skip com
   }, async (e: any) => e)
   expect(await command('')).toEqual(displayOnly)
   expect(h.logs.at(-1)).toBe('译文 Fifth block')
-  expect(await command('')).toEqual(displayOnly)
+  expect(await command('1')).toEqual(displayOnly)
   expect(h.logs.length).toBe(1)
   expect(await command('3')).toEqual(displayOnly)
-  const recent = ['Second', 'Third', 'Fourth', 'Fifth'].map(name => '译文 ' + name + ' block').join('\n\n---\n\n')
+  const recent = ['Third', 'Fourth', 'Fifth'].map(name => '译文 ' + name + ' block').join('\n\n---\n\n')
   expect(h.logs.at(-1)).toBe(recent)
   expect(await command('all')).toEqual(displayOnly)
-  const all = '译文 First block\n\n---\n\n' + recent
+  const all = '译文 First block\n\n---\n\n译文 Second block\n\n---\n\n' + recent
   expect(h.logs.at(-1)).toBe(all)
   expect(await command('all')).toEqual(displayOnly)
   expect(h.logs.at(-1)).toBe(all)
@@ -940,7 +942,7 @@ test('/tr selects the last reply, /tr N selects prompt rounds, and both skip com
     expect(await command(arg)).toEqual(displayOnly)
   }
   expect(h.daemonRequests.filter(req => req.route === '/translate-output-batch').map(req => req.body.blocks.length))
-    .toEqual([1, 3, 1])
+    .toEqual([1, 2, 2])
   expect(h.daemonRequests.some(req => req.route === '/cancel' && req.body.scope)).toBe(false)
   expect(h.logs.length).toBe(3)
   expect(h.toasts.includes('Automatic display is on.')).toBe(false)

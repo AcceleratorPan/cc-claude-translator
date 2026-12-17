@@ -487,7 +487,7 @@ export const registerTranslator = (
           $.ui.toast('Automatic display off.', { timeoutMs: 3_000 })
         }
       } else if (!arg || arg === 'all' || (/^\d{1,3}$/.test(arg) && Number(arg) >= 1)) {
-        const selection = !arg ? 'latest' : arg === 'all' ? 'all' : Number(arg)
+        const selection = arg === 'all' ? 'all' : Number(arg || '1')
         const text = await translateReplies($, ctx, selection, e.presentation?.isFullscreen !== false)
         if (text) showLocalText($, text)
       } else {

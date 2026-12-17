@@ -288,10 +288,7 @@ export function daemonTranslateInput(
 export function daemonTranslateOutput(
   $: $,
   daemon: DaemonState,
-  params: ConversationRequest & {
-    englishText: string
-    isSummary?: boolean
-  },
+  params: ConversationRequest & { englishText: string },
   signal: AbortSignal,
 ): Promise<TranslateOutputResponse> {
   return daemonRequestJson<TranslateOutputResponse>($, daemon, '/translate-output', { ...params, stream: false }, 180_000, signal)
@@ -342,7 +339,7 @@ async function* daemonEvents(
 export async function daemonTranslateOutputStream(
   $: $,
   daemon: DaemonState,
-  params: ConversationRequest & { englishText: string; isSummary?: boolean },
+  params: ConversationRequest & { englishText: string },
   signal: AbortSignal,
   onDelta: (chunk: string | null) => void,
 ): Promise<TranslateOutputResponse> {
@@ -356,7 +353,7 @@ export async function daemonTranslateOutputStream(
   return result
 }
 
-export type BatchBlock = { id: string; englishText: string; isSummary?: boolean }
+export type BatchBlock = { id: string; englishText: string }
 
 export async function daemonTranslateOutputBatch(
   $: $,

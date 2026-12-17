@@ -1,4 +1,4 @@
-import type { SessionMessage } from 'claude-code'
+import type { ApiMessage, SessionMessage } from 'claude-code'
 import {
   hashTextCached,
   needsOutputTranslation,
@@ -18,7 +18,7 @@ import {
   type ConversationRequest,
   type DaemonState,
 } from './daemon-client'
-import { BilingualStore, loadBilingualStore, outputKey, saveBilingualStore, scheduleSave } from './store'
+import { BilingualStore, loadBilingualStore, saveBilingualStore, scheduleSave } from './store'
 import type {
   $,
   AgyCheckpoint,
@@ -437,21 +437,20 @@ function takeGroup(queue: BatchBlock[]) {
   let count = 0
   for (const block of queue) {
     size += block.englishText.length + block.id.length + 32
-    if (count && (size > 12_000 || count === 20 || block.isSummary)) break
+    if (count && (size > 12_000 || count === 20)) break
     count++
-    if (block.isSummary) break
   }
   return queue.splice(0, count)
 }
 
-function pendingRecord(store: BilingualStore, { id: hash, englishText: english, isSummary }: BatchBlock) {
-  const attempts = store.getOutput(hash, isSummary)?.attempts
-  store.setOutput({ hash, english, isSummary, attempts, zh: '', status: 'pending', ts: Date.now() })
+function pendingRecord(store: BilingualStore, { id: hash, englishText: english }: BatchBlock) {
+  const attempts = store.getOutput(hash)?.attempts
+  store.setOutput({ hash, english, attempts, zh: '', status: 'pending', ts: Date.now() })
 }
 
-function enqueueOutput($: $, ctx: TranslatorCtx, text: string, isSummary?: boolean) {
+function enqueueOutput($: $, ctx: TranslatorCtx, text: string) {
   if (!needsOutputTranslation(text)) return
-  const block = { id: hashTextCached(text), englishText: text, isSummary }
+  const block = { id: hashTextCached(text), englishText: text }
   pendingRecord(ctx.store, block)
   ctx.outputQueue.push(block)
   if (!ctx.outputPumpRunning) void pumpOutputs($, ctx)
@@ -480,7 +479,7 @@ function scheduleRetry($: $, ctx: TranslatorCtx) {
   const timer = $.clock.after(Math.max(0, at - Date.now()), () => {
     ctx.retryTimer = undefined
     for (const record of ctx.store.active.values()) {
-      if (record.retryAt && record.retryAt <= Math.max(at, Date.now())) enqueueOutput($, ctx, record.english, record.isSummary)
+      if (record.retryAt && record.retryAt <= Math.max(at, Date.now())) enqueueOutput($, ctx, record.english)
     }
     scheduleRetry($, ctx)
   })
@@ -488,11 +487,11 @@ function scheduleRetry($: $, ctx: TranslatorCtx) {
 }
 
 export function translateOutputBlock(
-  $: $, ctx: TranslatorCtx, englishText: string, opts: { isSummary?: boolean; classicSync: boolean },
+  $: $, ctx: TranslatorCtx, englishText: string, opts: { classicSync: boolean },
 ) {
-  if (!opts.classicSync) return enqueueOutput($, ctx, englishText, opts.isSummary)
+  if (!opts.classicSync) return enqueueOutput($, ctx, englishText)
   if (!needsOutputTranslation(englishText)) return
-  return startOutputs($, ctx, [{ id: hashTextCached(englishText), englishText, isSummary: opts.isSummary }], true)
+  return startOutputs($, ctx, [{ id: hashTextCached(englishText), englishText }], true)
 }
 
 function startOutputs(
@@ -500,8 +499,8 @@ function startOutputs(
 ) {
   const { store, inFlightOutputs, outputQueue, outputAbort: { signal } } = ctx
   const queue = [...blocks]
-  const discard = ({ id, isSummary }: BatchBlock) => {
-    store.active.delete(outputKey(id, isSummary))
+  const discard = ({ id }: BatchBlock) => {
+    store.active.delete(id)
     ctx.liveBlockHashes.delete(id)
   }
   const job = (async () => {
@@ -519,7 +518,7 @@ function startOutputs(
       const group = manual ? takeGroup(queue) : queue.splice(0)
       const pending = new Map(group.map(block => [block.id, block]))
       const upcoming = outputQueue.length && snapshot.context?.length ? new Set(outputQueue.map(block => block.id)) : undefined
-      const excluded = (id: string) => inFlightOutputs.has(id) || inFlightOutputs.has(outputKey(id, true)) || Boolean(upcoming?.has(id))
+      const excluded = (id: string) => inFlightOutputs.has(id) || Boolean(upcoming?.has(id))
       const context = snapshot.context?.filter(row => row.role !== 'assistant' ||
         (!excluded(row.id!.slice(2)) && !row.blockIds?.some(excluded)))
       const request = { ...snapshot, context }
@@ -527,26 +526,25 @@ function startOutputs(
         const block = pending.get(id)
         if (signal.aborted || !block || !zh?.trim()) return
         pending.delete(id)
-        manual?.set(outputKey(id, block.isSummary), zh)
+        manual?.set(id, zh)
         store.setOutput({
-          hash: id, english: block.englishText, isSummary: block.isSummary, zh, status: 'done',
+          hash: id, english: block.englishText, zh, status: 'done',
           backend: info?.backend, model: info?.model, ts: Date.now(),
         })
         if (pending.size) invalidateThrottled($, ctx)
       }
       try {
         const first = group[0]!
-        if (group.length === 1 && (!manual || first.isSummary || first.englishText.length > 12_000)) {
-          const { id, englishText, isSummary } = first
-          const params = { ...request, englishText, isSummary }
-          const activeKey = outputKey(id, isSummary)
+        if (group.length === 1 && (!manual || first.englishText.length > 12_000)) {
+          const { id, englishText } = first
+          const params = { ...request, englishText }
           let streamed = ''
           const result = classicSync
             ? await daemonTranslateOutput($, ctx.daemon, params, signal)
             : await daemonTranslateOutputStream($, ctx.daemon, params, signal, chunk => {
                 if (signal.aborted) return
                 streamed = chunk === null ? '' : streamed + chunk
-                const rec = store.active.get(activeKey)
+                const rec = store.active.get(id)
                 if (rec) {
                   rec.zh = streamed
                   rec.status = streamed ? 'streaming' : 'pending'
@@ -579,16 +577,16 @@ function startOutputs(
         const error = displayMessage(err)
         const retryable = !manual && !global && (code === 'TRANSLATION_FAILED' || code === 'TRANSLATION_TIMEOUT')
         const now = Date.now()
-        for (const { id: hash, englishText: english, isSummary } of failed) {
-          const attempts = (store.active.get(outputKey(hash, isSummary))?.attempts ?? 0) + 1
+        for (const { id: hash, englishText: english } of failed) {
+          const attempts = (store.active.get(hash)?.attempts ?? 0) + 1
           const retryAt = retryable && attempts < 3 ? now + 30_000 : undefined
-          store.setOutput({ hash, english, isSummary, attempts, zh: '', status: 'error', error, retryAt, ts: now })
+          store.setOutput({ hash, english, attempts, zh: '', status: 'error', error, retryAt, ts: now })
         }
         if (retryable) scheduleRetry($, ctx)
         if (manual || global) $.ui.toast(error, { timeoutMs: 6_000 })
       } finally {
         if (!signal.aborted) {
-          for (const block of group) inFlightOutputs.delete(outputKey(block.id, block.isSummary))
+          for (const block of group) inFlightOutputs.delete(block.id)
           if (group.some(block => !pending.has(block.id))) scheduleSave($, store)
           $.ui.invalidate('ui.render')
         }
@@ -596,82 +594,87 @@ function startOutputs(
     }
   })().finally(() => {
     if (signal.aborted) return
-    for (const { id, isSummary } of blocks) {
-      const key = outputKey(id, isSummary)
-      if (inFlightOutputs.get(key) === job) inFlightOutputs.delete(key)
+    for (const { id } of blocks) {
+      if (inFlightOutputs.get(id) === job) inFlightOutputs.delete(id)
     }
     if (!inFlightOutputs.size) updateTranslationStatus($, ctx)
   })
   for (const block of blocks) {
-    if (store.getOutput(block.id, block.isSummary)?.status !== 'pending') pendingRecord(store, block)
-    inFlightOutputs.set(outputKey(block.id, block.isSummary), job)
+    if (store.getOutput(block.id)?.status !== 'pending') pendingRecord(store, block)
+    inFlightOutputs.set(block.id, job)
   }
   updateTranslationStatus($, ctx)
   return job
 }
 
-type Reply = Pick<BatchBlock, 'englishText' | 'isSummary'>
-type Selection = number | 'all' | 'latest'
+type Selection = number | 'all'
 
 async function readReplies($: $, ctx: TranslatorCtx, count: Selection, current: () => boolean) {
-  const last = count === 'all' ? 4096 : count === 'latest' ? 40 : Math.min(4096, count * 40)
+  let last = count === 'all' ? 4096 : Math.min(4096, count * 40)
   // Only transcript rows carry the IDs of rendered summaries. API rows preserve text block boundaries.
   const needIds = ctx.summaries.size || [...ctx.rowBlocks.values()].some(row => row?.pending)
-  const transcript = needIds ? await $.session.messages({ last }) : undefined
-  if (!current()) return
-  const rows = Array.isArray(transcript) ? transcript : await $.session.messages({ as: 'api', last })
-  if (!current()) return
 
-  function collect(source: typeof rows) {
-    const rounds: Reply[][] = count === 'latest' ? [[]] : []
+  type Reply = { text: string; joined: boolean }
+  function collect(source: SessionMessage[] | ApiMessage[]) {
+    const replies: Reply[] = []
+    function add(text: string, joined = false) {
+      // Claude adds this placeholder when resuming an interrupted tool sequence.
+      if (text.trim() && text !== 'No response requested.') replies.push({ text, joined })
+    }
     for (const row of source) {
-      if (row.role === 'user') {
-        if (count === 'latest') continue
-        const prompt = 'content' in row
-          ? !row.content.some(b => b.type === 'tool_result') &&
-            row.content.some(b => b.type === 'text' && typeof b.text === 'string' && b.text.trim())
-          : hasContextText(row)
-        if (prompt) rounds.push([])
-        continue
-      }
-      const round = rounds.at(-1)
-      if (!round) continue
+      if (row.role !== 'assistant') continue
       if ('content' in row) {
         for (const block of row.content) {
-          if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
-            round.push({ englishText: block.text })
-          }
+          if (block.type === 'text' && typeof block.text === 'string') add(block.text)
         }
-      } else if (row.text.trim()) {
+      } else {
         const id = row.uuid ?? row.handle
         if (id && ctx.rowBlocks.get(id)?.pending) {
-          if (count === 'latest') round.length = 0
+          if (count === 1) replies.length = 0
           continue
         }
         const summary = id && ctx.summaries.get(id)
-        round.push(summary ? { englishText: summary, isSummary: true } : { englishText: row.text })
+        add(summary || row.text, !summary)
       }
     }
-    return rounds
+    return replies
   }
 
-  let rounds = collect(rows)
-  let joined = Array.isArray(transcript)
-  const incomplete = count === 'latest' ? !rounds[0]?.length : count === 'all' || rounds.length < count
-  if (rows.length >= last && incomplete) {
+  let replies: Reply[]
+  while (true) {
+    const transcript = needIds ? await $.session.messages({ last }) : undefined
+    if (!current()) return
+    const rows = Array.isArray(transcript) ? transcript : await $.session.messages({ as: 'api', last })
+    if (!current()) return
+    replies = collect(rows)
+    const incomplete = count === 'all' || replies.length < count
+    if (rows.length < last || !incomplete) break
+    if (last < 4096) {
+      last = 4096
+      continue
+    }
+
     const all = await $.session.messages({ id: ctx.conversationId })
     if (!current()) return
     if (Array.isArray(all)) {
-      rounds = collect(all)
-      joined = true
+      // Reads by conversation ID only return handles. Restore UUIDs on the shared suffix.
+      if (Array.isArray(transcript)) {
+        for (let i = 1; i <= transcript.length; i++) {
+          const row = all.at(-i)
+          const recent = transcript.at(-i)!
+          if (!row || row.role !== recent.role || row.text !== recent.text) break
+          if (recent.uuid) row.uuid = recent.uuid
+        }
+      }
+      replies = collect(all)
     } else {
       $.ui.toast('Only the most recent ' + rows.length + ' messages are available.', { timeoutMs: 4_000 })
     }
+    break
   }
-  const replies = count === 'latest' ? rounds[0]!.slice(-1)
-    : (count === 'all' ? rounds : rounds.slice(-count)).flat()
+  if (count !== 'all') replies = replies.slice(-count)
   // A transcript row can join multiple blocks that the UI translates separately.
-  if (joined && replies.some(r => !r.isSummary && r.englishText.includes('\n'))) {
+  if (replies.some(r => r.joined && r.text.includes('\n'))) {
     const api = await $.session.messages({ as: 'api', last })
     const split = new Map<string, string[]>()
     for (const row of api) {
@@ -679,13 +682,10 @@ async function readReplies($: $, ctx: TranslatorCtx, count: Selection, current: 
       const texts = row.content.flatMap(b => b.type === 'text' && typeof b.text === 'string' ? [b.text] : [])
       if (texts.length > 1) split.set(texts.join('\n'), texts.filter(text => text.trim()))
     }
-    const blocks = replies.flatMap(reply => {
-      const texts = !reply.isSummary && split.get(reply.englishText)
-      return texts ? texts.map(englishText => ({ englishText })) : [reply]
-    })
-    return count === 'latest' ? blocks.slice(-1) : blocks
+    const blocks = replies.flatMap(({ text, joined }) => joined ? split.get(text) ?? [text] : [text])
+    return count === 'all' ? blocks : blocks.slice(-count)
   }
-  return replies
+  return replies.map(reply => reply.text)
 }
 
 export async function translateReplies($: $, ctx: TranslatorCtx, count: Selection, fullscreen: boolean) {
@@ -697,8 +697,8 @@ export async function translateReplies($: $, ctx: TranslatorCtx, count: Selectio
   try {
     const replies = await readReplies($, ctx, count, current)
     if (!current() || !replies) return
-    for (const reply of replies) {
-      if (needsOutputTranslation(reply.englishText)) selected.push({ id: hashTextCached(reply.englishText), ...reply })
+    for (const englishText of replies) {
+      if (needsOutputTranslation(englishText)) selected.push({ id: hashTextCached(englishText), englishText })
     }
   } finally {
     if (current()) ctx.manualReads--
@@ -707,12 +707,11 @@ export async function translateReplies($: $, ctx: TranslatorCtx, count: Selectio
   const translated = new Map<string, string>()
   const jobs = new Set<Promise<void>>()
   for (const block of selected) {
-    const cached = store.getOutput(block.id, block.isSummary)
-    const key = outputKey(block.id, block.isSummary)
-    const running = inFlightOutputs.get(key)
-    if (cached?.status === 'done') translated.set(key, cached.zh)
+    const cached = store.getOutput(block.id)
+    const running = inFlightOutputs.get(block.id)
+    if (cached?.status === 'done') translated.set(block.id, cached.zh)
     else if (running) jobs.add(running)
-    else if (!cached || cached.status === 'error') pending.set(key, block)
+    else if (!cached || cached.status === 'error') pending.set(block.id, block)
   }
   if (pending.size) jobs.add(startOutputs($, ctx, [...pending.values()], false, translated))
   if (!jobs.size) return
@@ -722,7 +721,7 @@ export async function translateReplies($: $, ctx: TranslatorCtx, count: Selectio
     return
   }
   await Promise.all(jobs)
-  if (current()) return selected.flatMap(({ id, isSummary }) => translated.get(outputKey(id, isSummary)) || store.getOutput(id, isSummary)?.zh || []).join('\n\n---\n\n')
+  if (current()) return selected.flatMap(({ id }) => translated.get(id) || store.getOutput(id)?.zh || []).join('\n\n---\n\n')
 }
 
 export function startQuestionTranslation($: $, ctx: TranslatorCtx, key: string, questions: { options?: unknown[] }[], instance: string) {

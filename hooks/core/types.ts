@@ -46,7 +46,6 @@ export type OutputRecord = {
   error?: string
   retryAt?: number
   attempts?: number
-  isSummary?: boolean
   backend?: BackendName | 'local'
   model?: string
   ts: number

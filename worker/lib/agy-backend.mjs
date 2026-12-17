@@ -139,7 +139,7 @@ export class AgyBackend {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,
           },
-          clientInfo: { name: 'session-display', version: '0.3.1' },
+          clientInfo: { name: 'session-display', version: '0.3.4' },
         },
         30_000,
       )

@@ -2,10 +2,6 @@ import type { SessionMessage } from 'claude-code'
 import { hashTextCached } from './text-guard'
 import type { $, ContextEntry, OutputRecord, PromptRecord, QuestionRecord } from './types'
 
-export function outputKey(hash: string, isSummary?: boolean) {
-  return isSummary ? 's:' + hash : hash
-}
-
 export function questionKey(questions: unknown[]) {
   return hashTextCached(`multiline:${JSON.stringify(questions)}`)
 }
@@ -94,14 +90,13 @@ export class BilingualStore {
     return (uuid ? this.inputs.get(uuid) : undefined) ?? this.inputs.get(hashTextCached(englishText))
   }
 
-  getOutput(hash: string, isSummary?: boolean) {
-    const key = outputKey(hash, isSummary)
-    return this.active.get(key) ?? this.outputs.get(key)
+  getOutput(hash: string) {
+    return this.active.get(hash) ?? this.outputs.get(hash)
   }
 
   setOutput(record: OutputRecord) {
     if (record.model === 'skip') return
-    const key = outputKey(record.hash, record.isSummary)
+    const key = record.hash
     if (record.status !== 'done') {
       this.active.set(key, record)
       return
@@ -146,7 +141,7 @@ export class BilingualStore {
       if (!kept) this.inputs.delete(key)
     }
     for (const [key, record] of this.outputs) {
-      if (liveAssistantHashes.has(record.hash) || (record.isSummary && summaryHashes?.has(record.hash))) continue
+      if (liveAssistantHashes.has(record.hash) || summaryHashes?.has(record.hash)) continue
       // SessionMessage joins text blocks, but each block has its own translation.
       const block = '\n' + record.english + '\n'
       if (!multiline.some(text => text.includes(block))) this.outputs.delete(key)
@@ -181,7 +176,7 @@ export class BilingualStore {
       }
     }
     merge(this.inputs, data.inputs, inputKey)
-    merge(this.outputs, data.outputs, rec => outputKey(rec.hash, rec.isSummary))
+    merge(this.outputs, data.outputs)
     merge(this.questions, data.questions)
     trimMap(this.inputs, MAX_RECORDS)
     trimMap(this.outputs, MAX_RECORDS)

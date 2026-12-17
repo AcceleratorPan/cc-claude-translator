@@ -13,7 +13,7 @@ import {
   translateOutputBlock,
   type TranslatorCtx,
 } from './engine'
-import { outputKey, questionKey } from './store'
+import { questionKey } from './store'
 import type { $, QuestionRecord } from './types'
 
 function clipLine(text: string, max = 90): string {
@@ -140,35 +140,32 @@ export async function renderAssistantMessage(
   if (!rawText || !rawText.trim()) return next(e)
   const row = ctx.rowBlocks.get(e.requestId)
   if (row) row.pending = false
-  // Progress summaries exist only in the rendered transcript, outside turn.step.
+  // Narration is stored as thinking. Only the rendered AssistantMessage supplies its visible text.
   const newSummary = Boolean(e.props.isSummary && recordSummary(ctx, e.requestId, rawText))
   const hasLiveOutput = ctx.autoTranslate && (newSummary || ctx.liveBlockHashes.size)
   if (!hasLiveOutput && !ctx.store.outputs.size && !ctx.store.active.size) return next(e)
 
   const hash = hashTextCached(rawText)
-  let record = ctx.store.getOutput(hash, e.props.isSummary)
+  let record = ctx.store.getOutput(hash)
 
   const isClassic = e.surface === 'terminal' && e.viewport?.isFullscreen === false
   const live = (!row || row.epoch === ctx.outputEpoch) && (newSummary || ctx.liveBlockHashes.has(hash))
   if (ctx.autoTranslate && (live || (isClassic && record?.status === 'pending'))) {
     const epoch = ctx.outputEpoch
-    const key = outputKey(hash, e.props.isSummary)
     const job = !record
-      ? translateOutputBlock($, ctx, rawText, {
-          isSummary: e.props.isSummary, classicSync: isClassic,
-        })
-      : ctx.inFlightOutputs.get(key)
+      ? translateOutputBlock($, ctx, rawText, { classicSync: isClassic })
+      : ctx.inFlightOutputs.get(hash)
     if (isClassic && job) {
       await raceWithTimeout($, job, 20_000)
       // Classic cannot redraw a row after its render deadline. Only the starting render prints late results.
-      if (!record && ctx.inFlightOutputs.get(key) === job) {
+      if (!record && ctx.inFlightOutputs.get(hash) === job) {
         void job.then(() => {
-          const result = ctx.store.getOutput(hash, e.props.isSummary)
+          const result = ctx.store.getOutput(hash)
           if (ctx.outputEpoch === epoch && result?.status === 'done') showLocalText($, result.zh)
         })
       }
     }
-    if (!record || (isClassic && job)) record = ctx.store.getOutput(hash, e.props.isSummary)
+    if (!record || (isClassic && job)) record = ctx.store.getOutput(hash)
   }
 
   if (!record || record.model === 'skip') return next(e)

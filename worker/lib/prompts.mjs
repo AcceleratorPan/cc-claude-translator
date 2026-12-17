@@ -128,12 +128,10 @@ export function buildRedlineRejectionPrompt({ analysis, attempt, maxRetries = MA
   ].filter(Boolean).join('\n'))
 }
 
-export function buildOutputTranslatePrompt({ englishText, isSummary = false, format = 'tags', nonce = makeNonce() }) {
+export function buildOutputTranslatePrompt({ englishText, format = 'tags', nonce = makeNonce() }) {
   return task(nonce, [
     '[TASK: OUTPUT_TRANSLATE]',
-    isSummary
-      ? 'The text below is a summary from Claude Code. Render it as a concise Chinese summary that keeps every key fact and the Markdown structure.'
-      : 'Render the reply from Claude below in Chinese for the developer, keeping its Markdown structure intact.',
+    'Render the reply from Claude below in Chinese for the developer, keeping its Markdown structure intact.',
     format === 'plain'
       ? 'Return only the Chinese Markdown, with no preamble.'
       : `Reply with exactly <zh_${nonce}>the Chinese Markdown</zh_${nonce}> and nothing else.`,

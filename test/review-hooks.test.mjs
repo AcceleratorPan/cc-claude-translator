@@ -77,12 +77,12 @@ test('restored opening needs only 32 messages and sparse rounds use the session 
   const reads = []
   $.session.messages = async ({ last, id }) => {
     reads.push(last ?? id)
-    return last === 80 ? Array(80).fill({ role: 'assistant', content: [] }) : []
+    return last === 80 || last === 4096 ? Array(last).fill({ role: 'assistant', content: [] }) : []
   }
   await call('session.start')
   await submit('继续')
   await call('command.run', { command: 'tr', args: '2', origin: composer })
-  assert.deepEqual(reads, [32, 80, 's'])
+  assert.deepEqual(reads, [32, 80, 4096, 's'])
 })
 
 async function step(call, texts, { render = true } = {}) {
@@ -494,17 +494,17 @@ test('display off invalidates a manual read, and manual display batches API text
     for (const { id, englishText } of blocks) yield { text: JSON.stringify({ type: 'item', id, zh: '译' + englishText }) + '\n' }
     yield { text: '{"type":"done"}' }
   }
-  const old = manual('1')
+  const old = manual('23')
   await manual('off')
   reading.resolve(rows)
   await old
   assert.deepEqual(streamSizes, [])
-  await manual('1')
+  await manual('23')
   await tick()
   assert.deepEqual(streamSizes, [20, 2])
   assert.equal((await call('ui.renderAssistantMessage', { props: { text: texts[1] } })).props.text, '译Block 1')
   const summary = { props: { text: texts[1], isSummary: true } }
-  assert.equal(await call('ui.renderAssistantMessage', summary), summary)
+  assert.equal((await call('ui.renderAssistantMessage', summary)).props.text, '译Block 1')
 })
 
 test('a classic timeout prints the eventual result once and ignores non-user lookalikes', async () => {
@@ -1082,7 +1082,7 @@ test('config.set flushes dirty store and clears status without shutting down dae
   assert.ok(!requests.some(r => r.route === '/shutdown'))
 })
 
-test('fullscreen captures summary text outside the reply stream and keeps it separate from the body', async () => {
+test('fullscreen captures summary text outside the reply stream and shares its translation with identical body text', async () => {
   const { $, call, auto } = host({ displayMode: 'zh-only' })
   const requests = []
   $.ui.resolve = () => ({ Box: props => props, Text: props => props })
@@ -1097,12 +1097,17 @@ test('fullscreen captures summary text outside the reply stream and keeps it sep
   assert.equal(await call('ui.renderAssistantMessage', old), old)
   const text = 'New progress summary'
   const row = { requestId: 'new', props: { text, isSummary: true } }
+  await call('session.appendresponse', { uuid: 'new', message: {
+    role: 'assistant', content: [{ type: 'thinking', thinking: text }],
+  } })
+  assert.deepEqual(requests, [])
   await call('ui.renderAssistantMessage', row)
   await tick()
   assert.equal((await call('ui.renderAssistantMessage', row)).props.text, '进度摘要')
-  assert.deepEqual(requests.map(r => [r.englishText, r.isSummary]), [[text, true]])
+  assert.deepEqual(requests.map(r => r.englishText), [text])
+  assert.equal('isSummary' in requests[0], false)
   const body = { props: { text } }
-  assert.equal(await call('ui.renderAssistantMessage', body), body)
+  assert.equal((await call('ui.renderAssistantMessage', body)).props.text, '进度摘要')
 })
 
 test('bare /tr selects only the last text block and skips trailing tool traffic', async () => {
@@ -1256,36 +1261,81 @@ test('a response waiting for its first render cannot reach provider context as h
   assert.deepEqual(outputs, [])
 })
 
-test('manual turns use summaries and keep same-text body and summary translations distinct', async () => {
-  const { $, call } = host()
-  const rows = [
-    { role: 'user', uuid: 'u', text: 'Check' },
-    { role: 'assistant', uuid: 'a', text: 'Hidden report' },
-    { role: 'user', uuid: 'tool', text: 'Noise', toolResults: [{}] },
-    { role: 'assistant', uuid: 'b', text: 'Visible report' },
-  ]
-  $.session.messages = async ({ as }) => as === 'api' ? rows.map(({ role, text, toolResults }) => ({
-    role, content: [{ type: toolResults ? 'tool_result' : 'text', text }],
-  })) : rows
-  const logs = []
-  const sent = []
-  $.ui.log = text => logs.push(text)
-  $.http.stream = async function* (_, { body }) {
-    const req = JSON.parse(body)
-    for (const block of req.blocks ?? [req]) {
-      sent.push(block.englishText)
-      if (req.blocks) yield { text: JSON.stringify({ type: 'item', id: block.id, zh: '正文' }) + '\n' }
+for (const [args, expected] of [
+  ['', ['Summary C']],
+  ['1', ['Summary C']],
+  ['2', ['Summary B', 'Summary C']],
+  ['3', ['Body A', 'Summary B', 'Summary C']],
+  ['all', ['Summary B', 'Body A', 'Summary B', 'Summary C']],
+]) {
+  test(('/tr ' + args).trim() + ' counts visible blocks before deduplication', async () => {
+    const { $, call } = host()
+    const rows = [
+      { role: 'user', uuid: 'u', text: 'Check' },
+      { role: 'assistant', uuid: 'previous', text: 'Summary B' },
+      { role: 'user', uuid: 'next', text: 'Continue' },
+      { role: 'assistant', uuid: 'a', text: 'Body A' },
+      { role: 'user', uuid: 'tool', text: 'Noise', toolResults: [{}] },
+      { role: 'assistant', uuid: 'b', text: '' },
+      { role: 'assistant', uuid: 'c', text: '' },
+    ]
+    $.session.messages = async () => rows
+    const logs = []
+    const sent = []
+    $.ui.log = text => logs.push(text)
+    $.http.stream = async function* (url, { body }) {
+      const { blocks } = JSON.parse(body)
+      sent.push([new URL(url).pathname, blocks.map(block => block.englishText)])
+      for (const { id, englishText } of blocks) {
+        yield { text: JSON.stringify({ type: 'item', id, zh: '译' + englishText }) + '\n' }
+      }
+      yield { text: '{"type":"done"}' }
     }
-    yield { text: '{"type":"done","zh":"摘要"}' }
-  }
-  await call('session.start')
-  await call('ui.renderAssistantMessage', { requestId: 'a', props: { text: 'Visible report', isSummary: true } })
-  for (const args of ['1', 'all']) {
+    await call('session.start')
+    await call('ui.renderAssistantMessage', { requestId: 'b', props: { text: 'Summary B', isSummary: true } })
+    await call('ui.renderAssistantMessage', { requestId: 'c', props: { text: 'Summary C', isSummary: true } })
     await call('command.run', { command: 'tr', args, origin: composer, presentation: { isFullscreen: false } })
-  }
-  assert.deepEqual(sent, ['Visible report', 'Visible report'])
-  assert.deepEqual(logs, ['摘要\n\n---\n\n正文'])
-})
+    assert.deepEqual(sent, [['/translate-output-batch', [...new Set(expected)]]])
+    assert.deepEqual(logs, [expected.map(text => '译' + text).join('\n\n---\n\n')])
+  })
+}
+
+for (const [scenario, tools, text, reads] of [
+  ['expands a tool-heavy turn', 80, 'Hidden report', [{ last: 80 }, { last: 4096 }]],
+  ['restores summary UUIDs after a full history read', 4096, 'Hidden report', [{ last: 80 }, { last: 4096 }, { id: 's' }]],
+  ['includes a summary on an empty row', 0, '', [{ last: 80 }]],
+]) {
+  test('/tr 2 ' + scenario, async () => {
+    const { $, call } = host()
+    const rows = [
+      { role: 'user', uuid: 'u', text: 'Check' },
+      ...Array.from({ length: tools }, (_, i) => ({ role: 'user', uuid: 't' + i, text: 'Noise', toolResults: [{}] })),
+      { role: 'assistant', uuid: 'a', text },
+    ]
+    const calls = []
+    $.session.messages = async args => {
+      calls.push(args)
+      if (args.id) return rows.map(({ uuid, ...row }) => ({ ...row, handle: 'handle-' + uuid }))
+      return rows.slice(-args.last)
+    }
+    const sent = []
+    $.http.stream = async function* (_, { body }) {
+      const { blocks } = JSON.parse(body)
+      for (const { id, englishText } of blocks) {
+        sent.push(englishText)
+        yield { text: JSON.stringify({ type: 'item', id, zh: '摘要' }) + '\n' }
+      }
+      yield { text: '{"type":"done"}' }
+    }
+    await call('session.start')
+    await call('ui.renderAssistantMessage', { requestId: 'a', props: { text: 'Visible report', isSummary: true } })
+    $.ui.log = text => assert.equal(text, '摘要')
+    calls.length = 0
+    await call('command.run', { command: 'tr', args: '2', origin: composer, presentation: { isFullscreen: false } })
+    assert.deepEqual(calls.slice(0, reads.length), reads)
+    assert.deepEqual(sent, ['Visible report'])
+  })
+}
 
 test('bare /tr preserves text block boundaries after an earlier summary and waits for the latest row to render', async () => {
   const { $, call } = host()

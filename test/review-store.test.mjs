@@ -117,18 +117,20 @@ test('pending views cannot evict completed views or dirty the snapshot', () => {
   assert.equal(store.dirty, false)
 })
 
-test('summary and body views remain independent during translation, restore and rewind', async () => {
-  const { hashText } = await import('../hooks/core/text-guard.ts')
-  const hash = hashText('same')
+test('legacy summary and body records share a hash during restore and rewind', () => {
   const store = new BilingualStore()
-  store.setOutput({ hash, status: 'done', zh: '正文' })
-  store.setOutput({ hash, status: 'pending', isSummary: true })
-  assert.equal(store.getOutput(hash).zh, '正文')
-  assert.equal(store.getOutput(hash, true).status, 'pending')
-  store.setOutput({ hash, status: 'done', isSummary: true, zh: '摘要' })
-  const restored = new BilingualStore()
-  restored.hydrate(store.serialize())
-  restored.pruneToMessages([{ role: 'assistant', text: 'same' }])
-  assert.equal(restored.getOutput(hash).zh, '正文')
-  assert.equal(restored.getOutput(hash, true).zh, '摘要')
+  const hash = 'same'
+  store.hydrate({ version: 2, outputs: [
+    { hash, status: 'done', zh: '正文' },
+    { hash, status: 'done', isSummary: true, zh: '摘要' },
+  ] })
+  assert.equal(store.outputs.size, 1)
+  assert.equal(store.getOutput(hash).zh, '摘要')
+  store.setOutput({ hash, status: 'pending' })
+  assert.equal(store.getOutput(hash).status, 'pending')
+  store.setOutput({ hash, status: 'done', zh: '译文' })
+  store.pruneToMessages([], new Set([hash]))
+  assert.equal(store.getOutput(hash).zh, '译文')
+  store.pruneToMessages([])
+  assert.equal(store.getOutput(hash), undefined)
 })
