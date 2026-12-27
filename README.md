@@ -103,8 +103,9 @@ Type `/tr` directly in the local interactive terminal. The command is hidden fro
 
 | Command | Effect |
 | --- | --- |
-| `/tr` or `/tr 1` | Show the latest visible assistant text block. |
+| `/tr`, `/tr 1`, or `/tr -1` | Show the latest visible assistant text block. |
 | `/tr N` | Show the last `N` visible assistant text blocks (1–999). Each progress summary counts as one block. |
+| `/tr -N` | Show only the `N`th visible assistant text block from the end (1–999). If fewer than `N` blocks are available, nothing happens. |
 | `/tr all` | Show available replies and displayed progress summaries since the last compaction. |
 | `/tr rewind` | Press or hold ↑/↓ to scroll through prompts. Each prompt appears once, with a second line when the saved draft differs. Enter restores the conversation only. Press `r` for the native menu, also used for the first row. |
 | `/tr on` | Enable automatic display for new replies, progress summaries and questions. |

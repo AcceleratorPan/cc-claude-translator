@@ -1264,6 +1264,10 @@ test('a response waiting for its first render cannot reach provider context as h
 for (const [args, expected] of [
   ['', ['Summary C']],
   ['1', ['Summary C']],
+  ['-1', ['Summary C']],
+  ['-2', ['Summary B']],
+  ['-3', ['Body A']],
+  ['-4', ['Summary B']],
   ['2', ['Summary B', 'Summary C']],
   ['3', ['Body A', 'Summary B', 'Summary C']],
   ['all', ['Summary B', 'Body A', 'Summary B', 'Summary C']],
@@ -1337,7 +1341,7 @@ for (const [scenario, tools, text, reads] of [
   })
 }
 
-test('bare /tr preserves text block boundaries after an earlier summary and waits for the latest row to render', async () => {
+test('/tr and /tr -N preserve text block boundaries after an earlier summary and wait for the latest row to render', async () => {
   const { $, call } = host()
   const texts = ['Earlier block', 'Latest block']
   const rows = [{ role: 'assistant', uuid: 'a1', text: 'Hidden report' },
@@ -1356,12 +1360,17 @@ test('bare /tr preserves text block boundaries after an earlier summary and wait
   await call('session.start')
   await call('ui.renderAssistantMessage', { requestId: 'a1', props: { text: 'Short report', isSummary: true } })
   await call('session.appendresponse', { uuid: 'a2', message: { role: 'assistant', content } })
-  const tr = () => call('command.run', { command: 'tr', args: '', origin: composer })
+  const tr = (args = '') => call('command.run', { command: 'tr', args, origin: composer })
   await tr()
+  await tr('-1')
   await tick()
   assert.deepEqual(sent, [])
   await call('ui.renderAssistantMessage', { requestId: 'a2', props: { text: texts[1] } })
+  await tr('-4')
   await tr()
   await tick()
   assert.deepEqual(sent, ['Latest block'])
+  await tr('-2')
+  await tick()
+  assert.deepEqual(sent, ['Latest block', 'Earlier block'])
 })

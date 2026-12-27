@@ -688,17 +688,19 @@ async function readReplies($: $, ctx: TranslatorCtx, count: Selection, current: 
   return replies.map(reply => reply.text)
 }
 
-export async function translateReplies($: $, ctx: TranslatorCtx, count: Selection, fullscreen: boolean) {
+export async function translateReplies($: $, ctx: TranslatorCtx, selection: Selection, fullscreen: boolean) {
   await ensureConversation($, ctx)
   const { store, outputEpoch: epoch, inFlightOutputs } = ctx
   const current = () => epoch === ctx.outputEpoch
   ctx.manualReads++
   const selected: BatchBlock[] = []
   try {
-    const replies = await readReplies($, ctx, count, current)
+    const single = selection !== 'all' && selection < 0
+    const replies = await readReplies($, ctx, single ? -selection : selection, current)
     if (!current() || !replies) return
-    for (const englishText of replies) {
-      if (needsOutputTranslation(englishText)) selected.push({ id: hashTextCached(englishText), englishText })
+    const targets = single ? [replies.at(selection)] : replies
+    for (const englishText of targets) {
+      if (englishText && needsOutputTranslation(englishText)) selected.push({ id: hashTextCached(englishText), englishText })
     }
   } finally {
     if (current()) ctx.manualReads--
