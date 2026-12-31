@@ -17,6 +17,8 @@ test('hook and daemon mask the same code and check the same prose and paths', ()
     ['check `中`', false],
     ['```js\n// 注释\n```\nok', false],
     ['~~~js\n// 注释\n~~~\nok', false],
+    ['Use `甲`\n~~~js\n// `嵌套`\n~~~\nthen `乙`', false],
+    ['```ts\n// `片段`\n```\n中文 outside `代码`', true],
     ['```\n中文', true],
     ['Fix，keep `a，b`', true],
     ['Keep `"标题"` as is', false],
@@ -32,9 +34,9 @@ test('hook and daemon mask the same code and check the same prose and paths', ()
     for (const side of [hook, worker]) {
       assert.equal(side.maskCodeForGuard(text).length, text.length)
       assert.equal(side.restrictedInput(text), restricted, text)
-      assert.equal(!!side.findForbiddenChinese(text).length, restricted, text)
-      assert.equal(!!side.findForbiddenChinese(text, 8, { skipCode: false }).length, side.containsForbiddenChinese(text))
     }
+    assert.equal(worker.analyzeForbiddenChinese(text).totalCount > 0, restricted, text)
+    assert.equal(worker.analyzeForbiddenChinese(text, { skipCode: false }).totalCount > 0, hook.containsForbiddenChinese(text))
   }
   assert.equal(assertZeroChineseOrThrow('Keep `"标题"` as is'), 'Keep `"标题"` as is')
 })

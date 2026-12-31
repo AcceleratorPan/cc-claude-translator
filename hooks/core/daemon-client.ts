@@ -11,34 +11,23 @@ import type {
   TranslatorOptions,
 } from './types'
 
-export type TranslateInputResponse = {
+type TranslationResponse = {
   ok: true
+  backend: BackendName
+  model: string
+  latencyMs?: number
+  failover?: FailoverInfo | null
+}
+
+export type TranslateInputResponse = TranslationResponse & {
   agyCheckpoint?: AgyCheckpoint
   action: 'translated' | 'polished' | 'unchanged'
   english: string
   notes: string
-  backend: BackendName
-  model: string
-  latencyMs?: number
-  failover?: FailoverInfo | null
 }
 
-export type TranslateOutputResponse = {
-  ok: true
-  zh: string
-  backend: BackendName
-  model: string
-  latencyMs?: number
-  failover?: FailoverInfo | null
-}
-
-export type TranslateQuestionsResponse = {
-  ok: true
-  items: TranslatedQuestionItem[]
-  backend: BackendName
-  model: string
-  failover?: FailoverInfo | null
-}
+export type TranslateOutputResponse = TranslationResponse & { zh: string }
+export type TranslateQuestionsResponse = TranslationResponse & { items: TranslatedQuestionItem[] }
 
 export class DaemonRequestError extends Error {
   readonly status: number
@@ -281,7 +270,7 @@ export function daemonTranslateInput(
   },
   remaining: number | undefined,
   signal: AbortSignal,
-): Promise<TranslateInputResponse> {
+) {
   return daemonRequestJson<TranslateInputResponse>($, daemon, '/translate-input', params, remaining, signal)
 }
 
@@ -290,7 +279,7 @@ export function daemonTranslateOutput(
   daemon: DaemonState,
   params: ConversationRequest & { englishText: string },
   signal: AbortSignal,
-): Promise<TranslateOutputResponse> {
+) {
   return daemonRequestJson<TranslateOutputResponse>($, daemon, '/translate-output', { ...params, stream: false }, 180_000, signal)
 }
 
@@ -379,7 +368,7 @@ export function daemonTranslateQuestions(
   daemon: DaemonState,
   params: ConversationRequest & { questions: unknown[] },
   signal: AbortSignal,
-): Promise<TranslateQuestionsResponse> {
+) {
   return daemonRequestJson<TranslateQuestionsResponse>($, daemon, '/translate-questions', params, 45_000, signal)
 }
 

@@ -249,27 +249,6 @@ export function restrictedInput(text) {
   return masked === text || containsForbiddenChinese(masked)
 }
 
-export function findForbiddenChinese(text, limit = 8, { skipCode = true } = {}) {
-  if (!containsForbiddenChinese(text)) return []
-  const matches = []
-  const target = skipCode ? maskCodeForGuard(text) : text
-  FORBIDDEN_CHINESE_GLOBAL_RE.lastIndex = 0
-  let m
-  while ((m = FORBIDDEN_CHINESE_GLOBAL_RE.exec(target)) !== null) {
-    const ch = m[0]
-    matches.push({
-      char: ch,
-      codePoint: formatCodePoint(ch),
-      index: m.index,
-      category: classifyForbiddenChar(ch),
-      asciiHint: getAsciiHint(ch),
-      snippet: makeSnippet(text, m.index, m.index + ch.length),
-    })
-    if (matches.length >= limit) break
-  }
-  return matches
-}
-
 /**
  * Full diagnostic scan of forbidden Chinese / fullwidth / CJK Unicode characters:
  * returns exact counts, deduplicated codepoint inventory, and grouped contiguous spans

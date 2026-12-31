@@ -25,6 +25,7 @@ import type {
   BackendName,
   ContextEntry,
   InputKind,
+  PreparedPrompt,
   PreviewSession,
   TranslatorOptions,
 } from './types'
@@ -52,6 +53,9 @@ export type TranslatorCtx = {
   retryTimer?: { cancel: () => void; at: number }
   rowBlocks: Map<string, { ids: string[]; pending: boolean; epoch?: number } | null>
   summaries: Map<string, string>
+  screen: Map<string, { text: string; edge: number } | null>
+  placedText: Map<string, string>
+  placedBlocks: Set<string>
   outputPumpRunning: boolean
   invalidatePending?: boolean
   activeOutputStep?: { epoch: number }
@@ -74,40 +78,19 @@ export async function raceWithTimeout($: $, work: Promise<unknown>, ms: number) 
   }
 }
 
-export function showLocalText($: $, text: string) {
+export async function showLocalText($: $, ctx: TranslatorCtx, text: string, blocks?: Iterable<string>) {
   if (!text) return
-  if (text.length <= 1000) {
-    $.ui.log(text)
-    return
+  // ui.log persists in the transcript and replaces line breaks with invalid characters.
+  const id = crypto.randomUUID()
+  ctx.placedText.set(id, text)
+  const result = await $.ui.place({ id }).catch(() => undefined)
+  if (result?.isPlaced || !ctx.placedText.delete(id)) return
+  // At the host's row limit, leave the cached translation on the original reply.
+  if (blocks) {
+    for (const hash of blocks) ctx.placedBlocks.delete(hash)
+    $.ui.invalidate('ui.render')
   }
-  let part = ''
-  for (const line of text.split(/(?<=\n)/)) {
-    if (part && part.length + line.length > 1000) {
-      $.ui.log(part)
-      part = ''
-    }
-    if (line.length <= 1000) {
-      part += line
-      continue
-    }
-    let offset = 0
-    while (offset < line.length) {
-      const room = 1000 - part.length
-      if (line.length - offset <= room) {
-        part += line.slice(offset)
-        break
-      }
-      let end = offset + room
-      const code = line.charCodeAt(end - 1)
-      const next = line.charCodeAt(end)
-      if (code >= 0xd800 && code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--
-      part += line.slice(offset, end)
-      $.ui.log(part)
-      part = ''
-      offset = end
-    }
-  }
-  if (part) $.ui.log(part)
+  $.ui.toast('Could not add a display row.')
 }
 
 export function displayMessage(error: unknown): string {
@@ -170,6 +153,9 @@ export async function beginConversation(
   ctx.agyCheckpoint = undefined
   ctx.rewind = undefined
   ctx.rowBlocks.clear()
+  ctx.screen.clear()
+  ctx.placedText.clear()
+  ctx.placedBlocks.clear()
   if (!rewind) ctx.summaries.clear()
   clearHashCache()
   ctx.inputAbort = new AbortController()
@@ -382,15 +368,7 @@ export async function translateToStrictEnglish(
   kind: InputKind,
   snapshot?: ConversationRequest,
   timeout?: { signal?: AbortSignal; remaining?: () => number },
-): Promise<{
-  english: string
-  action: 'translated' | 'polished' | 'unchanged'
-  notes: string
-  backend: BackendName
-  model: string
-  agyCheckpoint?: AgyCheckpoint
-  snapshot: ConversationRequest
-}> {
+): Promise<PreparedPrompt> {
   const signal = timeout?.signal ? AbortSignal.any([ctx.inputAbort.signal, timeout.signal]) : ctx.inputAbort.signal
   const request = snapshot ?? await conversationRequest($, ctx)
   if (request.generation !== ctx.generation) throw new StaleError()
@@ -448,9 +426,9 @@ function pendingRecord(store: BilingualStore, { id: hash, englishText: english }
   store.setOutput({ hash, english, attempts, zh: '', status: 'pending', ts: Date.now() })
 }
 
-function enqueueOutput($: $, ctx: TranslatorCtx, text: string) {
-  if (!needsOutputTranslation(text)) return
-  const block = { id: hashTextCached(text), englishText: text }
+export function translateOutputBlock($: $, ctx: TranslatorCtx, block: BatchBlock, classicSync = false) {
+  if (!needsOutputTranslation(block.englishText)) return
+  if (classicSync) return startOutputs($, ctx, [block], true)
   pendingRecord(ctx.store, block)
   ctx.outputQueue.push(block)
   if (!ctx.outputPumpRunning) void pumpOutputs($, ctx)
@@ -478,20 +456,15 @@ function scheduleRetry($: $, ctx: TranslatorCtx) {
   ctx.retryTimer?.cancel()
   const timer = $.clock.after(Math.max(0, at - Date.now()), () => {
     ctx.retryTimer = undefined
+    const now = Math.max(at, Date.now())
     for (const record of ctx.store.active.values()) {
-      if (record.retryAt && record.retryAt <= Math.max(at, Date.now())) enqueueOutput($, ctx, record.english)
+      if (record.retryAt && record.retryAt <= now) {
+        translateOutputBlock($, ctx, { id: record.hash, englishText: record.english })
+      }
     }
     scheduleRetry($, ctx)
   })
   ctx.retryTimer = { at, cancel: () => timer.cancel() }
-}
-
-export function translateOutputBlock(
-  $: $, ctx: TranslatorCtx, englishText: string, opts: { classicSync: boolean },
-) {
-  if (!opts.classicSync) return enqueueOutput($, ctx, englishText)
-  if (!needsOutputTranslation(englishText)) return
-  return startOutputs($, ctx, [{ id: hashTextCached(englishText), englishText }], true)
 }
 
 function startOutputs(
@@ -526,7 +499,10 @@ function startOutputs(
         const block = pending.get(id)
         if (signal.aborted || !block || !zh?.trim()) return
         pending.delete(id)
-        manual?.set(id, zh)
+        if (classicSync && manual) {
+          manual.set(id, zh)
+          ctx.placedBlocks.add(id)
+        }
         store.setOutput({
           hash: id, english: block.englishText, zh, status: 'done',
           backend: info?.backend, model: info?.model, ts: Date.now(),
@@ -607,9 +583,9 @@ function startOutputs(
   return job
 }
 
-type Selection = number | 'all'
+type HistorySelection = number | 'all'
 
-async function readReplies($: $, ctx: TranslatorCtx, count: Selection, current: () => boolean) {
+async function readReplies($: $, ctx: TranslatorCtx, count: HistorySelection, current: () => boolean) {
   let last = count === 'all' ? 4096 : Math.min(4096, count * 40)
   // Only transcript rows carry the IDs of rendered summaries. API rows preserve text block boundaries.
   const needIds = ctx.summaries.size || [...ctx.rowBlocks.values()].some(row => row?.pending)
@@ -688,48 +664,76 @@ async function readReplies($: $, ctx: TranslatorCtx, count: Selection, current: 
   return replies.map(reply => reply.text)
 }
 
-export async function translateReplies($: $, ctx: TranslatorCtx, selection: Selection, fullscreen: boolean) {
-  await ensureConversation($, ctx)
+export async function translateReplies($: $, ctx: TranslatorCtx, selection: HistorySelection | 'first' | 'seen', fullscreen: boolean) {
+  const fromScreen = selection === 'first' || selection === 'seen'
+  // The host may jump to the bottom as soon as the command yields.
+  const visible = []
+  if (fromScreen) {
+    for (const [requestId, block] of ctx.screen) {
+      if (block) visible.push({ requestId, ...block })
+    }
+    visible.sort((a, b) => a.edge - b.edge)
+  }
+  if (!ctx.conversationId) await ensureConversation($, ctx)
   const { store, outputEpoch: epoch, inFlightOutputs } = ctx
   const current = () => epoch === ctx.outputEpoch
-  ctx.manualReads++
-  const selected: BatchBlock[] = []
-  try {
-    const single = selection !== 'all' && selection < 0
-    const replies = await readReplies($, ctx, single ? -selection : selection, current)
-    if (!current() || !replies) return
-    const targets = single ? [replies.at(selection)] : replies
-    for (const englishText of targets) {
-      if (englishText && needsOutputTranslation(englishText)) selected.push({ id: hashTextCached(englishText), englishText })
-    }
-  } finally {
-    if (current()) ctx.manualReads--
-  }
+  const selected: string[] = []
   const pending = new Map<string, BatchBlock>()
   const translated = new Map<string, string>()
   const jobs = new Set<Promise<void>>()
-  for (const block of selected) {
-    const cached = store.getOutput(block.id)
-    const running = inFlightOutputs.get(block.id)
-    if (cached?.status === 'done') translated.set(block.id, cached.zh)
-    else if (running) jobs.add(running)
-    else if (!cached || cached.status === 'error') pending.set(block.id, block)
+  let anchor: string | undefined
+  function select(englishText: string, requestId?: string) {
+    if (!needsOutputTranslation(englishText)) return
+    const id = hashTextCached(englishText)
+    if (!fullscreen) selected.push(id)
+    const cached = store.getOutput(id)
+    if (cached?.status === 'done') {
+      if (!fullscreen) translated.set(id, cached.zh)
+      return
+    }
+    const running = inFlightOutputs.get(id)
+    if (running) jobs.add(running)
+    else if (!cached || cached.status === 'error') {
+      pending.set(id, { id, englishText })
+      anchor ??= requestId
+    }
   }
-  if (pending.size) jobs.add(startOutputs($, ctx, [...pending.values()], false, translated))
-  if (!jobs.size) return
+  if (fromScreen) {
+    for (const { requestId, text } of visible) {
+      if (text !== 'No response requested.') select(text, requestId)
+      if (selection === 'first' && pending.size) break
+    }
+    anchor ??= visible[0]?.requestId
+  } else {
+    ctx.manualReads++
+    try {
+      const single = selection !== 'all' && selection < 0
+      const replies = await readReplies($, ctx, single ? -selection : selection, current)
+      if (!current() || !replies) return
+      if (single) select(replies.at(selection) ?? '')
+      else for (const text of replies) select(text)
+    } finally {
+      if (current()) ctx.manualReads--
+    }
+  }
+  if (pending.size) jobs.add(startOutputs($, ctx, [...pending.values()], !fullscreen, translated))
+  if (!jobs.size && !fromScreen) return
   if (fullscreen) {
-    $.ui.toast(pending.size ? 'Preparing ' + pending.size + ' blocks…' : 'Selected blocks are already being prepared…', { timeoutMs: 3_000 })
-    $.ui.invalidate('ui.render')
+    const notice = pending.size ? `Preparing ${pending.size} block${pending.size === 1 ? '' : 's'}…`
+      : jobs.size ? 'Selected blocks are already being prepared…' : 'No blocks to display on this screen.'
+    $.ui.toast(notice, { timeoutMs: 3_000 })
+    if (jobs.size) $.ui.invalidate('ui.render')
+    if (anchor) await $.ui.scroll({ to: { requestId: anchor }, block: 'start' })
     return
   }
   await Promise.all(jobs)
-  if (current()) return selected.flatMap(({ id }) => translated.get(id) || store.getOutput(id)?.zh || []).join('\n\n---\n\n')
+  if (!current()) return
+  const text = selected.flatMap(id => translated.get(id) || store.getOutput(id)?.zh || []).join('\n\n---\n\n')
+  await showLocalText($, ctx, text, pending.keys())
 }
 
 export function startQuestionTranslation($: $, ctx: TranslatorCtx, key: string, questions: { options?: unknown[] }[], instance: string) {
   const { store, inFlightQuestions, outputEpoch } = ctx
-  const previous = store.questions.get(key)
-  if (previous && (previous.status !== 'error' || previous.instance === instance)) return
   inFlightQuestions.add(key)
   store.setQuestions({ hash: key, status: 'pending', items: [], ts: Date.now() })
   void (async () => {
@@ -790,13 +794,7 @@ export async function retranslatePreview($: $, ctx: TranslatorCtx) {
     const draft = preview.draft
     const fresh = await translateToStrictEnglish($, ctx, preview.rawInput, 'prompt', { ...preview.snapshot, agyCheckpoint: undefined })
     if (ctx.preview === preview && preview.draft === draft) {
-      preview.english = fresh.english
-      preview.draft = fresh.english
-      preview.action = fresh.action
-      preview.notes = fresh.notes
-      preview.backend = fresh.backend
-      preview.model = fresh.model
-      preview.agyCheckpoint = fresh.agyCheckpoint
+      Object.assign(preview, fresh, { draft: fresh.english })
     }
   } catch (err) {
     if (ctx.preview === preview) preview.error = displayMessage(err)
@@ -810,7 +808,7 @@ export async function runPreviewDialog(
   $: $,
   ctx: TranslatorCtx,
   rawInput: string,
-  initial: Awaited<ReturnType<typeof translateToStrictEnglish>>,
+  initial: PreparedPrompt,
 ): Promise<{ action: 'send'; text: string; refined: PreviewSession } | { action: 'cancel' }> {
   const preview: PreviewSession = { ...initial, rawInput, draft: initial.english }
 

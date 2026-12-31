@@ -2,10 +2,8 @@ import { expect, test } from 'claude-code/testing'
 import {
   containsForbiddenChinese,
   extractUserRejectionFeedback,
-  findForbiddenChinese,
   hashText,
   isLocalNonPromptCommand,
-  normalizeEnglishAsciiTypography,
   parseRawPrefix,
 } from './text-guard'
 
@@ -19,16 +17,14 @@ test('strict zero-Chinese guard catches Han, CJK Ext-B, fullwidth symbols, and C
   expect(containsForbiddenChinese('Check ＡＢＣ')).toBe(true)
   expect(containsForbiddenChinese('Check\u3000space')).toBe(true)
   expect(containsForbiddenChinese('ExtB \u{20000}')).toBe(true)
-  expect(findForbiddenChinese('a，b。c').map(m => m.codePoint)).toEqual(['U+FF0C', 'U+3002'])
   for (const text of ['かな', 'カナ', '한글']) expect(containsForbiddenChinese(text)).toBe(true)
 })
 
-test('parseRawPrefix and normalizeEnglishAsciiTypography behave deterministically', () => {
+test('raw prefixes preserve the prompt body and cache keys normalize line endings', () => {
   expect(parseRawPrefix('::raw Check auth.ts')).toEqual({ isRaw: true, body: 'Check auth.ts' })
   expect(parseRawPrefix('!raw Check auth.ts')).toEqual({ isRaw: true, body: 'Check auth.ts' })
   expect(parseRawPrefix('!raw\nLine 1\nLine 2')).toEqual({ isRaw: true, body: 'Line 1\nLine 2' })
   expect(parseRawPrefix('Normal prompt')).toEqual({ isRaw: false, body: 'Normal prompt' })
-  expect(normalizeEnglishAsciiTypography('Don’t use “old” — use new…')).toBe('Don\'t use "old"  -  use new...')
   expect(hashText('hello\r\nworld ')).toBe(hashText('hello\nworld'))
 })
 

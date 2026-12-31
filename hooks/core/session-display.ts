@@ -1,4 +1,4 @@
-import type { Args, BuiltinToolResults, Register, RenderInput, TurnStepChunk } from 'claude-code'
+import type { Args, BuiltinToolResults, Register, RenderInput } from 'claude-code'
 import {
   containsForbiddenChinese,
   extractUserRejectionFeedback,
@@ -47,6 +47,7 @@ import type {
   ConfirmMode,
   DisplayMode,
   EnglishPolicy,
+  PreparedPrompt,
   TranslatorOptions,
 } from './types'
 import {
@@ -62,11 +63,20 @@ import {
   scrollRewind,
 } from './ui'
 
-const LOCAL_STDOUT_RE = /^<local-command-stdout>\s*(?:cc-gemini-translator|session-display):\s*([\s\S]*)<\/local-command-stdout>$/i
-const TR_COMMAND_ECHO_RE = /^(?:<command-message>[\s\S]*?<\/command-message>\s*)?<command-name>\/tr<\/command-name>(?:\s*<command-(message|args)>[\s\S]*?<\/command-\1>)*$/
+const DISPLAY_ONLY = { isTextDisplayOnly: true } as const
+const LOCAL_OUTPUT_RE = /^<local-command-(stdout|stderr)>\s*(?:cc-gemini-translator|session-display):\s*([\s\S]*)<\/local-command-\1>$/i
+const TR_COMMAND_ECHO_RE = /^(?:<command-message>[\s\S]*?<\/command-message>\s*)?<command-name>\/tr<\/command-name>(?:\s*<command-(message|args)>[\s\S]*?<\/command-\1>)*$/i
+
+// A command has no display text. Only ordinary input returns undefined.
+function localDisplayText(text: string) {
+  const line = parseRawPrefix(text).body.trim()
+  if (/^\/tr(?:[ \t]+[^\r\n]*)?$/i.test(line) || TR_COMMAND_ECHO_RE.test(line)) return ''
+  return LOCAL_OUTPUT_RE.exec(line)?.[2]
+}
 
 function blockedCommand({ command, text }: Args<'prompt.submit'>, registered: boolean) {
-  return command && ((registered && command.name === 'tr') || restrictedInput(command.name) || restrictedInput(command.args) || restrictedInput(text))
+  if (!command) return registered && localDisplayText(text) !== undefined
+  return (registered && command.name === 'tr') || restrictedInput(command.name) || restrictedInput(command.args) || restrictedInput(text)
 }
 
 function selectedLabels(value: string, question: Questions[number], translations?: string[]) {
@@ -98,7 +108,7 @@ function selectedLabels(value: string, question: Questions[number], translations
 
 type Append = Args<'session.append'>
 
-async function prepareUserRow($: $, e: Append, ctx?: TranslatorCtx): Promise<Append> {
+async function prepareUserRow($: $, e: Append, registered: boolean, ctx?: TranslatorCtx): Promise<Append> {
   const { message, origin, door } = e
   if (door === 'attachment' && message.name !== 'queued_command') return e
   if ((door === 'delivery' || door === 'note' || door === 'queue') && !userSource(origin)) return e
@@ -110,11 +120,16 @@ async function prepareUserRow($: $, e: Append, ctx?: TranslatorCtx): Promise<App
     return match ? match.prefix + await prepare(match.feedback, 'rejection') : text
   }
 
+  const toolMessage = door === 'tool-result' || door === 'tool-message'
+  const filterCommands = registered && !toolMessage && door !== 'note'
   let changed = false
   const content = []
   for (const block of message.content) {
     if (block.type === 'text' && typeof block.text === 'string') {
-      const toolMessage = door === 'tool-result' || door === 'tool-message'
+      if (filterCommands && localDisplayText(block.text) !== undefined) {
+        changed = true
+        continue
+      }
       const text = toolMessage ? await feedback(block.text) : await prepare(block.text, 'prompt')
       changed ||= text !== block.text
       content.push({ ...block, text })
@@ -144,14 +159,13 @@ async function prepareUserRow($: $, e: Append, ctx?: TranslatorCtx): Promise<App
   return changed ? { ...e, message: { ...message, content } } : e
 }
 
-function cleanCommandRow($: $, e: Append, log = true): Append {
+function cleanCommandRow($: $, e: Append, ctx?: TranslatorCtx): Append {
   if (e.message.role !== 'user') return e
   const content = e.message.content.filter(block => {
     if (block.type !== 'text' || typeof block.text !== 'string') return true
-    const text = block.text.trim()
-    const stdout = LOCAL_STDOUT_RE.exec(text)
-    if (log && stdout) showLocalText($, stdout[1]!)
-    return !stdout && !TR_COMMAND_ECHO_RE.test(text)
+    const output = localDisplayText(block.text)
+    if (ctx && output) void showLocalText($, ctx, output)
+    return output === undefined
   })
   return content.length === e.message.content.length ? e : { ...e, message: { ...e.message, content } }
 }
@@ -170,6 +184,8 @@ function rememberRow(ctx: TranslatorCtx, uuid: string, hashes: string[] | null) 
 
 const passthroughOnError = <E, R>(_$: $, e: E, next: ((ev: E) => R) & { called?: boolean }): R | undefined =>
   next.called ? undefined : next(e)
+
+const passThrough = <E, R>(_$: $, e: E, next: (ev: E) => R) => next(e)
 
 function trackLiveHash(ctx: TranslatorCtx, hash: string) {
   ctx.liveBlockHashes.add(hash)
@@ -215,6 +231,9 @@ export const registerTranslator = (
     manualReads: 0,
     rowBlocks: new Map(),
     summaries: new Map(),
+    screen: new Map(),
+    placedText: new Map(),
+    placedBlocks: new Set(),
     outputPumpRunning: false,
     autoTranslate: false,
     submitChain: Promise.resolve(),
@@ -266,8 +285,7 @@ export const registerTranslator = (
       ctx.inputAbort.abort(new StaleError())
       ctx.generation++
       ctx.conversationId = ''
-      ctx.inputStatus = undefined
-      updateTranslationStatus($, ctx)
+      setInputStatus($, ctx)
       ctx.reading = undefined
       if (ctx.preview) {
         ctx.preview = undefined
@@ -282,12 +300,12 @@ export const registerTranslator = (
       await raceWithTimeout($, Promise.allSettled([closing, saveBilingualStore($, store)]), 1_000)
     }
     return res
-  }).catch(($, e, next) => next(e))
+  }).catch(passThrough)
 
   on('prompt.submit', async ($, e, next) => {
     // The host pins command lines and idle meta prompts. A text rewrite there is ignored.
-    if (e.command) return blockedCommand(e, commandRegistered) ? { drop: 'This command cannot be sent.' } : next(e)
-    if (!userSource(e.origin)) return next(e)
+    if (blockedCommand(e, commandRegistered)) return { drop: 'This command cannot be sent.' }
+    if (e.command || !userSource(e.origin)) return next(e)
     if (e.isMeta && !e.turnId) {
       return restrictedInput(e.text) ? { drop: 'This prompt cannot be sent.' } : next(e)
     }
@@ -325,7 +343,7 @@ export const registerTranslator = (
 
       setInputStatus($, ctx, 'Preparing the prompt…')
       const { store } = ctx
-      let refined: Awaited<ReturnType<typeof translateToStrictEnglish>>
+      let refined: PreparedPrompt
       let finalText: string
       try {
         const timer = new AbortController()
@@ -390,7 +408,8 @@ export const registerTranslator = (
   }).catch(($, e, next) => {
     setInputStatus($, ctx)
     if (next.called) return next(e)
-    if (e.command) return blockedCommand(e, commandRegistered) ? { drop: 'This command cannot be sent.' } : next(e)
+    if (blockedCommand(e, commandRegistered)) return { drop: 'This command cannot be sent.' }
+    if (e.command) return next(e)
     if (restrictedInput(e.text) || ctx.options.confirmMode === 'preview') {
       $.ui.toast('Prompt blocked. Try again.', { timeoutMs: 7_000 })
       return { drop: 'Prompt blocked. Try again.' }
@@ -425,6 +444,9 @@ export const registerTranslator = (
         store.summary = contextExcerpt(summary, 2_000)
         store.contextEpoch++
         ctx.reading = undefined
+        ctx.screen.clear()
+        ctx.placedText.clear()
+        ctx.placedBlocks.clear()
         store.cursor = undefined
         store.recent = []
         store.dirty = true
@@ -446,18 +468,17 @@ export const registerTranslator = (
     if (!ctx.rewind) return next(e)
     scrollRewind($, ctx, e.element === 'older' ? -1 : 1)
     return {}
-  }).catch(($, e, next) => next(e))
+  }).catch(passThrough)
 
   on('ui.scroll', { component: 'Pane', requestId: REWIND_PANE_ID }, ($, e, next) => {
     if (!ctx.rewind) return next(e)
     scrollRewind($, ctx, e.by)
     return {}
-  }).catch(($, e, next) => next(e))
+  }).catch(passThrough)
 
   on('command.run', async ($, e, next) => {
     if (commandRegistered && e.command === 'tr') {
-      const displayOnly = { isTextDisplayOnly: true as const }
-      if (e.origin?.kind !== 'composer') return displayOnly
+      if (e.origin?.kind !== 'composer') return DISPLAY_ONLY
       const arg = e.args.trim().toLowerCase()
       if (arg === 'rewind') {
         await openRewind($, ctx)
@@ -486,19 +507,21 @@ export const registerTranslator = (
           $.ui.invalidate('ui.render')
           $.ui.toast('Automatic display off.', { timeoutMs: 3_000 })
         }
-      } else if (!arg || arg === 'all' || (/^-?\d{1,3}$/.test(arg) && Number(arg) !== 0)) {
-        const selection = arg === 'all' ? 'all' : Number(arg || '1')
-        const text = await translateReplies($, ctx, selection, e.presentation?.isFullscreen !== false)
-        if (text) showLocalText($, text)
+      } else if (arg === 'seen' && e.presentation?.isFullscreen === false) {
+        $.ui.toast('Use /tui fullscreen to run /tr seen.', { timeoutMs: 6_000 })
+      } else if (!arg || arg === 'seen' || arg === 'all' || (/^-?\d{1,3}$/.test(arg) && Number(arg) !== 0)) {
+        const selection = arg === 'seen' || arg === 'all' ? arg
+          : !arg && e.presentation?.isFullscreen ? 'first' : Number(arg || '1')
+        await translateReplies($, ctx, selection, e.presentation?.isFullscreen !== false)
       } else {
-        $.ui.toast('Choose on, off, all, rewind, or a number.', { timeoutMs: 6_000 })
+        $.ui.toast('Choose on, off, seen, all, rewind, or a number.', { timeoutMs: 6_000 })
       }
-      return displayOnly
+      return DISPLAY_ONLY
     }
 
     if (restrictedInput(e.command)) {
       $.ui.toast('Unsupported command name.', { timeoutMs: 5_000 })
-      return { isTextDisplayOnly: true }
+      return DISPLAY_ONLY
     }
     if (!isLocalNonPromptCommand(e.command) && restrictedInput(e.args)) {
       await ensureConversation($, ctx)
@@ -509,7 +532,7 @@ export const registerTranslator = (
         refined = await translateToStrictEnglish($, ctx, e.args, e.command === 'compact' ? 'compact' : 'command', undefined, { signal: next.signal })
       } catch (err) {
         if (generation === ctx.generation) $.ui.toast(`Command blocked. ${displayMessage(err)}`, { timeoutMs: 6_000 })
-        return { isTextDisplayOnly: true }
+        return DISPLAY_ONLY
       } finally {
         if (generation === ctx.generation) setInputStatus($, ctx)
       }
@@ -520,14 +543,14 @@ export const registerTranslator = (
   }).catch(($, e, next) => {
     if (commandRegistered && e.command === 'tr') {
       if (e.origin?.kind === 'composer') $.ui.toast('Command failed. Try again.', { timeoutMs: 7_000 })
-      return { isTextDisplayOnly: true }
+      return DISPLAY_ONLY
     }
     setInputStatus($, ctx)
     if (next.called) return next(e)
-    if (restrictedInput(e.command)) return { isTextDisplayOnly: true }
+    if (restrictedInput(e.command)) return DISPLAY_ONLY
     if (!isLocalNonPromptCommand(e.command) && restrictedInput(e.args)) {
       $.ui.toast('Command blocked. Try again.', { timeoutMs: 6_000 })
-      return { isTextDisplayOnly: true }
+      return DISPLAY_ONLY
     }
     return next(e)
   })
@@ -570,7 +593,8 @@ export const registerTranslator = (
     const terminal = record ? localizeQuestions(source, record, true) : undefined
     const plain = record ? localizeQuestions(source, record, false) : undefined
     const rewritten = { ...result }
-    let changed = !!questions && !!result.questions?.some((item, i) => item.question !== questions[i]?.question)
+    // Returning the native ref replays the dialog's original result, including any localized descriptions.
+    let changed = !!questions && (!!record?.items.length || !!result.questions?.some((item, i) => item.question !== questions[i]?.question))
     for (const field of ['answers', 'annotations'] as const) {
       if (!result[field]) continue
       const entries = new Map<string, unknown>()
@@ -614,20 +638,24 @@ export const registerTranslator = (
           if (block.type === 'text' && typeof block.text === 'string') ctx.store.bindInput(block.text, e.uuid)
         }
       }
-      return next(await prepareUserRow($, e, ctx))
+      return next(await prepareUserRow($, e, commandRegistered, ctx))
     },
-  ).catch(async ($, e, next) => next(next.called ? e : await prepareUserRow($, e)))
+  ).catch(async ($, e, next) => next(next.called ? e : await prepareUserRow($, e, commandRegistered)))
 
-  on('session.append', { door: 'command' }, ($, e, next) => next(commandRegistered ? cleanCommandRow($, e) : e))
-    .catch(($, e, next) => next(next.called || !commandRegistered ? e : cleanCommandRow($, e, false)))
+  on('session.append', { door: 'command' }, ($, e, next) => next(commandRegistered ? cleanCommandRow($, e, ctx) : e))
+    .catch(($, e, next) => next(next.called || !commandRegistered ? e : cleanCommandRow($, e)))
 
   on('prompt.attachment', { type: 'queued_command' }, async ($, e, next) => {
+    if (commandRegistered && localDisplayText(e.text) !== undefined) return { text: null }
     if (!restrictedInput(e.text)) return next(e)
     const { english } = await translateToStrictEnglish($, ctx, e.text, 'prompt')
     return next({ ...e, text: english })
-  }).catch(($, e, next) => next.called || !restrictedInput(e.text) ? next(e) : { text: null })
+  }).catch((_$, e, next) => {
+    if (!next.called && ((commandRegistered && localDisplayText(e.text) !== undefined) || restrictedInput(e.text))) return { text: null }
+    return next(e)
+  })
 
-  on('session.append', { door: 'response' }, ($, e, next) => {
+  on('session.append', { door: 'response' }, (_$, e, next) => {
     const trackRow = !e.agentId && Boolean(e.uuid)
     // Stored blocks can render before turn.step sees the next text index.
     const trackLive = !e.agentId && ctx.activeOutputStep?.epoch === ctx.outputEpoch
@@ -646,48 +674,41 @@ export const registerTranslator = (
     return next(e)
   }).catch(passthroughOnError)
 
-  on('turn.step', async function* ($, e, next) {
+  on('turn.step', async function* (_$, e, next) {
     if (e.agentId || !ctx.autoTranslate) return yield* next(e)
 
     const { store, outputEpoch: epoch } = ctx
     const active = { epoch }
-    const textBuffers = new Map<number, string>()
-
-    const finishBlock = (idx: number) => {
-      const text = textBuffers.get(idx)
-      textBuffers.delete(idx)
-      if (!text?.trim() || ctx.store !== store || epoch !== ctx.outputEpoch) return
+    let index: number | undefined
+    let text = ''
+    const finishBlock = () => {
       // Wait for AssistantMessage to reveal whether Claude displays this block or a summary.
-      trackLiveHash(ctx, hashTextCached(text))
+      if (text.trim() && ctx.store === store && epoch === ctx.outputEpoch) trackLiveHash(ctx, hashTextCached(text))
+      text = ''
     }
 
     ctx.activeOutputStep = active
     try {
       const gen = next(e)
-      let current = await gen.next()
-      while (!current.done) {
-        const chunk = current.value as TurnStepChunk
+      while (true) {
+        const { done, value: chunk } = await gen.next()
+        if (done) {
+          finishBlock()
+          return chunk
+        }
         if (chunk.kind === 'text') {
-          const existing = textBuffers.get(chunk.index)
-          if (textBuffers.size > (existing === undefined ? 0 : 1)) {
-            for (const prevIdx of textBuffers.keys()) {
-              if (prevIdx !== chunk.index) finishBlock(prevIdx)
-            }
-          }
-          textBuffers.set(chunk.index, (existing ?? '') + chunk.text)
-        } else if ((chunk.kind === 'tool' || chunk.kind === 'stop') && textBuffers.size) {
-          for (const idx of textBuffers.keys()) finishBlock(idx)
+          if (index !== chunk.index) finishBlock()
+          index = chunk.index
+          text += chunk.text
+        } else if (chunk.kind === 'tool' || chunk.kind === 'stop') {
+          finishBlock()
         }
         yield chunk
-        current = await gen.next()
       }
-
-      for (const idx of textBuffers.keys()) finishBlock(idx)
-      return current.value
     } finally {
       if (ctx.activeOutputStep === active) ctx.activeOutputStep = undefined
     }
-  }).catch(async function* ($, e, next) {
+  }).catch(async function* (_$, e, next) {
     return yield* next(e)
   })
 
@@ -714,8 +735,7 @@ export const registerTranslator = (
     ctx.inputAbort.abort(new StaleError())
     ctx.generation++
     ctx.conversationId = ''
-    ctx.inputStatus = undefined
-    updateTranslationStatus($, ctx)
+    setInputStatus($, ctx)
     ctx.reading = undefined
     ctx.preview = undefined
     ctx.rewind = undefined
@@ -724,10 +744,10 @@ export const registerTranslator = (
     const cleanup = Promise.allSettled([closing, saveBilingualStore($, store)])
     if (budget > 0) await raceWithTimeout($, cleanup, budget)
     return next(e)
-  }).catch(($, e, next) => next(e))
+  }).catch(passThrough)
 
-  on('ui.render', { component: 'UserMessage' }, ($, e, next) =>
-    renderUserMessage($, ctx, e as RenderInput<'UserMessage'>, next as never) as never,
+  on('ui.render', { component: 'UserMessage' }, (_$, e, next) =>
+    renderUserMessage(ctx, e as RenderInput<'UserMessage'>, next as never) as never,
   ).catch(passthroughOnError)
 
   on('ui.render', { component: 'AssistantMessage' }, ($, e, next) =>
@@ -737,6 +757,11 @@ export const registerTranslator = (
   on('ui.render', { component: 'AskUserQuestion' }, ($, e, next) =>
     renderAskUserQuestion($, ctx, e as RenderInput<'AskUserQuestion'>, next as never) as never,
   ).catch(passthroughOnError)
+
+  on('ui.render', { component: 'Placed', surface: 'terminal' }, ($, e, next) => {
+    const text = e.props.plugin === $.plugin.name && ctx.placedText.get(e.props.id)
+    return text ? $.ui.resolve(e).Text({ children: [text] }) : next(e)
+  }).catch(passthroughOnError)
 
   on('ui.render', { component: 'Pane' }, ($, e, next) => {
     if (e.requestId === REWIND_PANE_ID) return renderRewindPane($, ctx, e as RenderInput<'Pane'>) as never

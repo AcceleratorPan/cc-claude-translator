@@ -6,7 +6,7 @@ Session display and input refinement for [Claude Code](https://code.claude.com).
 
 - **Input processing** covers typed and queued prompts, prompt-bearing slash command arguments (including `/compact`), custom answers, annotations, and feedback when an action is declined. File contents and ordinary tool results pass through unchanged.
 - **Input checks** cover CJK and fullwidth characters in prose and paths. Fenced code blocks and inline code are exempt. No English words are blocked. The provider can revise a draft twice. The checks apply to edited previews, pass-through mode and both raw prefixes too. An exact path or command containing restricted text may be blocked.
-- **Model context** receives the prepared prompt. The configured provider processes the source text. The plugin stores the original draft in its local display cache and registers no model tools, skills, or subagents.
+- **Model context** receives the prepared English prompt. The plugin keeps `/tr` controls, progress indicators and display translations out of model messages. It registers no model tools, skills, or subagents. The configured translation provider processes the source text.
 - **Provider context** draws from two opening prompts, the latest summary and eight recent text messages. Each Antigravity session starts with up to four recent excerpts and receives only new context after that. Gemini API requests include up to 12,000 characters of confirmed context. Drafts and revision prompts stay within the current request. A live Antigravity session may retain drafts until it rotates.
 - **Concurrent input** starts in a second provider session when a reply is still being processed. Each session needs its own initial context. The reply keeps streaming without cancellation or replay.
 - **Prewarming** starts the agy process and initializes ACP on session start or `/tr on`. The model session opens with the first translation request.
@@ -101,11 +101,15 @@ To load the checkout for a single session, run the launcher from the project whe
 
 Type `/tr` directly in the local interactive terminal. The command is hidden from typeahead and `/help`, and accepts only terminal input identified by Claude Code as a composer action.
 
+While the plugin owns `/tr`, it keeps standalone command lines and their display output out of ordinary and queued prompts. This also applies to `::raw /tr seen`. To discuss the command with Claude, mention it in a sentence or quote it as inline code.
+
 | Command | Effect |
 | --- | --- |
-| `/tr`, `/tr 1`, or `/tr -1` | Show the latest visible assistant text block. |
-| `/tr N` | Show the last `N` visible assistant text blocks (1–999). Each progress summary counts as one block. |
-| `/tr -N` | Show only the `N`th visible assistant text block from the end (1–999). If fewer than `N` blocks are available, nothing happens. |
+| `/tr` | In fullscreen, show the first untranslated reply block or progress summary on screen, starting at the top. Repeat for the next one. In classic mode, show the latest block. |
+| `/tr seen` | Show all untranslated reply blocks and progress summaries on screen when the command runs. Requires fullscreen. |
+| `/tr 1` or `/tr -1` | Show the latest assistant text block, regardless of scroll position. |
+| `/tr N` | Show the last `N` assistant text blocks (1–999). Each displayed progress summary counts as one block. |
+| `/tr -N` | Show only the `N`th assistant text block from the end (1–999). If fewer than `N` blocks are available, nothing happens. |
 | `/tr all` | Show available replies and displayed progress summaries since the last compaction. |
 | `/tr rewind` | Press or hold ↑/↓ to scroll through prompts. Each prompt appears once, with a second line when the saved draft differs. Enter restores the conversation only. Press `r` for the native menu, also used for the first row. |
 | `/tr on` | Enable automatic display for new replies, progress summaries and questions. |
@@ -113,11 +117,19 @@ Type `/tr` directly in the local interactive terminal. The command is hidden fro
 
 Automatic display translates replies when Claude Code renders them. When it shows only a progress summary, the plugin translates that summary instead of the hidden text.
 
-Manual display works with automatic display on or off. It retries failed replies and skips completed work. If nothing needs preparing, the command returns silently. Fullscreen updates the original replies as results arrive. The classic terminal prints the requested results together. Input processing stays enabled in both modes.
+Run `/tui` to check the renderer. [Fullscreen rendering](https://code.claude.com/docs/en/fullscreen) works in a small terminal window too. Use `/tui fullscreen` to enable it or `/tui default` to return to classic mode. Classic mode leaves scrolling to the terminal, so `/tr seen` prompts you to switch.
+
+In fullscreen, even one visible line of a reply or summary counts. `/tr` and `/tr seen` prepare the entire block, skip completed or running work, and show a notice when nothing remains on screen. A summary uses only the displayed text. Scrolling or reflow during a batch does not change its selection.
+
+Manual display works with automatic display on or off and retries failed replies. Fullscreen updates the original replies as results arrive. The classic terminal groups requested results in a temporary display row outside the saved conversation. Input processing stays enabled in both modes.
 
 Choose `combined` or `single` in the display settings. Choose `preview` in the prompt confirmation settings to review or edit the English prompt before sending.
 
-The command registers as `/tr` with the description `Display controls`. Plugin managers and installed metadata can still expose the plugin ID. Marketplace installation omits the `--plugin-dir` launch argument. The local `agy` subprocess launches with a neutral process name (`session-helper`) and the daemon uses a temporary working directory; direct inspection of `acp --stdio --sandbox` arguments, `lsof`, installed files, or the terminal can still reveal the plugin.
+The command registers as `/tr` with the description `Display controls`. Claude Code can include the working directory and recent Git commits in model context, so running inside this repository can reveal the plugin name and commands even when the plugin is disabled.
+
+Claude Code 2.1.351 marked rewritten prompts as `other` and unchanged typed prompts as `typed` in request metadata. This field did not identify the plugin. The host can also record a blocked prompt's error in its local transcript.
+
+Plugin managers and installed metadata can expose the plugin ID. Marketplace installation omits the `--plugin-dir` launch argument. The local `agy` subprocess launches as `session-helper` and the daemon uses a temporary working directory. Its arguments, open files and terminal output can still identify the plugin.
 
 For sessions with legacy `/tr` or `/translator` transcript entries, close the session and run `node scripts/mark-legacy-commands-local.mjs /path/to/session.jsonl` before resuming. The script marks those entries as display-only and saves a backup beside the transcript.
 

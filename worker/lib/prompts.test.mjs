@@ -3,7 +3,6 @@ import test from 'node:test'
 import {
   analyzeForbiddenChinese,
   containsForbiddenChinese,
-  findForbiddenChinese,
   formatForbiddenDiagnostics,
   normalizeEnglishAsciiTypography,
   replaceSimpleForbiddenSymbols,
@@ -33,7 +32,8 @@ test('cjk-guard catches Han, supplementary CJK Ext-B, fullwidth symbols, CJK pun
     assert.equal(containsForbiddenChinese(bad), true, `expected forbidden: ${bad}`)
   }
 
-  const found = findForbiddenChinese('hello，世界！')
+  assert.deepEqual(analyzeForbiddenChinese('a，b。c').matches.map(m => m.codePoint), ['U+FF0C', 'U+3002'])
+  const found = analyzeForbiddenChinese('hello，世界！').matches
   assert.equal(found.length, 4)
   assert.equal(found[0].codePoint, 'U+FF0C')
   assert.equal(found[0].asciiHint, ',')
@@ -84,6 +84,7 @@ test('analyzeForbiddenChinese and buildRedlineRejectionPrompt pinpoint offending
 })
 
 test('normalizeEnglishAsciiTypography cleans smart quotes and dashes without hiding Chinese', () => {
+  assert.equal(normalizeEnglishAsciiTypography('Don’t use “old” — use new…'), 'Don\'t use "old"  -  use new...')
   assert.equal(normalizeEnglishAsciiTypography('Don’t touch “auth.ts”… keep it—clean'), 'Don\'t touch "auth.ts"... keep it - clean')
   const withCjk = normalizeEnglishAsciiTypography('Don’t touch 中文，ok')
   assert.equal(containsForbiddenChinese(withCjk), true)

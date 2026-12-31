@@ -72,16 +72,19 @@ export type FailoverInfo = {
   at: number
 }
 
-export type PreviewSession = {
+export type PreparedPrompt = {
   agyCheckpoint?: AgyCheckpoint
-  rawInput: string
   english: string
-  draft: string
-  action: 'translated' | 'polished' | 'unchanged'
+  action: PromptRecord['action']
   notes: string
-  error?: string
-  retranslating?: boolean
   backend: BackendName
   model: string
   snapshot: ConversationRequest
+}
+
+export type PreviewSession = PreparedPrompt & {
+  rawInput: string
+  draft: string
+  error?: string
+  retranslating?: boolean
 }

@@ -3,14 +3,6 @@
 export const FORBIDDEN_CHINESE_RE =
   /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u2E80-\u2FDF\u2FF0-\u303F\u3100-\u33FF\uFE10-\uFE1F\uFE30-\uFE6F\uFF00-\uFFEF\u{1F200}-\u{1F2FF}\u{20000}-\u{2FA1F}\u{30000}-\u{3347F}]/u
 
-const FORBIDDEN_CHINESE_GLOBAL_RE = new RegExp(FORBIDDEN_CHINESE_RE.source, 'gu')
-
-export type ForbiddenMatch = {
-  char: string
-  codePoint: string
-  index: number
-}
-
 export function containsForbiddenChinese(text: string): boolean {
   return typeof text === 'string' && FORBIDDEN_CHINESE_RE.test(text)
 }
@@ -19,58 +11,16 @@ const FENCED_CODE_RE = /^[ \t]*(`{3,}(?=[^`\n]*\n)|~{3,}(?!~))[^\n]*\n[\s\S]*?^[
 const INLINE_CODE_RE = /(?<!`)(`+)(?!`)([^\n]*?[^`\n])\1(?!`)/g
 const THREE_ALPHA_RE = /[a-z][^a-z]*[a-z][^a-z]*[a-z]/i
 const LINE_PROMPT_RE = /^[$>] /
-const TYPOGRAPHY_RE = /[\u2013\u2014\u2018-\u201F\u2026\u00A0]|\r\n/g
-const TYPOGRAPHY_MAP: Record<string, string> = {
-  '\u2018': "'", '\u2019': "'", '\u201A': "'", '\u201B': "'",
-  '\u201C': '"', '\u201D': '"', '\u201E': '"', '\u201F': '"',
-  '\u2026': '...', '\u2013': ' - ', '\u2014': ' - ', '\u00A0': ' ', '\r\n': '\n',
-}
 const RAW_PREFIX_RE = /^(?:::|!)raw(?:[ \t]+|\r?\n)([\s\S]*)$/i
 const REJECTION_RE = /^\s*(?:<tool_use_error>\s*)?(?:(?:the )?user (?:doesn't want to proceed|rejected|declined|denied|interrupted)|rejected by user)\b/i
 const REJECTION_PREFIX_RE = /^[\s\S]*?(?:reason|feedback|message|instead|said|told you|wants to tell you|following|rejected by user|user rejected|user declined):[ \t\r\n]*/i
 
-export function splitCodeSegments(text: string) {
-  if (!text) return []
-  const hasTick = text.includes('`')
-  const hasFence = (hasTick && text.includes('```')) || text.includes('~~~')
-  if (!hasTick && !hasFence) return [{ isCode: false, text, start: 0, end: text.length }]
-
-  const segments: { isCode: boolean; text: string; start: number; end: number }[] = []
-  let start = 0
-  function append(end: number, isCode: boolean) {
-    if (end > start) segments.push({ isCode, text: text.slice(start, end), start, end })
-    start = end
-  }
-  function inline(end: number) {
-    if (end <= start) return
-    if (!hasTick) return append(end, false)
-    const tick = text.indexOf('`', start)
-    if (tick === -1 || tick >= end) return append(end, false)
-    const offset = start
-    for (const match of text.slice(start, end).matchAll(INLINE_CODE_RE)) {
-      const index = offset + match.index
-      append(index, false)
-      append(index + match[0].length, true)
-    }
-    append(end, false)
-  }
-  if (hasFence) {
-    for (const match of text.matchAll(FENCED_CODE_RE)) {
-      inline(match.index)
-      append(match.index + match[0].length, true)
-    }
-  }
-  inline(text.length)
-  return segments
-}
-
 export function maskCodeForGuard(text: string) {
   if (!text.includes('`') && !text.includes('~~~')) return text
-  const parts = splitCodeSegments(text)
-  if (parts.length === 1 && !parts[0]!.isCode) return text
-  return parts
-    .map(part => !part.isCode ? part.text : part.text.includes('\n') ? part.text.replace(/[^\n]/g, ' ') : ' '.repeat(part.text.length))
-    .join('')
+  // Mask fences first so inline backticks inside them cannot affect the surrounding prose.
+  return text
+    .replace(FENCED_CODE_RE, code => code.replace(/[^\n]/g, ' '))
+    .replace(INLINE_CODE_RE, code => ' '.repeat(code.length))
 }
 
 export function mostlyCodeOrCommands(text: string) {
@@ -92,33 +42,6 @@ export function restrictedInput(text: string) {
   if (!containsForbiddenChinese(text)) return false
   const masked = maskCodeForGuard(text)
   return masked === text || containsForbiddenChinese(masked)
-}
-
-export function findForbiddenChinese(text: string, limit = 8, { skipCode = true } = {}): ForbiddenMatch[] {
-  if (!containsForbiddenChinese(text)) return []
-  const matches: ForbiddenMatch[] = []
-  const target = skipCode ? maskCodeForGuard(text) : text
-  FORBIDDEN_CHINESE_GLOBAL_RE.lastIndex = 0
-  let match: RegExpExecArray | null
-  while ((match = FORBIDDEN_CHINESE_GLOBAL_RE.exec(target)) !== null) {
-    const char = match[0]!
-    const cp = char.codePointAt(0)!
-    matches.push({
-      char,
-      codePoint: `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`,
-      index: match.index,
-    })
-    if (matches.length >= limit) break
-  }
-  return matches
-}
-
-export function normalizeEnglishAsciiTypography(text: string): string {
-  TYPOGRAPHY_RE.lastIndex = 0
-  if (!TYPOGRAPHY_RE.test(text)) return text.trim()
-  const replace = (s: string) => s.replace(TYPOGRAPHY_RE, ch => TYPOGRAPHY_MAP[ch]!)
-  if (!text.includes('`') && !text.includes('~~~')) return replace(text).trim()
-  return splitCodeSegments(text).map(part => part.isCode ? part.text : replace(part.text)).join('').trim()
 }
 
 export function parseRawPrefix(text: string): { isRaw: boolean; body: string } {

@@ -106,7 +106,6 @@ export function renderRewindPane($: $, ctx: TranslatorCtx, e: RenderInput<'Pane'
 }
 
 export function renderUserMessage(
-  $: $,
   ctx: TranslatorCtx,
   e: RenderInput<'UserMessage'>,
   next: (ev: RenderInput<'UserMessage'>) => Promise<unknown>,
@@ -136,8 +135,15 @@ export async function renderAssistantMessage(
 ) {
   const mode = ctx.options.displayMode
 
-  const rawText = e.props.text
-  if (!rawText || !rawText.trim()) return next(e)
+  const { text: rawText, onScreen } = e.props
+  if (e.surface === 'terminal' && onScreen !== undefined) {
+    // Keep render order across edge-only scroll updates. Row 0 alone is the native spacer.
+    const visible = onScreen && (onScreen.last > 0 || onScreen.of === 1)
+    ctx.screen.set(e.requestId, visible ? {
+      text: rawText, edge: onScreen.first > 0 ? -1 : onScreen.last + 1 < onScreen.of ? 1 : 0,
+    } : null)
+  }
+  if (!rawText?.trim()) return next(e)
   const row = ctx.rowBlocks.get(e.requestId)
   if (row) row.pending = false
   // Narration is stored as thinking. Only the rendered AssistantMessage supplies its visible text.
@@ -153,7 +159,7 @@ export async function renderAssistantMessage(
   if (ctx.autoTranslate && (live || (isClassic && record?.status === 'pending'))) {
     const epoch = ctx.outputEpoch
     const job = !record
-      ? translateOutputBlock($, ctx, rawText, { classicSync: isClassic })
+      ? translateOutputBlock($, ctx, { id: hash, englishText: rawText }, isClassic)
       : ctx.inFlightOutputs.get(hash)
     if (isClassic && job) {
       await raceWithTimeout($, job, 20_000)
@@ -161,14 +167,17 @@ export async function renderAssistantMessage(
       if (!record && ctx.inFlightOutputs.get(hash) === job) {
         void job.then(() => {
           const result = ctx.store.getOutput(hash)
-          if (ctx.outputEpoch === epoch && result?.status === 'done') showLocalText($, result.zh)
+          if (ctx.outputEpoch === epoch && result?.status === 'done') {
+            ctx.placedBlocks.add(hash)
+            return showLocalText($, ctx, result.zh, [hash])
+          }
         })
       }
     }
     if (!record || (isClassic && job)) record = ctx.store.getOutput(hash)
   }
 
-  if (!record || record.model === 'skip') return next(e)
+  if (!record || record.model === 'skip' || (isClassic && ctx.placedBlocks.has(hash))) return next(e)
 
   const hasZh = (record.status === 'done' || record.status === 'streaming') && record.zh
   if (mode === 'zh-only' && hasZh) {

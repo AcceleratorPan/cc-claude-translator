@@ -8,13 +8,21 @@ const composer = { kind: 'composer' }
 function host(options = {}) {
   const handlers = {}
   const requests = []
+  const placed = []
   const starts = []
   const $ = {
     plugin: { name: 'session-display', root: '/mock' },
     command: { register: async () => {} },
     session: { id: async () => 's', messages: async () => [] },
     store: { get: async () => undefined },
-    ui: { status() {}, toast() {}, invalidate() {}, resolve: () => ({ Box: props => props, Text: props => props }) },
+    ui: {
+      status() {}, toast() {}, invalidate() {}, resolve: () => ({ Box: props => props, Text: props => props }),
+      async place({ id }) {
+        const row = call('ui.renderPlaced', { requestId: id, surface: 'terminal', props: { id, plugin: $.plugin.name } })
+        placed.push(row.children[0])
+        return { isPlaced: true, requestId: id }
+      },
+    },
     env: { get: async () => undefined },
     clock: { after: () => ({ cancel() {} }), sleep: () => new Promise(() => {}), now: async () => Date.now() },
     process: {
@@ -47,7 +55,7 @@ function host(options = {}) {
   const call = (name, event = {}, next = value => value) => handlers[name].run($, event, next)
   const submit = text => call('prompt.submit', { text, origin: composer })
   const auto = () => call('command.run', { command: 'tr', args: 'on', origin: composer })
-  return { $, handlers, requests, starts, call, submit, auto }
+  return { $, handlers, requests, starts, call, submit, auto, placed }
 }
 
 test('logout followed by start can spawn a new daemon', async () => {
@@ -254,16 +262,14 @@ test('raw and passthrough accept code and English words but still check paths an
 })
 
 test('display commands recognize current and legacy stdout prefixes', async () => {
-  const { $, call } = host()
+  const { call, placed } = host()
   await call('session.start')
-  const logs = []
-  $.ui.log = text => logs.push(text)
   for (const name of ['session-display', ['cc', 'gemini', 'translator'].join('-')]) {
     const text = `<local-command-stdout>${name}: local result</local-command-stdout>`
     const row = await call('session.appendcommand', { message: { role: 'user', content: [{ type: 'text', text }] } })
     assert.deepEqual(row.message.content, [])
   }
-  assert.deepEqual(logs, ['local result', 'local result'])
+  assert.deepEqual(placed, ['local result', 'local result'])
 })
 
 test('the prompt budget includes time spent reading the conversation', async t => {
@@ -295,15 +301,23 @@ test('rendering an output error checks retry time without a host clock read', as
   assert.doesNotMatch(row.children[1].children[0], /offline/)
 })
 
-test('local display groups full lines and does not split surrogate pairs in a long line', async () => {
-  const { showLocalText } = await import('../hooks/core/engine.ts')
-  const parts = []
-  const first = 'x'.repeat(880) + '\n'
-  const text = first + 'y'.repeat(200) + '\n' + 'z'.repeat(999) + '😀'
-  showLocalText({ ui: { log: part => parts.push(part) } }, text)
-  assert.equal(parts[0], first)
-  assert.equal(parts.join(''), text)
-  assert.ok(parts.every(part => part.length <= 1000 && part.isWellFormed()))
+test('local display keeps long multiline text in a display-only row and clears it with the session', async () => {
+  const { $, call } = host()
+  await call('session.start')
+  const text = 'one\n\n' + 'x'.repeat(2100) + '😀\nend'
+  let id
+  $.ui.place = async args => {
+    id = args.id
+    return { isPlaced: true, requestId: id }
+  }
+  const stdout = '<local-command-stdout>session-display: ' + text + '</local-command-stdout>'
+  const cleaned = await call('session.appendcommand', { message: { role: 'user', content: [{ type: 'text', text: stdout }] } })
+  assert.deepEqual(cleaned.message.content, [])
+  const render = plugin => call('ui.renderPlaced', { surface: 'terminal', props: { plugin, id } }, () => null)
+  assert.deepEqual(render($.plugin.name).children, [text])
+  assert.equal(render('other-plugin'), null)
+  await call('session.load', { id: 'next' })
+  assert.equal(render($.plugin.name), null)
 })
 
 test('dialog code exemption stays inside each answer and preserves multiline fences', async () => {
@@ -438,6 +452,25 @@ test('dialog feedback is isolated, preserves choices and keeps successful result
   assert.match(failed.result.response, /restate/)
 })
 
+test('a localized dialog never returns a host reference containing display-only option text', async () => {
+  const { $, call, auto } = host()
+  await call('session.start')
+  await auto()
+  const questions = [{ question: 'Which cache?', options: [{ label: 'Memory', description: 'Process local' }] }]
+  $.http.fetch = async () => ({ ok: true, text: JSON.stringify({ items: [{ questionZh: '哪种缓存？', optionsZh: ['内存选项'] }] }) })
+  const render = () => call('ui.renderAskUserQuestion', { surface: 'terminal', props: { questions, tool_use_id: 'cache' } })
+  await render()
+  await tick()
+  const { options } = (await render()).props.questions[0]
+  assert.match(options[0].description, /内存选项/)
+  const answers = { 'Which cache?': 'Memory' }
+  const result = { questions: [{ ...questions[0], options }], answers }
+  const returned = await call('tool.call', { tool: 'AskUserQuestion', questions }, () => ({ result, ref: 42, text: '内存选项' }))
+  assert.deepEqual(returned.result, { questions, answers })
+  assert.equal(returned.ref, undefined)
+  assert.doesNotMatch(JSON.stringify(returned), /内存选项/)
+})
+
 test('a dropped or failed submission cannot save the draft or call downstream again', async () => {
   const { call } = host()
   await call('session.start')
@@ -508,7 +541,7 @@ test('display off invalidates a manual read, and manual display batches API text
 })
 
 test('a classic timeout prints the eventual result once and ignores non-user lookalikes', async () => {
-  const { $, call, auto, submit } = host({ displayMode: 'zh-only' })
+  const { $, call, auto, submit, placed } = host({ displayMode: 'zh-only' })
   await call('session.start')
   await submit('修改')
   for (const props of [{ origin: { kind: 'plugin' } }, { origin: composer, from: {} }, { origin: composer, task: {} }]) {
@@ -516,9 +549,7 @@ test('a classic timeout prints the eventual result once and ignores non-user loo
     assert.equal(await call('ui.renderUserMessage', row), row)
   }
   await auto()
-  const logs = []
   const result = Promise.withResolvers()
-  $.ui.log = text => logs.push(text)
   $.ui.resolve = () => ({ Box: props => props, Text: props => props })
   $.clock.sleep = ms => ms === 20_000 ? Promise.resolve() : new Promise(() => {})
   $.http.fetch = async () => result.promise
@@ -528,7 +559,25 @@ test('a classic timeout prints the eventual result once and ignores non-user loo
   await Promise.all([render(), render()])
   result.resolve({ ok: true, text: '{"zh":"迟到"}' })
   await tick()
-  assert.deepEqual(logs, ['迟到'])
+  assert.deepEqual(placed, ['迟到'])
+  assert.equal((await render()).props.text, 'Late response')
+})
+
+test('classic falls back to the original row when the host cannot place a display row', async () => {
+  const { $, call } = host({ displayMode: 'zh-only' })
+  const text = 'A visible reply'
+  const presentation = { isFullscreen: false }
+  await call('session.start')
+  $.session.messages = async ({ as }) => as === 'api' ? [{ role: 'assistant', content: [{ type: 'text', text }] }] : []
+  $.ui.place = async () => ({ isPlaced: false, reason: 'Row limit' })
+  $.http.stream = async function* (_, { body }) {
+    const { id } = JSON.parse(body).blocks[0]
+    yield { text: JSON.stringify({ type: 'item', id, zh: '可见回复' }) + '\n' }
+    yield { text: '{"type":"done"}' }
+  }
+  await call('command.run', { command: 'tr', args: '', origin: composer, presentation })
+  const row = await call('ui.renderAssistantMessage', { surface: 'terminal', viewport: presentation, props: { text } })
+  assert.equal(row.props.text, '可见回复')
 })
 
 test('bad frames and empty results never promote streamed text to a saved view', async () => {
@@ -814,15 +863,13 @@ test('partial question translation keeps the mismatched question and retries in 
 })
 
 test('a manual all request keeps delivered blocks on quota and stops later groups', async () => {
-  const { $, call } = host()
+  const { $, call, placed } = host()
   await call('session.start')
   const content = Array.from({ length: 23 }, (_, i) => ({ type: 'text', text: 'Output ' + i }))
   $.session.messages = async ({ as }) => as === 'api' ? [
     { role: 'user', content: [{ type: 'text', text: 'Start' }] }, { role: 'assistant', content },
   ] : []
   let calls = 0
-  const logs = []
-  $.ui.log = text => logs.push(text)
   $.http.stream = async function* (_, { body }) {
     calls++
     const { blocks } = JSON.parse(body)
@@ -831,19 +878,48 @@ test('a manual all request keeps delivered blocks on quota and stops later group
   }
   await call('command.run', { command: 'tr', args: 'all', origin: composer, presentation: { isFullscreen: false } })
   assert.equal(calls, 1)
-  assert.deepEqual(logs, ['已完成'])
+  assert.deepEqual(placed, ['已完成'])
 })
 
 test('a mixed command row removes only the registered command echo and known stdout', async () => {
-  const { $, call } = host()
+  const { call } = host()
   await call('session.start')
-  $.ui.log = () => {}
   const kept = ['<command-name>/translator</command-name>', 'session-display 中文日志', '<bash-stdout>中文</bash-stdout>']
   const content = ['<command-name>/tr</command-name>', ...kept,
     '<command-message>tr</command-message>\n<command-name>/tr</command-name>\n<command-args>all</command-args>', '<local-command-stdout>session-display: 显示</local-command-stdout>']
     .map(text => ({ type: 'text', text }))
   const row = await call('session.appendcommand', { message: { role: 'user', content } })
   assert.deepEqual(row.message.content.map(block => block.text), kept)
+})
+
+test('display controls and output cannot become ordinary or queued prompts', async () => {
+  const { $, call, handlers, submit, requests } = host({ englishPolicy: 'passthrough' })
+  await call('session.start')
+  const hidden = ['/tr', '  /tr seen ', '/TR -2', '/tr on', '/tr rewind', '::raw /tr seen', '!raw /tr all',
+    '<command-name>/tr</command-name>\n<command-args>all</command-args>',
+    '<local-command-stdout>session-display: UI only</local-command-stdout>',
+    '<local-command-stderr>session-display: UI error</local-command-stderr>']
+  const ordinary = ['Explain /tr seen', '/tree', '/tr/path', 'The command is:\n/tr', 'Use `/tr` here']
+  for (const text of hidden) {
+    assert.ok((await submit(text)).drop)
+    assert.ok((await call('prompt.submit', { text, origin: composer, turnId: 'running' })).drop)
+    assert.deepEqual(await call('prompt.attachment', { type: 'queued_command', text }), { text: null })
+    assert.deepEqual(await handlers['prompt.attachment'].catch($, { text }, value => value), { text: null })
+  }
+  for (const text of ordinary) assert.equal((await submit(text)).text, text)
+  const content = [...hidden, ...ordinary].map(text => ({ type: 'text', text }))
+  for (const door of ['command', 'prompt', 'queue', 'delivery', 'attachment']) {
+    const event = { door, origin: composer, message: { role: 'user', name: 'queued_command', content } }
+    const result = await call('session.append' + door, event)
+    assert.deepEqual(result.message.content.map(b => b.text), ordinary)
+    const fallback = await handlers['session.append' + door].catch($, event, value => value)
+    assert.deepEqual(fallback.message.content, result.message.content)
+  }
+  for (const door of ['tool-result', 'attachment']) {
+    const event = { door, origin: composer, message: { role: 'user', name: 'file', content } }
+    assert.equal(await call('session.append' + door, event), event)
+  }
+  assert.deepEqual(requests, [])
 })
 
 test('unknown localized question keys are translated once for answers and annotations', async () => {
@@ -988,7 +1064,6 @@ test('a rewind checkpoint is consumed once across feedback fields or manual batc
       $.session.messages = async ({ as }) => as === 'api' ? [
         { role: 'user', content: [{ type: 'text', text: 'Start' }] }, { role: 'assistant', content },
       ] : messages
-      $.ui.log = () => {}
       $.http.stream = async function* (_, { body }) {
         const request = JSON.parse(body)
         sent.push(request.agyCheckpoint)
@@ -1110,7 +1185,55 @@ test('fullscreen captures summary text outside the reply stream and shares its t
   assert.equal((await call('ui.renderAssistantMessage', body)).props.text, '进度摘要')
 })
 
-test('bare /tr selects only the last text block and skips trailing tool traffic', async () => {
+test('fullscreen /tr advances from a clipped block and /tr seen takes the remaining screen before reflow', async () => {
+  const { $, call } = host({ displayMode: 'zh-only' })
+  const presentation = { isFullscreen: true, columns: 64 }
+  const tr = (args = '') => call('command.run', { command: 'tr', args, origin: composer, presentation })
+  const full = { first: 0, last: 2, of: 3 }
+  const draw = (requestId, text, onScreen = full, isSummary = false, surface = 'terminal') =>
+    call('ui.renderAssistantMessage', { requestId, surface, viewport: presentation, props: { text, onScreen, isSummary } })
+  const sent = [], anchors = [], notices = []
+  const release = Promise.withResolvers()
+  $.ui.scroll = async ({ to }) => { anchors.push(to.requestId) }
+  $.ui.toast = text => notices.push(text)
+  $.session.messages = async () => [{ role: 'assistant', uuid: 'b', text: 'Hidden details' }]
+  $.http.stream = async function* (_, { body }) {
+    const { blocks } = JSON.parse(body)
+    sent.push(blocks.map(b => b.englishText))
+    await release.promise
+    for (const { id } of blocks) yield { text: JSON.stringify({ type: 'item', id, zh: '译文' }) + '\n' }
+    yield { text: '{"type":"done"}' }
+  }
+  await call('session.start')
+  await draw('b', 'Progress summary', null, true)
+  await draw('code', '`onlyCode`')
+  await draw('c', 'Third block')
+  await draw('repeat', 'Third block')
+  await draw('d', 'Last visible block', { first: 0, last: 1, of: 5 })
+  await draw('outside', 'Below the screen', { first: 0, last: 0, of: 3 })
+  await draw('remote', 'Phone only', full, false, 'mobile')
+  await draw('b', 'Progress summary', full, true)
+  await draw('a', 'Complete first block', { first: 5, last: 5, of: 6 })
+  await tr()
+  await tr()
+  const seen = tr('seen')
+  await draw('c', 'Third block', null)
+  await draw('new', 'Entered after submission')
+  await seen
+  await tick()
+  assert.deepEqual(sent, [['Complete first block'], ['Progress summary'], ['Third block', 'Last visible block']])
+  assert.deepEqual(anchors, ['a', 'b', 'c'])
+  release.resolve()
+  await tick()
+  await draw('new', 'Entered after submission', null)
+  await tr('seen')
+  await tr()
+  assert.equal(sent.length, 3)
+  assert.deepEqual(notices.slice(-2), Array(2).fill('No blocks to display on this screen.'))
+  assert.deepEqual(anchors.slice(-2), ['a', 'a'])
+})
+
+test('bare /tr selects only the last text block and skips trailing tool traffic without viewport reports', async () => {
   const { $, call } = host()
   const rows = [
     { role: 'user', content: [{ type: 'text', text: 'Ask' }] },
@@ -1273,7 +1396,7 @@ for (const [args, expected] of [
   ['all', ['Summary B', 'Body A', 'Summary B', 'Summary C']],
 ]) {
   test(('/tr ' + args).trim() + ' counts visible blocks before deduplication', async () => {
-    const { $, call } = host()
+    const { $, call, placed } = host()
     const rows = [
       { role: 'user', uuid: 'u', text: 'Check' },
       { role: 'assistant', uuid: 'previous', text: 'Summary B' },
@@ -1284,9 +1407,7 @@ for (const [args, expected] of [
       { role: 'assistant', uuid: 'c', text: '' },
     ]
     $.session.messages = async () => rows
-    const logs = []
     const sent = []
-    $.ui.log = text => logs.push(text)
     $.http.stream = async function* (url, { body }) {
       const { blocks } = JSON.parse(body)
       sent.push([new URL(url).pathname, blocks.map(block => block.englishText)])
@@ -1300,7 +1421,9 @@ for (const [args, expected] of [
     await call('ui.renderAssistantMessage', { requestId: 'c', props: { text: 'Summary C', isSummary: true } })
     await call('command.run', { command: 'tr', args, origin: composer, presentation: { isFullscreen: false } })
     assert.deepEqual(sent, [['/translate-output-batch', [...new Set(expected)]]])
-    assert.deepEqual(logs, [expected.map(text => '译' + text).join('\n\n---\n\n')])
+    assert.deepEqual(placed, [expected.map(text => '译' + text).join('\n\n---\n\n')])
+    const original = { surface: 'terminal', viewport: { isFullscreen: false }, props: { text: expected[0] } }
+    assert.equal(await call('ui.renderAssistantMessage', original), original)
   })
 }
 
@@ -1310,7 +1433,7 @@ for (const [scenario, tools, text, reads] of [
   ['includes a summary on an empty row', 0, '', [{ last: 80 }]],
 ]) {
   test('/tr 2 ' + scenario, async () => {
-    const { $, call } = host()
+    const { $, call, placed } = host()
     const rows = [
       { role: 'user', uuid: 'u', text: 'Check' },
       ...Array.from({ length: tools }, (_, i) => ({ role: 'user', uuid: 't' + i, text: 'Noise', toolResults: [{}] })),
@@ -1333,11 +1456,11 @@ for (const [scenario, tools, text, reads] of [
     }
     await call('session.start')
     await call('ui.renderAssistantMessage', { requestId: 'a', props: { text: 'Visible report', isSummary: true } })
-    $.ui.log = text => assert.equal(text, '摘要')
     calls.length = 0
     await call('command.run', { command: 'tr', args: '2', origin: composer, presentation: { isFullscreen: false } })
     assert.deepEqual(calls.slice(0, reads.length), reads)
     assert.deepEqual(sent, ['Visible report'])
+    assert.deepEqual(placed, ['摘要'])
   })
 }
 

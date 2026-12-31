@@ -55,7 +55,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
   let messages: { role: 'user' | 'assistant'; text: string; toolUses?: any[]; toolResults?: unknown[] }[] = []
   const toasts: string[] = []
   const statuses: (string | undefined)[] = []
-  const logs: string[] = []
+  const placed: string[] = []
   let invalidations = 0
   const registeredCommands: any[] = []
   const daemonRequests: { method: string; route: string; body: any }[] = []
@@ -144,7 +144,13 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
       },
     },
     ui: {
-      log: (text: string) => { logs.push(text) },
+      place: async ({ id }: { id: string }) => {
+        const row = handlers.get('ui.render:Placed')!.fn(host, {
+          requestId: id, surface: 'terminal', props: { id, plugin: host.plugin.name },
+        }, () => undefined)
+        placed.push(row.props.children[0])
+        return { isPlaced: true, requestId: id }
+      },
       toast: (text: string | undefined) => {
         if (text) toasts.push(text)
       },
@@ -290,7 +296,7 @@ function createHarness(rawOptions: Readonly<Record<string, string | number | boo
     host,
     toasts,
     statuses,
-    logs,
+    placed,
     registeredCommands,
     daemonRequests,
     openedPanes,
@@ -898,15 +904,15 @@ test('bare /tr uses the rendered summary for the latest reply when automatic dis
     requestId: 'row-3', props: { text: 'Short progress report.', isSummary: true },
   }, async (e: any) => e)
   await h.tr('')
-  expect(h.logs).toEqual(['译文 Short progress report.'])
+  expect(h.placed).toEqual(['译文 Short progress report.'])
   const output = h.daemonRequests.find(req => req.route === '/translate-output-batch')
   expect(output?.body.blocks.map((block: any) => block.englishText)).toEqual(['Short progress report.'])
   expect(output?.body.blocks[0].isSummary).toBeUndefined()
   await h.tr('')
-  expect(h.logs.length).toBe(1)
+  expect(h.placed.length).toBe(1)
 })
 
-test('/tr and /tr 1 select the same block, and /tr N counts blocks across prompts', async () => {
+test('classic /tr and /tr 1 select the same block, and /tr N counts blocks across prompts', async () => {
   const h = createHarness()
   await h.start()
   const command = h.tr
@@ -927,26 +933,26 @@ test('/tr and /tr 1 select the same block, and /tr N counts blocks across prompt
     surface: 'terminal', viewport: { isFullscreen: false }, props: { text: 'Fourth prompt' },
   }, async (e: any) => e)
   expect(await command('')).toEqual(displayOnly)
-  expect(h.logs.at(-1)).toBe('译文 Fifth block')
+  expect(h.placed.at(-1)).toBe('译文 Fifth block')
   expect(await command('1')).toEqual(displayOnly)
-  expect(h.logs.length).toBe(1)
+  expect(h.placed.length).toBe(1)
   expect(await command('3')).toEqual(displayOnly)
   const recent = ['Third', 'Fourth', 'Fifth'].map(name => '译文 ' + name + ' block').join('\n\n---\n\n')
-  expect(h.logs.at(-1)).toBe(recent)
+  expect(h.placed.at(-1)).toBe(recent)
   expect(await command('all')).toEqual(displayOnly)
   const all = '译文 First block\n\n---\n\n译文 Second block\n\n---\n\n' + recent
-  expect(h.logs.at(-1)).toBe(all)
+  expect(h.placed.at(-1)).toBe(all)
   expect(await command('all')).toEqual(displayOnly)
-  expect(h.logs.at(-1)).toBe(all)
+  expect(h.placed.at(-1)).toBe(all)
   for (const arg of ['0', '1000', 'xyz', 'status', 'off', 'on', 'on', '', '3', 'all', 'off']) {
     expect(await command(arg)).toEqual(displayOnly)
   }
   expect(h.daemonRequests.filter(req => req.route === '/translate-output-batch').map(req => req.body.blocks.length))
     .toEqual([1, 2, 2])
   expect(h.daemonRequests.some(req => req.route === '/cancel' && req.body.scope)).toBe(false)
-  expect(h.logs.length).toBe(3)
+  expect(h.placed.length).toBe(3)
   expect(h.toasts.includes('Automatic display is on.')).toBe(false)
-  expect(h.toasts).toContain('Choose on, off, all, rewind, or a number.')
+  expect(h.toasts).toContain('Choose on, off, seen, all, rewind, or a number.')
   const onError = Object.assign(async () => undefined, { called: false, error: { message: 'Unavailable' } })
   expect(h.handlers.get('command.run')!.catchFn!(h.host, { command: 'tr', args: 'all' }, onError)).toEqual(displayOnly)
   expect(h.handlers.get('command.run')!.catchFn!(h.host, { command: 'agy', args: '继续' }, onError))
@@ -958,13 +964,16 @@ test('/tr ignores programmatic and unattested invocations before reading the ses
   const h = createHarness()
   await h.start()
   for (const kind of ['sdk', 'plugin', 'peer-send-message', 'bridge', 'unclassified']) {
-    for (const args of ['on', 'off', 'all']) {
+    for (const args of ['on', 'off', 'all', 'seen']) {
       expect(await h.tr(args, { kind })).toEqual({ isTextDisplayOnly: true })
     }
   }
   expect(h.toasts).toEqual([])
   expect(h.messageReads).toEqual([])
   expect(h.daemonRequests.map(req => req.route)).toEqual(['/prime'])
+  await h.tr('seen')
+  expect(h.toasts.pop()).toBe('Use /tui fullscreen to run /tr seen.')
+  expect(h.messageReads).toEqual([])
   expect(await h.tr('off')).toEqual({ isTextDisplayOnly: true })
   expect(h.toasts).toEqual(['Automatic display is already off.'])
 })
@@ -1105,7 +1114,7 @@ test('classic command rows discard model-bound echoes and print the translation 
   expect(await append(h.host, blocked, next)).toBe(blocked)
   for (const event of [echo, output]) expect((await append(h.host, event, next)).message.content).toEqual([])
   expect(await append(h.host, other, next)).toBe(other)
-  expect(h.logs).toEqual(['中文译文'])
+  expect(h.placed).toEqual(['中文译文'])
 })
 
 test('only CJK and fullwidth prose is restricted in raw, preview, commands and queued input', async () => {

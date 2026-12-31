@@ -33,7 +33,7 @@ test('inputs run in order alongside a single uninterrupted output', async () => 
   const coordinator = new TranslatorCoordinator({}, {
     agyBackend: {
       cancel() { assert.fail('unexpected cancellation') },
-      async translateOutput(req, onDelta) {
+      async translateOutput(_req, onDelta) {
         runs.push('output')
         onDelta('partial')
         await pending
@@ -44,7 +44,7 @@ test('inputs run in order alongside a single uninterrupted output', async () => 
   })
   const conversation = coordinator.conversationFor({ conversationId: 'one' })
   const output = coordinator.translateOutput({ englishText: 'test', conversation }, undefined, delta => deltas.push(delta))
-  const inputs = [1, 2, 3].map(i => coordinator.enqueue(async (signal, lane, other) => {
+  const inputs = [1, 2, 3].map(i => coordinator.enqueue(async (_signal, _lane, other) => {
     assert.notEqual(other, conversation)
     assert.equal(other, conversation.parallel)
     runs.push(i)
